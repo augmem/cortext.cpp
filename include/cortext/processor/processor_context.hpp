@@ -24,6 +24,7 @@ namespace cortext
 namespace internal
 {
 struct MemberVectorIndex; // src/operations/member_vector_index_internal.hpp
+struct ZcaWhiteningState; // src/operations/zca_whitening_internal.hpp
 }
 
 struct BoundaryDiagnostics
@@ -638,6 +639,12 @@ struct ProcessorContext
   }
 
   void
+  ClearZcaWhiteningState ()
+  {
+    zca_whitening_state.reset ();
+  }
+
+  void
   AddLtmEmbeddingToMean (const RetrievalSurfaceEntry &entry)
   {
     if (entry.kind != "LONG_TERM" || entry.embedding.size () <= 0
@@ -693,6 +700,10 @@ struct ProcessorContext
   // demand and validated per hit, so it survives cache detach/restore and
   // rollback snapshots share it.
   std::shared_ptr<internal::MemberVectorIndex> member_vector_index;
+  // Lazily built closed-form regularized ZCA whitening operator on top of
+  // Rank-1 projection (zca_whitening_internal.hpp); immutable once built and
+  // cleared on cache invalidation / rollback / Reset.
+  std::shared_ptr<internal::ZcaWhiteningState> zca_whitening_state;
 };
 
 } // namespace cortext

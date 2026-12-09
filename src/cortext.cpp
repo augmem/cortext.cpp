@@ -12,6 +12,7 @@
 #include "models/aist_semantic_cache_internal.hpp"
 #include "operations/constructive_recall_internal.hpp"
 #include "operations/retrieval_trace_state.hpp"
+#include "operations/zca_whitening_internal.hpp"
 #include "operations/signal_record_rollback_internal.hpp"
 #include "operations/sparse_retrieval_knobs_internal.hpp"
 #include "contiguity_internal.hpp"
@@ -1696,18 +1697,23 @@ FitEvidenceToBudget (Store *store, ObjectStore *object_store,
                     "ORDER BY s.memory_id, s.serial_position, s.signal_id",
                     params);
           const int dim = static_cast<int> (query->size ());
-          // Mirror active Rank-1 anisotropy projection (if any) when ranking
-          // multi-signal members under EvidenceBudget, without mutating
-          // `query` or `Context::embedding`.
+          // Mirror active ZCA whitening or Rank-1 anisotropy projection (if any)
+          // when ranking multi-signal members under EvidenceBudget, without
+          // mutating `query` or `Context::embedding`.
           const auto &anisotropy_trace
               = operations::retrieval_trace::GetLastAnisotropyProjection ();
+          operations::zca_whitening_internal::QueryProjection zca_query;
+          const bool use_zca
+              = anisotropy_trace.zca_state != nullptr
+                && operations::zca_whitening_internal::BuildQueryProjection (
+                    anisotropy_trace.zca_state, *query, zca_query);
           bool use_centered = false;
           Eigen::VectorXf mu_hat;
           Eigen::VectorXf q_proj;
           double beta_d = 0.0;
           double q_proj_dot_mu = 0.0;
           double beta_quad = 0.0;
-          if (anisotropy_trace.beta > 0.0f
+          if (!use_zca && anisotropy_trace.beta > 0.0f
               && static_cast<int> (anisotropy_trace.mu_hat.size ()) == dim)
             {
               mu_hat = Eigen::Map<const Eigen::VectorXf> (
@@ -1726,6 +1732,13 @@ FitEvidenceToBudget (Store *store, ObjectStore *object_store,
                   use_centered = true;
                 }
             }
+          struct PendingZcaMember
+          {
+            long long memory_id = 0;
+            std::size_t member_index = 0;
+            Eigen::VectorXf vec;
+          };
+          std::vector<PendingZcaMember> pending_zca;
           Eigen::VectorXf vec;
           for (const auto &row : rows)
             {
@@ -1737,6 +1750,8 @@ FitEvidenceToBudget (Store *store, ObjectStore *object_store,
               member.mime = RowString (row, "mime");
               member.timestamp = static_cast<std::uint64_t> (
                   std::max (0LL, RowLongLong (row, "timestamp")));
+              const long long mem_id = RowLongLong (row, "memory_id");
+              bool queue_zca = false;
               if (const auto it = row.find ("embedding");
                   it != row.end () && it->second.has_value ()
                   && core::DecodeFloatBlob (it->second, dim, vec))
@@ -1744,7 +1759,11 @@ FitEvidenceToBudget (Store *store, ObjectStore *object_store,
                   const float n = vec.norm ();
                   if (n > 0.0f)
                     {
-                      if (use_centered)
+                      if (use_zca)
+                        {
+                          queue_zca = true;
+                        }
+                      else if (use_centered)
                         {
                           const double dot_qv
                               = static_cast<double> (q_proj.dot (vec));
@@ -1769,8 +1788,27 @@ FitEvidenceToBudget (Store *store, ObjectStore *object_store,
                       member.has_vector = true;
                     }
                 }
-              members[RowLongLong (row, "memory_id")].push_back (
-                  std::move (member));
+              auto &mem_list = members[mem_id];
+              const std::size_t member_index = mem_list.size ();
+              mem_list.push_back (std::move (member));
+              if (queue_zca)
+                {
+                  pending_zca.push_back ({ mem_id, member_index, vec });
+                }
+            }
+          if (use_zca && !pending_zca.empty ())
+            {
+              Eigen::MatrixXf cols (
+                  dim, static_cast<Eigen::Index> (pending_zca.size ()));
+              for (std::size_t j = 0; j < pending_zca.size (); ++j)
+                cols.col (static_cast<Eigen::Index> (j)) = pending_zca[j].vec;
+              std::vector<double> scores;
+              operations::zca_whitening_internal::ScoreColumns (zca_query, cols,
+                                                                scores);
+              for (std::size_t j = 0; j < pending_zca.size (); ++j)
+                members[pending_zca[j].memory_id][pending_zca[j].member_index]
+                    .score
+                    = scores[j];
             }
         }
       catch (const std::exception &e)

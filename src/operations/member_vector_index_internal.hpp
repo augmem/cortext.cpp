@@ -54,6 +54,11 @@ struct MemberVectorIndex : MemberVectors
 
 } // namespace cortext::internal
 
+namespace cortext::operations::zca_whitening_internal
+{
+struct QueryProjection;
+}
+
 namespace cortext::operations::member_vector_index_internal
 {
 
@@ -84,6 +89,15 @@ SearchCentered (const internal::MemberVectorIndex &index,
                 const Eigen::VectorXf &query_proj,
                 const Eigen::VectorXf &mu_hat, float beta,
                 std::size_t limit);
+
+/// The `limit` best members by exact ZCA whitened cosine.
+/// Stage 1 runs the quantized int8 scan with exact adjoint `zca.q_ann` over
+/// at least 64 candidates; Stage 2 rescores those candidates with ONE batched
+/// GEMM from their resident int8 codes (zero extra SQL).
+std::vector<std::pair<long long, float> >
+SearchZca (const internal::MemberVectorIndex &index,
+           const zca_whitening_internal::QueryProjection &zca,
+           std::size_t limit, double *rescore_ms = nullptr);
 
 /// Marks a member dropped (its signal left the store or its memory).
 void Drop (internal::MemberVectorIndex &index, long long signal_id);

@@ -24,6 +24,8 @@
 #include "operations/cross_modal_index_internal.hpp"
 #include "operations/historical_surface_search_cache_internal.hpp"
 #include "operations/member_vector_index_internal.hpp"
+#include "operations/modality_agnostic_config_internal.hpp"
+#include "operations/zca_whitening_internal.hpp"
 #include "operations/signal_record_rollback_internal.hpp"
 #include "operations/sparse_retrieval_knobs_internal.hpp"
 #include "experimental_env.hpp"
@@ -178,12 +180,15 @@ struct DetachedProcessorCaches
   std::unordered_set<std::string> retrieval_surface_source_index_dirty;
   Eigen::VectorXf ltm_embedding_sum;
   std::size_t ltm_embedding_count = 0;
+  std::shared_ptr<internal::ZcaWhiteningState> zca_whitening_state;
 };
 
 DetachedProcessorCaches
 SnapshotProcessorCaches (const DetachedProcessorCaches &caches)
 {
-  return caches;
+  DetachedProcessorCaches copy = caches;
+  copy.zca_whitening_state.reset ();
+  return copy;
 }
 
 std::size_t
@@ -212,6 +217,7 @@ ClearDbDerivedProcessorCaches (ProcessorContext &ctx)
   ctx.retrieval_surface_source_index = {};
   ctx.retrieval_surface_source_index_dirty = {};
   ctx.ClearLtmEmbeddingMean ();
+  ctx.ClearZcaWhiteningState ();
 }
 
 // Moves the DB-derived caches ClearDbDerivedProcessorCaches drops, except the
@@ -231,7 +237,9 @@ DetachDbDerivedProcessorCaches (ProcessorContext &ctx)
       = std::move (ctx.retrieval_surface_source_index_dirty);
   caches.ltm_embedding_sum = std::move (ctx.ltm_embedding_sum);
   caches.ltm_embedding_count = ctx.ltm_embedding_count;
+  caches.zca_whitening_state = std::move (ctx.zca_whitening_state);
   ctx.ClearLtmEmbeddingMean ();
+  ctx.ClearZcaWhiteningState ();
   return caches;
 }
 
@@ -286,6 +294,7 @@ RestoreDbDerivedProcessorCaches (ProcessorContext &ctx,
   ctx.ltm_embedding_sum = std::move (caches.ltm_embedding_sum);
   ctx.ltm_embedding_count = caches.ltm_embedding_count;
   caches.ltm_embedding_count = 0;
+  ctx.zca_whitening_state = std::move (caches.zca_whitening_state);
 }
 
 void
@@ -308,6 +317,7 @@ DetachRebuildableProcessorCaches (ProcessorContext &ctx)
       = std::move (ctx.retrieval_surface_source_index_dirty);
   caches.ltm_embedding_sum = std::move (ctx.ltm_embedding_sum);
   caches.ltm_embedding_count = ctx.ltm_embedding_count;
+  caches.zca_whitening_state = std::move (ctx.zca_whitening_state);
   ClearRebuildableProcessorCaches (ctx);
   return caches;
 }
@@ -327,6 +337,7 @@ RestoreRebuildableProcessorCaches (ProcessorContext &ctx,
   ctx.ltm_embedding_sum = std::move (caches.ltm_embedding_sum);
   ctx.ltm_embedding_count = caches.ltm_embedding_count;
   caches.ltm_embedding_count = 0;
+  ctx.zca_whitening_state = std::move (caches.zca_whitening_state);
 }
 
 class ScopedProcessorCacheDetach
@@ -2240,6 +2251,7 @@ LoadRetrievalSurfaceCache (Store &store, ProcessorContext &ctx,
       ctx.retrieval_surface_source_index.clear ();
       ctx.retrieval_surface_source_index_dirty.clear ();
       ctx.ClearLtmEmbeddingMean ();
+      ctx.ClearZcaWhiteningState ();
           std::unordered_map<long long, long long> base_embedding_ids;
 
       const long long constructive_recall_enabled
@@ -3573,6 +3585,28 @@ SignalProcessor::Process (const Signal &signal)
                                     state->sqlite_sparse_route
                                         ->ActivationSearchNodeBudget ())
                               : 0.0);
+                    }
+                }
+              if (operations::modality_agnostic_internal::ZcaWhiteningEnabled ()
+                  && !context_->retrieval_surface_cache.empty ())
+                {
+                  const double zca_beta
+                      = operations::modality_agnostic_internal::
+                            AnisotropyProjectionBeta ();
+                  const int expected_dim
+                      = config_.encoder ? config_.encoder->EmbeddingDim () : 0;
+                  Eigen::VectorXf mu_hat;
+                  if (zca_beta > 0.0 && expected_dim > 0
+                      && operations::historical_surface_search_cache_internal::
+                             TryUnitMean (*context_, expected_dim, mu_hat))
+                    {
+                      double zca_build_ms = 0.0;
+                      (void)operations::zca_whitening_internal::EnsureOperator (
+                          *context_, mu_hat, zca_beta,
+                          operations::zca_whitening_internal::ActiveParams (),
+                          nullptr, &zca_build_ms);
+                      op_context.AddOperationTiming (
+                          "SignalProcessor.zca_build_ms", zca_build_ms);
                     }
                 }
             }

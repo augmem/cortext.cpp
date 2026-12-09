@@ -96,13 +96,17 @@ ClearLastAnisotropyProjection ()
 {
   g_last_anisotropy_projection.mu_hat.clear ();
   g_last_anisotropy_projection.beta = 0.0f;
+  g_last_anisotropy_projection.zca_state.reset ();
 }
 
 void
-SetLastAnisotropyProjection (std::vector<float> mu_hat, float beta)
+SetLastAnisotropyProjection (
+    std::vector<float> mu_hat, float beta,
+    std::shared_ptr<const internal::ZcaWhiteningState> zca_state)
 {
   g_last_anisotropy_projection.mu_hat = std::move (mu_hat);
   g_last_anisotropy_projection.beta = beta;
+  g_last_anisotropy_projection.zca_state = std::move (zca_state);
 }
 
 const AnisotropyProjectionTrace &

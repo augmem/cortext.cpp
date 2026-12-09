@@ -1,4 +1,5 @@
 #include "member_vector_index_internal.hpp"
+#include "zca_whitening_internal.hpp"
 
 #include "cortext/core/utils.hpp"
 #include "cortext/store/utils.hpp"
@@ -332,6 +333,71 @@ SearchCentered (const internal::MemberVectorIndex &index,
       rescored.emplace_back (index.signal_ids[row],
                              static_cast<float> (centered));
     }
+  std::stable_sort (rescored.begin (), rescored.end (),
+                    [] (const auto &a, const auto &b) {
+                      return a.second > b.second;
+                    });
+  if (rescored.size () > limit)
+    rescored.resize (limit);
+  return rescored;
+}
+
+std::vector<std::pair<long long, float> >
+SearchZca (const internal::MemberVectorIndex &index,
+           const zca_whitening_internal::QueryProjection &zca,
+           std::size_t limit, double *rescore_ms)
+{
+  const int dim = index.dim;
+  if (limit == 0 || dim <= 0 || !zca.state || !zca.state->valid
+      || zca.state->dim != dim || zca.q_ann.size () != dim
+      || index.signal_ids.empty ())
+    return {};
+
+  // Stage 1: fast quantized int8 scan with exact adjoint q_ann (at least 64
+  // candidates, strictly bounded O(1) in store size for Stage-2 GEMM).
+  const std::size_t pool_limit
+      = std::max<std::size_t> (limit, zca_whitening_internal::kStage1MinCandidates);
+  const auto rows = SearchTopRows (index, zca.q_ann, pool_limit);
+  if (rows.empty ())
+    return {};
+
+  const auto rescore_started = std::chrono::steady_clock::now ();
+  std::vector<std::size_t> valid_rows;
+  valid_rows.reserve (rows.size ());
+  for (const auto &[row, rough_score] : rows)
+    {
+      (void)rough_score;
+      if (index.scales[row] > 0.0f)
+        valid_rows.push_back (row);
+    }
+  if (valid_rows.empty ())
+    return {};
+
+  const std::int8_t *codes = index.codes.data ();
+  Eigen::MatrixXf cols (dim, static_cast<Eigen::Index> (valid_rows.size ()));
+  for (std::size_t j = 0; j < valid_rows.size (); ++j)
+    {
+      const std::size_t row = valid_rows[j];
+      const float scale = index.scales[row];
+      const std::int8_t *c = codes + row * static_cast<std::size_t> (dim);
+      auto col = cols.col (static_cast<Eigen::Index> (j));
+      for (int i = 0; i < dim; ++i)
+        col[i] = static_cast<float> (c[i]) * scale;
+    }
+
+  std::vector<double> scores;
+  zca_whitening_internal::ScoreColumns (zca, cols, scores);
+  if (rescore_ms != nullptr)
+    *rescore_ms += std::chrono::duration<double, std::milli> (
+                       std::chrono::steady_clock::now () - rescore_started)
+                       .count ();
+
+  std::vector<std::pair<long long, float> > rescored;
+  rescored.reserve (valid_rows.size ());
+  for (std::size_t j = 0; j < valid_rows.size (); ++j)
+    rescored.emplace_back (index.signal_ids[valid_rows[j]],
+                           static_cast<float> (scores[j]));
+
   std::stable_sort (rescored.begin (), rescored.end (),
                     [] (const auto &a, const auto &b) {
                       return a.second > b.second;

@@ -4,6 +4,7 @@
 #include "../src/operations/member_vector_index_internal.hpp"
 #include "../src/operations/modality_agnostic_config_internal.hpp"
 #include "../src/operations/standing_memory_internal.hpp"
+#include "../src/operations/zca_whitening_internal.hpp"
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -687,6 +688,446 @@ TEST_CASE ("Rank-1 anisotropy projection separates anisotropic cone and preserve
     for (std::size_t i = 0; i < emb_beta0.size (); ++i)
       {
         REQUIRE (emb_beta70[i] == Catch::Approx (emb_beta0[i]).margin (1e-6f));
+      }
+  }
+}
+
+TEST_CASE ("ZCA whitening config resolves defaults and env overrides",
+           "[zca][modality_agnostic][unit]")
+{
+  {
+    cortext::testing::ScopedEnvVar ma ("CORTEXT_MODALITY_AGNOSTIC");
+    cortext::testing::ScopedEnvVar ab ("CORTEXT_ANISOTROPY_BETA");
+    cortext::testing::ScopedEnvVar ze ("CORTEXT_ZCA_ENABLED");
+    cortext::testing::ScopedEnvVar eps ("CORTEXT_ZCA_EPS");
+    cortext::testing::ScopedEnvVar ac ("CORTEXT_ZCA_ADAPT_C");
+    cortext::testing::ScopedEnvVar pw ("CORTEXT_ZCA_POWER");
+
+    REQUIRE_FALSE (agnostic::ZcaWhiteningEnabled ());
+    REQUIRE (agnostic::ZcaEps0 () == Catch::Approx (0.05));
+    REQUIRE (agnostic::ZcaAdaptC () == Catch::Approx (15.0));
+    REQUIRE (agnostic::ZcaPower () == Catch::Approx (0.50));
+  }
+
+  {
+    cortext::testing::ScopedEnvVar ma ("CORTEXT_MODALITY_AGNOSTIC", "1");
+    cortext::testing::ScopedEnvVar ab ("CORTEXT_ANISOTROPY_BETA");
+    cortext::testing::ScopedEnvVar ze ("CORTEXT_ZCA_ENABLED");
+
+    REQUIRE (agnostic::ZcaWhiteningEnabled ());
+  }
+
+  {
+    cortext::testing::ScopedEnvVar ma ("CORTEXT_MODALITY_AGNOSTIC", "1");
+    cortext::testing::ScopedEnvVar ab ("CORTEXT_ANISOTROPY_BETA", "0");
+    cortext::testing::ScopedEnvVar ze ("CORTEXT_ZCA_ENABLED");
+
+    REQUIRE_FALSE (agnostic::ZcaWhiteningEnabled ());
+  }
+
+  {
+    cortext::testing::ScopedEnvVar ma ("CORTEXT_MODALITY_AGNOSTIC", "1");
+    cortext::testing::ScopedEnvVar ze ("CORTEXT_ZCA_ENABLED", "0");
+    cortext::testing::ScopedEnvVar eps ("CORTEXT_ZCA_EPS", "0.12");
+    cortext::testing::ScopedEnvVar ac ("CORTEXT_ZCA_ADAPT_C", "20.0");
+    cortext::testing::ScopedEnvVar pw ("CORTEXT_ZCA_POWER", "0.35");
+
+    REQUIRE_FALSE (agnostic::ZcaWhiteningEnabled ());
+    REQUIRE (agnostic::ZcaEps0 () == Catch::Approx (0.12));
+    REQUIRE (agnostic::ZcaAdaptC () == Catch::Approx (20.0));
+    REQUIRE (agnostic::ZcaPower () == Catch::Approx (0.35));
+  }
+}
+
+TEST_CASE ("ZCA whitening operator properties, exact parity, dirty rebuild, and reset invalidation",
+           "[zca][modality_agnostic][unit]")
+{
+  namespace cache = cortext::operations::historical_surface_search_cache_internal;
+  namespace zca = cortext::operations::zca_whitening_internal;
+  constexpr int kDim = 32;
+  constexpr double kBeta = 0.70;
+
+  ProcessorContext p_ctx;
+  auto make_entry = [&] (long long id, const Eigen::VectorXf &vec) {
+    ProcessorContext::RetrievalSurfaceEntry entry;
+    entry.memory_id = id;
+    entry.embedding_id = id * 10;
+    entry.start_ts = id * 1000;
+    entry.kind = "LONG_TERM";
+    entry.source_id = "s";
+    entry.modality = "text";
+    entry.embedding = internal::SharedEmbedding (vec);
+    return entry;
+  };
+
+  auto synth_vec = [&] (int idx) {
+    Eigen::VectorXf v = Eigen::VectorXf::Zero (kDim);
+    v[0] = 0.85f;
+    v[1] = (idx % 2 == 0 ? 0.50f : -0.50f);
+    v[2 + (idx % (kDim - 2))] = 0.25f;
+    v.normalize ();
+    return v;
+  };
+
+  // < 16 samples gracefully returns nullptr (fallback to Rank1_B70).
+  for (int i = 1; i <= 15; ++i)
+    p_ctx.UpsertRetrievalSurface (make_entry (i, synth_vec (i)));
+
+  Eigen::VectorXf mu_hat;
+  REQUIRE (cache::TryUnitMean (p_ctx, kDim, mu_hat));
+  zca::Params params;
+  bool rebuilt = false;
+  double build_ms = 0.0;
+  REQUIRE (zca::EnsureOperator (p_ctx, mu_hat, kBeta, params, &rebuilt, &build_ms)
+           == nullptr);
+  REQUIRE_FALSE (rebuilt);
+
+  // Add 17 more -> N = 32 >= 16: operator builds cleanly.
+  for (int i = 16; i <= 32; ++i)
+    p_ctx.UpsertRetrievalSurface (make_entry (i, synth_vec (i)));
+  REQUIRE (cache::TryUnitMean (p_ctx, kDim, mu_hat));
+  const auto st1
+      = zca::EnsureOperator (p_ctx, mu_hat, kBeta, params, &rebuilt, &build_ms);
+  REQUIRE (st1 != nullptr);
+  REQUIRE (st1->valid);
+  REQUIRE (rebuilt);
+  REQUIRE (st1->built_total_count == 32);
+  REQUIRE (st1->built_sample_count == 32);
+  REQUIRE (st1->W.rows () == kDim);
+  REQUIRE (st1->W.cols () == kDim);
+
+  // Symmetry & positive-definiteness of W.
+  REQUIRE ((st1->W - st1->W.transpose ()).norm ()
+           == Catch::Approx (0.0f).margin (1e-5f));
+  Eigen::SelfAdjointEigenSolver<Eigen::MatrixXf> w_eig (st1->W);
+  REQUIRE (w_eig.info () == Eigen::Success);
+  REQUIRE (w_eig.eigenvalues ().minCoeff () > 0.0f);
+
+  // Exact whitened cosine parity vs independent reference formula.
+  Eigen::VectorXd mu_d = mu_hat.cast<double> ();
+  Eigen::MatrixXd Y (32, kDim);
+  for (int i = 0; i < 32; ++i)
+    {
+      Eigen::VectorXd x = synth_vec (i + 1).cast<double> ();
+      x.normalize ();
+      Eigen::VectorXd y = x - kBeta * (mu_d.dot (x)) * mu_d;
+      y.normalize ();
+      Y.row (i) = y.transpose ();
+    }
+  Eigen::VectorXd ref_mu_r1 = Y.colwise ().mean ();
+  Eigen::MatrixXd Yc = Y.rowwise () - ref_mu_r1.transpose ();
+  Eigen::MatrixXd ref_C = (Yc.transpose () * Yc) / 32.0;
+  const double ref_eps = ref_C.trace () * (params.eps0 + params.adapt_c / 32.0);
+  Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> ref_solver (ref_C);
+  Eigen::VectorXd ref_evals = ref_solver.eigenvalues ().cwiseMax (0.0);
+  Eigen::VectorXd ref_inv_p
+      = (ref_evals.array () + ref_eps).pow (-params.power).matrix ();
+  Eigen::MatrixXd ref_W
+      = (ref_solver.eigenvectors () * ref_inv_p.asDiagonal ())
+        * ref_solver.eigenvectors ().transpose ();
+
+  REQUIRE ((st1->mu_r1 - ref_mu_r1.cast<float> ()).norm ()
+           == Catch::Approx (0.0f).margin (1e-5f));
+  REQUIRE ((st1->W - ref_W.cast<float> ()).norm ()
+           == Catch::Approx (0.0f).margin (1e-4f));
+
+  Eigen::VectorXf q = Eigen::VectorXf::Zero (kDim);
+  q[0] = 0.7f;
+  q[1] = 0.4f;
+  q[7] = 0.55f;
+  q.normalize ();
+  zca::QueryProjection qp;
+  REQUIRE (zca::BuildQueryProjection (st1, q, qp));
+
+  // Verify q_w and q_ann against exact algebraic formulas.
+  Eigen::VectorXd q_d = q.cast<double> ();
+  Eigen::VectorXd q_r1_d = q_d - kBeta * (mu_d.dot (q_d)) * mu_d;
+  q_r1_d.normalize ();
+  Eigen::VectorXd q_c_d = q_r1_d - ref_mu_r1;
+  Eigen::VectorXd ref_qw = (ref_W * q_c_d).normalized ();
+  Eigen::VectorXd ref_t = ref_W * (ref_W * q_c_d);
+  Eigen::VectorXd ref_qann
+      = (ref_t - kBeta * (mu_d.dot (ref_t)) * mu_d).normalized ();
+  REQUIRE ((qp.q_w - ref_qw.cast<float> ()).norm ()
+           == Catch::Approx (0.0f).margin (1e-4f));
+  REQUIRE ((qp.q_ann - ref_qann.cast<float> ()).norm ()
+           == Catch::Approx (0.0f).margin (1e-4f));
+
+  // Verify ScoreColumns batched GEMM matches ScoreSingle and exact reference.
+  Eigen::MatrixXf batch (kDim, 4);
+  for (int j = 0; j < 4; ++j)
+    batch.col (j) = synth_vec (j + 3);
+  std::vector<double> batch_scores;
+  zca::ScoreColumns (qp, batch, batch_scores);
+  REQUIRE (batch_scores.size () == 4);
+  for (int j = 0; j < 4; ++j)
+    {
+      const Eigen::VectorXf v = synth_vec (j + 3);
+      const double single_score = zca::ScoreSingle (qp, v);
+      Eigen::VectorXd vd = v.cast<double> ();
+      Eigen::VectorXd vr1 = (vd - kBeta * (mu_d.dot (vd)) * mu_d).normalized ();
+      Eigen::VectorXd vw = (ref_W * (vr1 - ref_mu_r1)).normalized ();
+      const double ref_score = ref_qw.dot (vw);
+      REQUIRE (batch_scores[static_cast<std::size_t> (j)]
+               == Catch::Approx (single_score).margin (1e-5));
+      REQUIRE (batch_scores[static_cast<std::size_t> (j)]
+               == Catch::Approx (ref_score).margin (1e-4));
+    }
+
+  // Steady-state query with no growth pays 0 rebuilds.
+  double warm_ms = 0.0;
+  const auto st2
+      = zca::EnsureOperator (p_ctx, mu_hat, kBeta, params, &rebuilt, &warm_ms);
+  REQUIRE (st2 == st1);
+  REQUIRE_FALSE (rebuilt);
+  REQUIRE (warm_ms == Catch::Approx (0.0));
+
+  // Small addition below dirty threshold (< max(16, 32/10) = 16) does NOT rebuild.
+  for (int i = 33; i <= 40; ++i)
+    p_ctx.UpsertRetrievalSurface (make_entry (i, synth_vec (i)));
+  REQUIRE (cache::TryUnitMean (p_ctx, kDim, mu_hat));
+  const auto st3
+      = zca::EnsureOperator (p_ctx, mu_hat, kBeta, params, &rebuilt, &warm_ms);
+  REQUIRE (st3 == st1);
+  REQUIRE_FALSE (rebuilt);
+
+  // Growth >= 16 triggers dirty rebuild!
+  for (int i = 41; i <= 50; ++i)
+    p_ctx.UpsertRetrievalSurface (make_entry (i, synth_vec (i)));
+  REQUIRE (cache::TryUnitMean (p_ctx, kDim, mu_hat));
+  const auto st4
+      = zca::EnsureOperator (p_ctx, mu_hat, kBeta, params, &rebuilt, &warm_ms);
+  REQUIRE (st4 != nullptr);
+  REQUIRE (st4 != st1);
+  REQUIRE (rebuilt);
+  REQUIRE (st4->built_total_count == 50);
+
+  // Explicit ClearZcaWhiteningState invalidation forces clean rebuild.
+  p_ctx.ClearZcaWhiteningState ();
+  REQUIRE (p_ctx.zca_whitening_state == nullptr);
+  const auto st5
+      = zca::EnsureOperator (p_ctx, mu_hat, kBeta, params, &rebuilt, &warm_ms);
+  REQUIRE (st5 != nullptr);
+  REQUIRE (rebuilt);
+}
+
+TEST_CASE ("ZCA whitening separates correlated background subspace where raw and Rank-1 fail",
+           "[zca][modality_agnostic][unit]")
+{
+  namespace zca = cortext::operations::zca_whitening_internal;
+  constexpr int kDim = 256;
+
+  auto make_vec = [&] (float c0, float c1, float c10, int extra_axis = -1,
+                       float c_extra = 0.0f) {
+    Eigen::VectorXf v = Eigen::VectorXf::Zero (kDim);
+    v[0] = c0;
+    v[1] = c1;
+    v[10] = c10;
+    if (extra_axis >= 0 && extra_axis < kDim)
+      v[extra_axis] = c_extra;
+    v.normalize ();
+    return v;
+  };
+
+  // Axis 0: shared cone mean (removed by Rank-1).
+  // Axis 1: zero-mean high-variance correlated background axis (NOT removed by Rank-1!).
+  // Axis 10: low-variance semantic target axis.
+  const Eigen::VectorXf query = make_vec (0.65f, 0.65f, 0.35f);
+  const Eigen::VectorXf distractor = make_vec (0.65f, 0.76f, 0.0f);
+  const Eigen::VectorXf target = make_vec (0.65f, 0.0f, 0.76f);
+
+  // Verify BOTH raw cosine AND Rank-1 beta=0.70 rank distractor strictly above target!
+  REQUIRE (query.dot (distractor) > query.dot (target));
+  {
+    Eigen::VectorXf mu0 = Eigen::VectorXf::Zero (kDim);
+    mu0[0] = 1.0f;
+    Eigen::VectorXf qr1 = (query - 0.70f * mu0.dot (query) * mu0).normalized ();
+    Eigen::VectorXf dr1
+        = (distractor - 0.70f * mu0.dot (distractor) * mu0).normalized ();
+    Eigen::VectorXf tr1
+        = (target - 0.70f * mu0.dot (target) * mu0).normalized ();
+    REQUIRE (qr1.dot (dr1) > qr1.dot (tr1));
+  }
+
+  auto run_graph = [&] (const char *zca_env, int bg_count) {
+    cortext::testing::ScopedEnvVar ma ("CORTEXT_MODALITY_AGNOSTIC", "1");
+    cortext::testing::ScopedEnvVar sm ("CORTEXT_STANDING_MODE", "off");
+    cortext::testing::ScopedEnvVar ab ("CORTEXT_ANISOTROPY_BETA", "0.70");
+    cortext::testing::ScopedEnvVar ze ("CORTEXT_ZCA_ENABLED", zca_env);
+
+    auto store = std::shared_ptr<Store> (SQLiteStore::Create (":memory:"));
+    cortext::testing::InitializeCoreSchema (*store);
+
+    ProcessorContext p_ctx;
+    auto seed = [&] (long long id, const Eigen::VectorXf &v, long long ts) {
+      std::vector<float> fv (v.data (), v.data () + v.size ());
+      auto tx = store->Begin ();
+      tx->Execute (
+          "INSERT INTO embeddings (embedding, created_at) VALUES (?, ?)",
+          { fv, ts });
+      const long long emb_id
+          = store::AnyToLongLong (
+                tx->Execute ("SELECT last_insert_rowid() AS id", {})[0].at (
+                    "id"))
+                .value ();
+      tx->Execute (
+          "INSERT INTO memories ("
+          "  memory_id, embedding_id, source_id, kind, start_ts, end_ts, "
+          "  n_signals, modality, s_max, s_avg, s_emotion_max, s_arousal_avg, "
+          "  boundary_score, drift_mag, created_at, source_origin, strength"
+          ") VALUES (?, ?, 's', 'LONG_TERM', ?, ?, 1, 'text', 0.5, 0.5, "
+          "0.0, 0.0, 0.5, 0.0, ?, 'source', 1.0)",
+          { id, emb_id, ts, ts, ts });
+      tx->Commit ();
+
+      ProcessorContext::RetrievalSurfaceEntry entry;
+      entry.memory_id = id;
+      entry.embedding_id = emb_id;
+      entry.start_ts = ts;
+      entry.kind = "LONG_TERM";
+      entry.source_id = "s";
+      entry.modality = "text";
+      entry.embedding = internal::SharedEmbedding (v);
+      p_ctx.UpsertRetrievalSurface (std::move (entry));
+    };
+
+    seed (1, distractor, 1000);
+    seed (2, target, 2000);
+    // Symmetric +/- on axis 1 gives zero mean along axis 1 (invisible to Rank-1)
+    // and massive variance along axis 1 (whitened down by ZCA!).
+    for (int i = 0; i < bg_count; ++i)
+      {
+        const float sign = (i % 2 == 0) ? 1.0f : -1.0f;
+        const int extra = 12 + (i % (kDim - 12));
+        const Eigen::VectorXf bg = make_vec (0.65f, sign * 0.75f, 0.0f, extra, 0.08f);
+        seed (10 + i, bg, 3000 + i * 100);
+      }
+
+    SignalProcessor::Config cfg;
+    Signal q_sig;
+    q_sig.modality = "text";
+    q_sig.source_id = "q";
+    q_sig.timestamp = 100000;
+    q_sig.retention = Retention::Ephemeral;
+    q_sig.embedding = query;
+
+    OperationContext op_ctx (q_sig, p_ctx, cfg);
+    op_ctx.SetShouldCheckRetrieval (true);
+    auto tx = store->Begin ();
+    operations::GraphAugmentedRetrieveCandidates op;
+    op.Execute (op_ctx, *tx);
+    tx->Commit ();
+
+    REQUIRE ((op_ctx.GetSignal ().embedding - query).norm ()
+             == Catch::Approx (0.0f).margin (1e-6f));
+    const auto &cands = op_ctx.GetRetrievedMemoryCandidates ();
+    REQUIRE_FALSE (cands.empty ());
+    return std::make_tuple (cands.front ().memory_id,
+                            op_ctx.GetOperationTimings (),
+                            p_ctx.zca_whitening_state);
+  };
+
+  // ZCA disabled -> Rank1_B70 runs and distractor (id=1) wins!
+  {
+    const auto [top_id, timings, zca_st] = run_graph ("0", 60);
+    REQUIRE (top_id == 1);
+    REQUIRE (zca_st == nullptr);
+    REQUIRE (timings.at ("GraphRetrieve.zca_build_ms") == Catch::Approx (0.0));
+    REQUIRE (timings.at ("GraphRetrieve.zca_rescore_ms") == Catch::Approx (0.0));
+  }
+
+  // ZCA enabled with < 16 samples -> graceful fallback to Rank1_B70!
+  {
+    const auto [top_id, timings, zca_st] = run_graph ("1", 10); // total = 12 < 16
+    REQUIRE (top_id == 1);
+    REQUIRE (zca_st == nullptr);
+    REQUIRE (timings.at ("GraphRetrieve.zca_build_ms") == Catch::Approx (0.0));
+  }
+
+  // ZCA enabled with >= 16 samples -> whitens correlated axis 1 and target (id=2) wins #1!
+  {
+    const auto [top_id, timings, zca_st] = run_graph ("1", 60);
+    REQUIRE (top_id == 2);
+    REQUIRE (zca_st != nullptr);
+    REQUIRE (zca_st->valid);
+    REQUIRE (timings.at ("GraphRetrieve.zca_build_ms") > 0.0);
+    REQUIRE (timings.at ("GraphRetrieve.zca_rescore_ms") > 0.0);
+
+    // MemberVectorIndex SearchZca separates the exact same correlated subspace!
+    internal::MemberVectorIndex idx;
+    idx.dim = kDim;
+    auto push_member = [&] (long long sig_id, const Eigen::VectorXf &v) {
+      const float max_abs = v.cwiseAbs ().maxCoeff ();
+      const float scale = max_abs / 127.0f;
+      idx.signal_ids.push_back (sig_id);
+      idx.scales.push_back (scale);
+      for (int i = 0; i < kDim; ++i)
+        idx.codes.push_back (static_cast<std::int8_t> (
+            std::lround (std::clamp (v[i] / scale, -127.0f, 127.0f))));
+    };
+    push_member (201, distractor);
+    push_member (202, target);
+
+    zca::QueryProjection qp;
+    REQUIRE (zca::BuildQueryProjection (zca_st, query, qp));
+    double member_rescore_ms = 0.0;
+    const auto zca_hits = operations::member_vector_index_internal::SearchZca (
+        idx, qp, 2, &member_rescore_ms);
+    REQUIRE (zca_hits.size () == 2);
+    REQUIRE (zca_hits.front ().first == 202);
+    REQUIRE (member_rescore_ms >= 0.0);
+  }
+
+  // End-to-end Cortext facade: Context::embedding stays bit-identical with ZCA on vs off,
+  // and steady-state second query pays 0.0 ms zca_build_ms.
+  {
+    cortext::testing::ScopedEnvVar enc ("CORTEXT_ENCODER", "aist");
+    cortext::testing::ScopedEnvVar ma ("CORTEXT_MODALITY_AGNOSTIC", "1");
+    auto store = std::shared_ptr<Store> (SQLiteStore::Create (":memory:"));
+    Cortext::Config cfg;
+    auto ctx = Cortext::Create (cfg, store);
+
+    for (int i = 0; i < 20; ++i)
+      {
+        (void)ctx->ProcessTextAt (
+            "Daily journal record " + std::to_string (i)
+                + " covering astronomy, tea, and hiking trails.",
+            "src_" + std::to_string (i),
+            static_cast<std::uint64_t> (1000 + i * 1000), Retention::Durable);
+      }
+    const std::string query_text = "What hiking trails did we talk about?";
+    std::vector<float> emb_zca_off;
+    {
+      cortext::testing::ScopedEnvVar ze ("CORTEXT_ZCA_ENABLED", "0");
+      const auto out_off
+          = ctx->ProcessTextAt (query_text, "q", 50000, Retention::Ephemeral);
+      emb_zca_off = out_off.embedding;
+    }
+    std::vector<float> emb_zca_on;
+    {
+      cortext::testing::ScopedEnvVar ze ("CORTEXT_ZCA_ENABLED", "1");
+      const auto out_cold
+          = ctx->ProcessTextAt (query_text, "q", 51000, Retention::Ephemeral);
+      emb_zca_on = out_cold.embedding;
+      REQUIRE (out_cold.output.operation_ms.count ("GraphRetrieve.zca_build_ms")
+               == 1);
+      REQUIRE (out_cold.output.operation_ms.at ("GraphRetrieve.zca_build_ms")
+               > 0.0);
+      REQUIRE (
+          out_cold.output.operation_ms.count ("GraphRetrieve.zca_rescore_ms")
+          == 1);
+
+      // Second query must reuse cached ZCA operator (0.0 ms eigendecomp!).
+      const auto out_warm
+          = ctx->ProcessTextAt (query_text, "q", 52000, Retention::Ephemeral);
+      REQUIRE (out_warm.output.operation_ms.at ("GraphRetrieve.zca_build_ms")
+               == Catch::Approx (0.0));
+    }
+    REQUIRE_FALSE (emb_zca_off.empty ());
+    REQUIRE (emb_zca_on.size () == emb_zca_off.size ());
+    for (std::size_t i = 0; i < emb_zca_off.size (); ++i)
+      {
+        REQUIRE (emb_zca_on[i] == Catch::Approx (emb_zca_off[i]).margin (1e-6f));
       }
   }
 }

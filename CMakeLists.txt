@@ -341,6 +341,7 @@ add_library(cortext
     src/operations/embedding_prediction_error.cpp
     src/operations/constructive_recall_internal.cpp
     src/operations/graph_retrieval.cpp
+    src/operations/zca_whitening_internal.cpp
     src/operations/member_vector_index_internal.cpp
     src/operations/cross_modal_index_internal.cpp
     src/operations/sparse_retrieval_route_internal.cpp

@@ -194,4 +194,58 @@ AnisotropyProjectionBeta ()
   return ModalityAgnosticEnabled () ? kDefaultModalityAgnosticBeta : 0.0;
 }
 
+/// Closed-form regularized ZCA whitening toggle on top of Rank-1 projection.
+/// Reads CORTEXT_ZCA_ENABLED (0|1) when set; otherwise enabled by default when
+/// CORTEXT_MODALITY_AGNOSTIC=1 and AnisotropyProjectionBeta() > 0.0, and
+/// disabled when CORTEXT_MODALITY_AGNOSTIC is off so legacy AIST stays
+/// bit-identical.
+inline bool
+ZcaWhiteningEnabled ()
+{
+  if (const auto enabled = detail::ParseEnvBool ("CORTEXT_ZCA_ENABLED"))
+    {
+      return *enabled;
+    }
+  return ModalityAgnosticEnabled () && AnisotropyProjectionBeta () > 0.0;
+}
+
+/// Base trace-scaled regularization floor eps0 for ZCA whitening
+/// (eps_eff = tr(C) * (eps0 + c / N_total)). Defaults to 0.05.
+inline double
+ZcaEps0 ()
+{
+  constexpr double kDefaultEps0 = 0.05;
+  if (const auto override_eps = detail::ParseEnvDouble ("CORTEXT_ZCA_EPS"))
+    {
+      return std::clamp (*override_eps, 1e-6, 100.0);
+    }
+  return kDefaultEps0;
+}
+
+/// Adaptive finite-sample shrinkage constant c for ZCA whitening
+/// (eps_eff = tr(C) * (eps0 + c / N_total)). Defaults to 15.0.
+inline double
+ZcaAdaptC ()
+{
+  constexpr double kDefaultAdaptC = 15.0;
+  if (const auto override_c = detail::ParseEnvDouble ("CORTEXT_ZCA_ADAPT_C"))
+    {
+      return std::clamp (*override_c, 0.0, 1e6);
+    }
+  return kDefaultAdaptC;
+}
+
+/// Fractional whitening exponent p in W = U diag((lambda + eps_eff)^(-p)) U^T.
+/// Defaults to 0.50 (standard ZCA square-root whitening).
+inline double
+ZcaPower ()
+{
+  constexpr double kDefaultPower = 0.50;
+  if (const auto override_p = detail::ParseEnvDouble ("CORTEXT_ZCA_POWER"))
+    {
+      return std::clamp (*override_p, 0.0, 2.0);
+    }
+  return kDefaultPower;
+}
+
 } // namespace cortext::operations::modality_agnostic_internal

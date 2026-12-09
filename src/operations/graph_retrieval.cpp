@@ -11,6 +11,7 @@
 #include "modality_agnostic_config_internal.hpp"
 #include "standing_memory_internal.hpp"
 #include "temporal_seed_internal.hpp"
+#include "zca_whitening_internal.hpp"
 #include "cortext/core/knobs.hpp"
 #include "cortext/core/utils.hpp"
 #include "cortext/processor/operation_context.hpp"
@@ -197,6 +198,83 @@ TryBuildRank1Projection (const ProcessorContext &p_ctx,
   out.q_proj_dot_mu = static_cast<double> (out.q_proj.dot (out.mu_hat));
   out.beta_quad = clamped_beta * (2.0 - clamped_beta);
   return true;
+}
+
+inline float
+CosineDistanceToUnitQuery (const Eigen::VectorXf &unit_query,
+                           const internal::SharedEmbedding &target)
+{
+  const float n = target.Norm ();
+  if (!std::isfinite (n) || n <= 1e-9f)
+    {
+      return 2.0f;
+    }
+  return 1.0f - (unit_query.dot (target.View ()) / n);
+}
+
+template <typename EmbeddingAccessor, typename TieBreakLess>
+std::unordered_map<std::size_t, double>
+ApplyZcaStage2Rescore (
+    std::vector<historical_surface_search_cache_internal::RankedEntry> &ranked,
+    const zca_whitening_internal::QueryProjection &zca,
+    std::size_t stage1_top_k, int embedding_dim,
+    EmbeddingAccessor &&embedding_of, TieBreakLess &&tie_break_less,
+    double *zca_rescore_ms)
+{
+  std::unordered_map<std::size_t, double> zca_scores;
+  if (ranked.empty () || !zca.state || !zca.state->valid || embedding_dim <= 0)
+    {
+      return zca_scores;
+    }
+
+  const auto by_stage1 = [&tie_break_less] (
+      const historical_surface_search_cache_internal::RankedEntry &a,
+      const historical_surface_search_cache_internal::RankedEntry &b) {
+    if (a.distance != b.distance)
+      {
+        return a.distance < b.distance;
+      }
+    return tie_break_less (a.index, b.index);
+  };
+
+  const std::size_t k_s1 = std::min (ranked.size (), stage1_top_k);
+  if (k_s1 < ranked.size ())
+    {
+      std::nth_element (ranked.begin (),
+                        ranked.begin () + static_cast<std::ptrdiff_t> (k_s1),
+                        ranked.end (), by_stage1);
+    }
+
+  const auto rescore_started = std::chrono::steady_clock::now ();
+  Eigen::MatrixXf cols (embedding_dim, static_cast<Eigen::Index> (k_s1));
+  for (std::size_t j = 0; j < k_s1; ++j)
+    {
+      cols.col (static_cast<Eigen::Index> (j))
+          = embedding_of (ranked[j].index);
+    }
+  std::vector<double> scores;
+  zca_whitening_internal::ScoreColumns (zca, cols, scores);
+  if (zca_rescore_ms != nullptr)
+    {
+      *zca_rescore_ms += std::chrono::duration<double, std::milli> (
+                             std::chrono::steady_clock::now ()
+                             - rescore_started)
+                             .count ();
+    }
+
+  zca_scores.reserve (k_s1);
+  for (std::size_t j = 0; j < k_s1; ++j)
+    {
+      zca_scores.emplace (ranked[j].index, scores[j]);
+      ranked[j].distance = 1.0f - static_cast<float> (scores[j]);
+    }
+  // Keep any non-rescored tail strictly after all Stage-2 rescored entries
+  // (Stage-2 distance lies in [0, 2]; tail lies in [3, +inf)).
+  for (std::size_t j = k_s1; j < ranked.size (); ++j)
+    {
+      ranked[j].distance = 3.0f + std::max (0.0f, ranked[j].distance);
+    }
+  return zca_scores;
 }
 
 bool
@@ -527,7 +605,10 @@ LoadHistoricalSeedRowsFromCache (
     long long exclusion_ts, int candidate_limit,
     double duplicate_threshold, SeedCacheProfile *profile,
     const Rank1AnisotropyProjection *anisotropy = nullptr,
-    double *rank1_proj_ms = nullptr)
+    double *rank1_proj_ms = nullptr,
+    const zca_whitening_internal::QueryProjection *zca = nullptr,
+    std::size_t zca_stage1_top_k = zca_whitening_internal::kStage1MinCandidates,
+    double *zca_rescore_ms = nullptr)
 {
   const auto state
       = historical_surface_search_cache_internal::Find (p_ctx);
@@ -550,14 +631,19 @@ LoadHistoricalSeedRowsFromCache (
       distance_scratch.resize (embedding_count);
       for (std::size_t index = 0; index < embedding_count; ++index)
         distance_scratch[index]
-            = anisotropy != nullptr
-                  ? (1.0f
-                     - static_cast<float> (CosineCentered (
-                         *anisotropy, state->entries[index].embedding.View ())))
-                  : historical_surface_search_cache_internal::
-                        RowSquaredDistance (state->entries[index].embedding,
-                                            query_embedding);
-      if (anisotropy != nullptr && rank1_proj_ms != nullptr)
+            = zca != nullptr
+                  ? CosineDistanceToUnitQuery (
+                        zca->q_ann, state->entries[index].embedding)
+                  : anisotropy != nullptr
+                        ? (1.0f
+                           - static_cast<float> (CosineCentered (
+                               *anisotropy,
+                               state->entries[index].embedding.View ())))
+                        : historical_surface_search_cache_internal::
+                              RowSquaredDistance (
+                                  state->entries[index].embedding,
+                                  query_embedding);
+      if (zca == nullptr && anisotropy != nullptr && rank1_proj_ms != nullptr)
         *rank1_proj_ms += std::chrono::duration<double, std::milli> (
                               std::chrono::steady_clock::now ()
                               - distance_started)
@@ -620,17 +706,21 @@ LoadHistoricalSeedRowsFromCache (
       for (auto &candidate : ranked)
         {
           candidate.distance
-              = anisotropy != nullptr
-                    ? (1.0f
-                       - static_cast<float> (CosineCentered (
-                           *anisotropy,
-                           state->entries[candidate.index].embedding.View ())))
-                    : historical_surface_search_cache_internal::
-                          RowBlockSquaredDistance (
-                              state->entries[candidate.index].embedding,
-                              query_embedding);
+              = zca != nullptr
+                    ? CosineDistanceToUnitQuery (
+                          zca->q_ann, state->entries[candidate.index].embedding)
+                    : anisotropy != nullptr
+                          ? (1.0f
+                             - static_cast<float> (CosineCentered (
+                                 *anisotropy,
+                                 state->entries[candidate.index]
+                                     .embedding.View ())))
+                          : historical_surface_search_cache_internal::
+                                RowBlockSquaredDistance (
+                                    state->entries[candidate.index].embedding,
+                                    query_embedding);
         }
-      if (anisotropy != nullptr && rank1_proj_ms != nullptr)
+      if (zca == nullptr && anisotropy != nullptr && rank1_proj_ms != nullptr)
         *rank1_proj_ms += std::chrono::duration<double, std::milli> (
                               std::chrono::steady_clock::now ()
                               - distance_started)
@@ -639,6 +729,20 @@ LoadHistoricalSeedRowsFromCache (
         profile->distance_rows += ranked.size ();
       AddSeedCachePhaseTime (profile, &SeedCacheProfile::distance_ms,
                              distance_started);
+    }
+  std::unordered_map<std::size_t, double> zca_scores;
+  if (zca != nullptr)
+    {
+      zca_scores = ApplyZcaStage2Rescore (
+          ranked, *zca, zca_stage1_top_k, embedding_dim,
+          [&state] (std::size_t idx) {
+            return state->entries[idx].embedding.View ();
+          },
+          [&state] (std::size_t a, std::size_t b) {
+            return state->entries[a].embedding_id
+                   < state->entries[b].embedding_id;
+          },
+          zca_rescore_ms);
     }
   auto by_distance = [&state] (
                          const historical_surface_search_cache_internal::RankedEntry &a,
@@ -685,11 +789,18 @@ LoadHistoricalSeedRowsFromCache (
         {
           continue;
         }
-      rows.push_back (
-          { { "memory_id", eligible_reference->memory_id },
-            { "embedding_id", entry.embedding_id },
-            { "start_ts", eligible_reference->start_ts },
-            { "embedding", ToFloatVector (entry.embedding) } });
+      std::map<std::string, std::any> row {
+        { "memory_id", eligible_reference->memory_id },
+        { "embedding_id", entry.embedding_id },
+        { "start_ts", eligible_reference->start_ts },
+        { "embedding", ToFloatVector (entry.embedding) }
+      };
+      if (const auto zca_it = zca_scores.find (candidate.index);
+          zca_it != zca_scores.end ())
+        {
+          row.emplace ("zca_score", zca_it->second);
+        }
+      rows.push_back (std::move (row));
     }
   AddSeedCachePhaseTime (profile, &SeedCacheProfile::rows_ms, rows_started);
   return rows;
@@ -705,7 +816,10 @@ LoadCurrentSeedRowsFromCacheRoute (
     bool sqlite_sparse_route_enabled,
     std::size_t sparse_route_capacity,
     const Rank1AnisotropyProjection *anisotropy = nullptr,
-    double *rank1_proj_ms = nullptr)
+    double *rank1_proj_ms = nullptr,
+    const zca_whitening_internal::QueryProjection *zca = nullptr,
+    std::size_t zca_stage1_top_k = zca_whitening_internal::kStage1MinCandidates,
+    double *zca_rescore_ms = nullptr)
 {
   const auto state
       = historical_surface_search_cache_internal::Find (p_ctx);
@@ -755,12 +869,15 @@ LoadCurrentSeedRowsFromCacheRoute (
                   = sqlite_route->ActivationSearchNodeBudget ();
             }
         }
+      const std::size_t route_k
+          = zca != nullptr
+                ? std::max (sparse_route_capacity, zca_stage1_top_k)
+                : sparse_route_capacity;
       const auto memory_ids = sqlite_route
                                   ? sqlite_route->SearchActivated (
                                       query_embedding)
                               : route
-                                  ? route->Search (query_embedding,
-                                                   sparse_route_capacity)
+                                  ? route->Search (query_embedding, route_k)
                                   : std::nullopt;
       if (!memory_ids)
         {
@@ -799,7 +916,7 @@ LoadCurrentSeedRowsFromCacheRoute (
 
   const auto distance_started = std::chrono::steady_clock::now ();
   auto &distance_scratch = state->distance_scratch;
-  if (!use_sparse_route)
+  if (!use_sparse_route && zca == nullptr)
     {
       distance_scratch.resize (entry_count);
       if (anisotropy != nullptr)
@@ -859,17 +976,20 @@ LoadCurrentSeedRowsFromCacheRoute (
           || surface.start_ts >= exclusion_ts)
         continue;
       const float distance
-          = use_sparse_route
-                ? (anisotropy != nullptr
-                       ? (1.0f
-                          - static_cast<float> (CosineCentered (
-                              *anisotropy, entry.embedding.View ())))
-                       : (entry.embedding.View () - query_embedding)
-                             .squaredNorm ())
-                : distance_scratch[index];
+          = zca != nullptr
+                ? CosineDistanceToUnitQuery (zca->q_ann, entry.embedding)
+                : use_sparse_route
+                      ? (anisotropy != nullptr
+                             ? (1.0f
+                                - static_cast<float> (CosineCentered (
+                                    *anisotropy, entry.embedding.View ())))
+                             : (entry.embedding.View () - query_embedding)
+                                   .squaredNorm ())
+                      : distance_scratch[index];
       ranked.push_back ({ index, distance });
     }
-  if (use_sparse_route && anisotropy != nullptr && rank1_proj_ms != nullptr)
+  if (use_sparse_route && zca == nullptr && anisotropy != nullptr
+      && rank1_proj_ms != nullptr)
     *rank1_proj_ms += std::chrono::duration<double, std::milli> (
                           std::chrono::steady_clock::now ()
                           - sparse_rescore_started)
@@ -887,6 +1007,20 @@ LoadCurrentSeedRowsFromCacheRoute (
   if (use_sparse_route
       && ranked.size () < static_cast<std::size_t> (candidate_limit))
     return std::nullopt;
+  std::unordered_map<std::size_t, double> zca_scores;
+  if (zca != nullptr)
+    {
+      zca_scores = ApplyZcaStage2Rescore (
+          ranked, *zca, zca_stage1_top_k, embedding_dim,
+          [&state] (std::size_t idx) {
+            return state->current_entries[idx].embedding.View ();
+          },
+          [&state] (std::size_t a, std::size_t b) {
+            return state->current_entries[a].memory_id
+                   < state->current_entries[b].memory_id;
+          },
+          zca_rescore_ms);
+    }
   auto by_distance = [&state] (
                          const historical_surface_search_cache_internal::RankedEntry &a,
                          const historical_surface_search_cache_internal::RankedEntry &b) {
@@ -933,11 +1067,18 @@ LoadCurrentSeedRowsFromCacheRoute (
           return std::nullopt;
         }
       const auto &surface = p_ctx.retrieval_surface_cache[surface_it->second];
-      rows.push_back (
-          { { "memory_id", entry.memory_id },
-            { "embedding_id", entry.embedding_id },
-            { "start_ts", surface.start_ts },
-            { "embedding", ToFloatVector (entry.embedding) } });
+      std::map<std::string, std::any> row {
+        { "memory_id", entry.memory_id },
+        { "embedding_id", entry.embedding_id },
+        { "start_ts", surface.start_ts },
+        { "embedding", ToFloatVector (entry.embedding) }
+      };
+      if (const auto zca_it = zca_scores.find (candidate.index);
+          zca_it != zca_scores.end ())
+        {
+          row.emplace ("zca_score", zca_it->second);
+        }
+      rows.push_back (std::move (row));
     }
   AddSeedCachePhaseTime (profile, &SeedCacheProfile::rows_ms, rows_started);
   return rows;
@@ -961,13 +1102,17 @@ LoadCurrentSeedRowsFromCache (
     bool sqlite_sparse_route_enabled,
     std::size_t sparse_route_capacity,
     const Rank1AnisotropyProjection *anisotropy = nullptr,
-    double *rank1_proj_ms = nullptr)
+    double *rank1_proj_ms = nullptr,
+    const zca_whitening_internal::QueryProjection *zca = nullptr,
+    std::size_t zca_stage1_top_k = zca_whitening_internal::kStage1MinCandidates,
+    double *zca_rescore_ms = nullptr)
 {
   auto rows = LoadCurrentSeedRowsFromCacheRoute (
       store, p_ctx, query_embedding, exclusion_ts, candidate_limit,
       duplicate_threshold, profile,
       sparse_route_enabled, sqlite_sparse_route_enabled,
-      sparse_route_capacity, anisotropy, rank1_proj_ms);
+      sparse_route_capacity, anisotropy, rank1_proj_ms, zca, zca_stage1_top_k,
+      zca_rescore_ms);
   if (rows || !sparse_route_enabled)
     return rows;
   if (profile)
@@ -975,7 +1120,8 @@ LoadCurrentSeedRowsFromCache (
   return LoadCurrentSeedRowsFromCacheRoute (
       store, p_ctx, query_embedding, exclusion_ts, candidate_limit,
       duplicate_threshold, profile, false, false,
-      sparse_route_capacity, anisotropy, rank1_proj_ms);
+      sparse_route_capacity, anisotropy, rank1_proj_ms, zca, zca_stage1_top_k,
+      zca_rescore_ms);
 }
 
 std::optional<std::vector<std::map<std::string, std::any>>>
@@ -984,7 +1130,10 @@ LoadCurrentSeedRowsFromProcessorSurface (
     long long exclusion_ts, int candidate_limit,
     double duplicate_threshold,
     const Rank1AnisotropyProjection *anisotropy = nullptr,
-    double *rank1_proj_ms = nullptr)
+    double *rank1_proj_ms = nullptr,
+    const zca_whitening_internal::QueryProjection *zca = nullptr,
+    std::size_t zca_stage1_top_k = zca_whitening_internal::kStage1MinCandidates,
+    double *zca_rescore_ms = nullptr)
 {
   const int embedding_dim = static_cast<int> (query_embedding.size ());
   if (embedding_dim <= 0 || candidate_limit <= 0)
@@ -1010,17 +1159,38 @@ LoadCurrentSeedRowsFromProcessorSurface (
           return std::nullopt;
         }
       const float distance
-          = anisotropy != nullptr
-                ? (1.0f
-                   - static_cast<float> (CosineCentered (
-                       *anisotropy, surface.embedding.View ())))
-                : (surface.embedding.View () - query_embedding).squaredNorm ();
+          = zca != nullptr
+                ? (surface.embedding_norm > 1e-9f
+                       ? (1.0f
+                          - zca->q_ann.dot (surface.embedding.View ())
+                                / surface.embedding_norm)
+                       : 2.0f)
+                : anisotropy != nullptr
+                      ? (1.0f
+                         - static_cast<float> (CosineCentered (
+                             *anisotropy, surface.embedding.View ())))
+                      : (surface.embedding.View () - query_embedding)
+                            .squaredNorm ();
       ranked.push_back ({ index, distance });
     }
-  if (anisotropy != nullptr && rank1_proj_ms != nullptr)
+  if (zca == nullptr && anisotropy != nullptr && rank1_proj_ms != nullptr)
     *rank1_proj_ms += std::chrono::duration<double, std::milli> (
                           std::chrono::steady_clock::now () - rescore_started)
                           .count ();
+  std::unordered_map<std::size_t, double> zca_scores;
+  if (zca != nullptr)
+    {
+      zca_scores = ApplyZcaStage2Rescore (
+          ranked, *zca, zca_stage1_top_k, embedding_dim,
+          [&p_ctx] (std::size_t idx) {
+            return p_ctx.retrieval_surface_cache[idx].embedding.View ();
+          },
+          [&p_ctx] (std::size_t a, std::size_t b) {
+            return p_ctx.retrieval_surface_cache[a].memory_id
+                   < p_ctx.retrieval_surface_cache[b].memory_id;
+          },
+          zca_rescore_ms);
+    }
   std::sort (ranked.begin (), ranked.end (), [&p_ctx] (const auto &a,
                                                         const auto &b) {
     if (a.distance != b.distance)
@@ -1042,11 +1212,18 @@ LoadCurrentSeedRowsFromProcessorSurface (
     {
       const auto &surface
           = p_ctx.retrieval_surface_cache[candidate.index];
-      rows.push_back (
-          { { "memory_id", surface.memory_id },
-            { "embedding_id", surface.embedding_id },
-            { "start_ts", surface.start_ts },
-            { "embedding", ToFloatVector (surface.embedding) } });
+      std::map<std::string, std::any> row {
+        { "memory_id", surface.memory_id },
+        { "embedding_id", surface.embedding_id },
+        { "start_ts", surface.start_ts },
+        { "embedding", ToFloatVector (surface.embedding) }
+      };
+      if (const auto zca_it = zca_scores.find (candidate.index);
+          zca_it != zca_scores.end ())
+        {
+          row.emplace ("zca_score", zca_it->second);
+        }
+      rows.push_back (std::move (row));
     }
   return rows;
 }
@@ -1641,26 +1818,40 @@ SearchMemberVectors (ProcessorContext &p_ctx, Transaction &tx,
                      const Eigen::VectorXf &query, int embedding_dim,
                      std::size_t limit, std::size_t *index_size,
                      std::size_t *refresh_rows, double *warm_wait_ms,
-                     const Rank1AnisotropyProjection *anisotropy = nullptr)
+                     const Rank1AnisotropyProjection *anisotropy = nullptr,
+                     const zca_whitening_internal::QueryProjection *zca = nullptr,
+                     double *zca_rescore_ms = nullptr,
+                     bool already_refreshed = false)
 {
   namespace members = member_vector_index_internal;
   if (!p_ctx.member_vector_index)
     p_ctx.member_vector_index
         = std::make_shared<internal::MemberVectorIndex> ();
   auto &index = *p_ctx.member_vector_index;
-  const std::size_t read
-      = members::Refresh (index, tx, embedding_dim, warm_wait_ms);
-  if (refresh_rows)
-    *refresh_rows = read;
-  if (index_size)
-    *index_size = index.signal_ids.size ();
+  if (!already_refreshed)
+    {
+      const std::size_t read
+          = members::Refresh (index, tx, embedding_dim, warm_wait_ms);
+      if (refresh_rows)
+        *refresh_rows = read;
+      if (index_size)
+        *index_size = index.signal_ids.size ();
+    }
   // Over-fetch: several best members can share one memory.
+  // Under ZCA, bound Stage-1 member fetch to max(64, limit * 3) (64 at default
+  // limit=20) so Stage-2 GEMM rescoring stays strictly bounded O(1).
   const auto hits
-      = anisotropy != nullptr
-            ? members::SearchCentered (
-                  index, anisotropy->q_proj, anisotropy->mu_hat,
-                  static_cast<float> (anisotropy->beta), limit * 4)
-            : members::Search (index, query, limit * 4);
+      = zca != nullptr
+            ? members::SearchZca (
+                  index, *zca,
+                  std::max<std::size_t> (
+                      limit * 3, zca_whitening_internal::kStage1MinCandidates),
+                  zca_rescore_ms)
+            : anisotropy != nullptr
+                  ? members::SearchCentered (
+                        index, anisotropy->q_proj, anisotropy->mu_hat,
+                        static_cast<float> (anisotropy->beta), limit * 4)
+                  : members::Search (index, query, limit * 4);
   if (hits.empty ())
     return {};
   std::string ids;
@@ -1897,7 +2088,9 @@ SelectStandingSignals (const ProcessorContext &p_ctx, Transaction &tx,
                        const Signal &signal, long long exclusion_ts,
                        int embedding_dim, double rrf_k,
                        modality_agnostic_internal::StandingMode mode,
-                       const Rank1AnisotropyProjection *anisotropy = nullptr)
+                       const Rank1AnisotropyProjection *anisotropy = nullptr,
+                       const zca_whitening_internal::QueryProjection *zca = nullptr,
+                       double *zca_rescore_ms = nullptr)
 {
   namespace standing = standing_memory_internal;
   if (mode == modality_agnostic_internal::StandingMode::Off)
@@ -1916,9 +2109,16 @@ SelectStandingSignals (const ProcessorContext &p_ctx, Transaction &tx,
   dense.reserve (rows.size ());
   members.reserve (rows.size ());
   Eigen::VectorXf vec;
-  const bool use_centered
+  const bool use_zca
       = mode == modality_agnostic_internal::StandingMode::Embedding
+        && zca != nullptr;
+  const bool use_centered
+      = !use_zca
+        && mode == modality_agnostic_internal::StandingMode::Embedding
         && anisotropy != nullptr;
+  std::vector<Eigen::VectorXf> zca_vecs;
+  if (use_zca)
+    zca_vecs.reserve (rows.size ());
   for (const auto &row : rows)
     {
       const long long signal_id = AnyLongLong (row, "signal_id");
@@ -1931,10 +2131,18 @@ SelectStandingSignals (const ProcessorContext &p_ctx, Transaction &tx,
       const bool own = emb != row.end () && emb->second.has_value ()
                        && AnyToEmbedding (emb->second, embedding_dim, vec);
       const Eigen::VectorXf &target_vec = own ? vec : candidate->embedding;
-      const double score
-          = use_centered ? CosineCentered (*anisotropy, target_vec)
-                         : Cosine (signal.embedding, target_vec);
-      dense.emplace_back (signal_id, score);
+      if (use_zca)
+        {
+          dense.emplace_back (signal_id, 0.0);
+          zca_vecs.push_back (target_vec);
+        }
+      else
+        {
+          const double score
+              = use_centered ? CosineCentered (*anisotropy, target_vec)
+                             : Cosine (signal.embedding, target_vec);
+          dense.emplace_back (signal_id, score);
+        }
       memory_of[signal_id] = memory_id;
       if (mode == modality_agnostic_internal::StandingMode::Text)
         {
@@ -1945,6 +2153,23 @@ SelectStandingSignals (const ProcessorContext &p_ctx, Transaction &tx,
                   ? std::any_cast<std::string> (terms->second)
                   : std::string ());
         }
+    }
+  if (use_zca && !zca_vecs.empty ())
+    {
+      const auto rescore_started = std::chrono::steady_clock::now ();
+      Eigen::MatrixXf cols (embedding_dim,
+                            static_cast<Eigen::Index> (zca_vecs.size ()));
+      for (std::size_t j = 0; j < zca_vecs.size (); ++j)
+        cols.col (static_cast<Eigen::Index> (j)) = zca_vecs[j];
+      std::vector<double> scores;
+      zca_whitening_internal::ScoreColumns (*zca, cols, scores);
+      if (zca_rescore_ms != nullptr)
+        *zca_rescore_ms += std::chrono::duration<double, std::milli> (
+                               std::chrono::steady_clock::now ()
+                               - rescore_started)
+                               .count ();
+      for (std::size_t j = 0; j < dense.size (); ++j)
+        dense[j].second = scores[j];
     }
   if (dense.empty ())
     return {};
@@ -2209,12 +2434,47 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
   };
   auto &p_ctx = context.GetProcessorContext ();
 
+  // Pre-refresh resident member vectors on ephemeral queries before building
+  // the ZCA whitening operator so the very first query builds W on the unified
+  // `all` sample set (LONG_TERM memories + resident member vectors) in one pass.
+  static const MemberSeedConfig member_cfg = LoadMemberSeedConfig ();
+  std::size_t member_index_size = 0;
+  std::size_t member_refresh_rows = 0;
+  double member_warm_wait_ms = 0.0;
+  bool member_index_refreshed = false;
+  if (member_cfg.enabled && member_cfg.limit > 0
+      && signal.retention == Retention::Ephemeral && embedding_dim > 0)
+    {
+      try
+        {
+          if (!p_ctx.member_vector_index)
+            p_ctx.member_vector_index
+                = std::make_shared<internal::MemberVectorIndex> ();
+          member_refresh_rows = member_vector_index_internal::Refresh (
+              *p_ctx.member_vector_index, tx, embedding_dim,
+              &member_warm_wait_ms);
+          member_index_size = p_ctx.member_vector_index->signal_ids.size ();
+          member_index_refreshed = true;
+        }
+      catch (const std::exception &e)
+        {
+          telemetry::LogWarn (
+              "cortext.graph_retrieval.member_unavailable",
+              { telemetry::Attribute::String ("error", e.what ()) });
+        }
+    }
+
   // Rank-1 unified store-wide anisotropy projection (P = I - beta * mu_hat * mu_hat^T)
-  // for ephemeral queries only. Keeps signal.embedding completely untouched so
+  // and optional closed-form regularized ZCA whitening on top of Rank-1 for
+  // ephemeral queries only. Keeps signal.embedding completely untouched so
   // MniGate / InterruptGate / Context::embedding stay in canonical encoder space.
   double rank1_proj_ms = 0.0;
+  double zca_build_ms = 0.0;
+  double zca_rescore_ms = 0.0;
   Rank1AnisotropyProjection anisotropy_proj;
   bool anisotropy_active = false;
+  zca_whitening_internal::QueryProjection zca_query;
+  bool zca_active = false;
   if (signal.retention == Retention::Ephemeral && embedding_dim > 0)
     {
       const double configured_beta
@@ -2229,21 +2489,54 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
                                .count ();
           if (anisotropy_active)
             {
+              if (modality_agnostic_internal::ZcaWhiteningEnabled ())
+                {
+                  const auto zca_state
+                      = zca_whitening_internal::EnsureOperator (
+                          p_ctx, anisotropy_proj.mu_hat, anisotropy_proj.beta,
+                          zca_whitening_internal::ActiveParams (), nullptr,
+                          &zca_build_ms);
+                  if (zca_state)
+                    {
+                      const auto q_started = std::chrono::steady_clock::now ();
+                      zca_active = zca_whitening_internal::BuildQueryProjection (
+                          zca_state, signal.embedding, zca_query);
+                      zca_rescore_ms
+                          += std::chrono::duration<double, std::milli> (
+                                 std::chrono::steady_clock::now () - q_started)
+                                 .count ();
+                    }
+                }
               retrieval_trace::SetLastAnisotropyProjection (
                   ToFloatVector (anisotropy_proj.mu_hat),
-                  static_cast<float> (anisotropy_proj.beta));
+                  static_cast<float> (anisotropy_proj.beta),
+                  zca_active ? zca_query.state : nullptr);
               telemetry::AddCounter (
                   "cortext.retrieval.anisotropy_proj_queries_total", 1);
+              if (zca_active)
+                {
+                  telemetry::AddCounter ("cortext.retrieval.zca_queries_total",
+                                         1);
+                }
             }
         }
     }
   const Rank1AnisotropyProjection *anisotropy_ptr
       = anisotropy_active ? &anisotropy_proj : nullptr;
+  const zca_whitening_internal::QueryProjection *zca_ptr
+      = zca_active ? &zca_query : nullptr;
+  const std::size_t zca_stage1_top_k = std::max<std::size_t> (
+      zca_whitening_internal::kStage1MinCandidates,
+      static_cast<std::size_t> (seed_limit));
   const Eigen::VectorXf &retrieval_query_embedding
-      = anisotropy_active ? anisotropy_proj.q_proj : signal.embedding;
+      = zca_active          ? zca_query.q_ann
+        : anisotropy_active ? anisotropy_proj.q_proj
+                            : signal.embedding;
   const auto score_cosine = [&] (const Eigen::VectorXf &target) {
-    return anisotropy_active ? CosineCentered (anisotropy_proj, target)
-                             : Cosine (signal.embedding, target);
+    return zca_active          ? zca_whitening_internal::ScoreSingle (zca_query,
+                                                                      target)
+           : anisotropy_active ? CosineCentered (anisotropy_proj, target)
+                               : Cosine (signal.embedding, target);
   };
 
   std::vector<std::map<std::string, std::any>> rows;
@@ -2272,7 +2565,8 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
           seed_search_limit, duplicate_threshold,
           seed_cache_profile_ptr, any_sparse_route_enabled,
           sqlite_sparse_route_enabled,
-          sparse_route_capacity, anisotropy_ptr, &rank1_proj_ms);
+          sparse_route_capacity, anisotropy_ptr, &rank1_proj_ms, zca_ptr,
+          zca_stage1_top_k, &zca_rescore_ms);
       std::optional<std::vector<std::map<std::string, std::any>>>
           historical_knn_rows;
       if (any_sparse_route_enabled
@@ -2284,7 +2578,8 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
             p_ctx, retrieval_query_embedding,
             static_cast<long long> (exclusion_ts),
             seed_search_limit, duplicate_threshold,
-            seed_cache_profile_ptr, anisotropy_ptr, &rank1_proj_ms);
+            seed_cache_profile_ptr, anisotropy_ptr, &rank1_proj_ms, zca_ptr,
+            zca_stage1_top_k, &zca_rescore_ms);
       if (current_knn_rows && historical_knn_rows)
         {
           cache_search_available = true;
@@ -2383,7 +2678,8 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
                   static_cast<long long> (exclusion_ts), seed_search_limit,
                   duplicate_threshold, nullptr,
                   any_sparse_route_enabled, sqlite_sparse_route_enabled,
-                  sparse_route_capacity, anisotropy_ptr, &rank1_proj_ms))
+                  sparse_route_capacity, anisotropy_ptr, &rank1_proj_ms,
+                  zca_ptr, zca_stage1_top_k, &zca_rescore_ms))
             {
               cache_search_available = true;
               AppendUniqueRows (rows, std::move (*current_knn_rows),
@@ -2394,7 +2690,8 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
                = LoadCurrentSeedRowsFromProcessorSurface (
                    p_ctx, retrieval_query_embedding,
                    static_cast<long long> (exclusion_ts), seed_search_limit,
-                   duplicate_threshold, anisotropy_ptr, &rank1_proj_ms))
+                   duplicate_threshold, anisotropy_ptr, &rank1_proj_ms, zca_ptr,
+                   zca_stage1_top_k, &zca_rescore_ms))
         {
           cache_search_available = true;
           AppendUniqueRows (rows, std::move (*processor_rows),
@@ -2456,10 +2753,14 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
       start_profile_timing ();
       try
         {
+          const int sql_seed_limit
+              = zca_active
+                    ? std::max (seed_limit, static_cast<int> (zca_stage1_top_k))
+                    : seed_limit;
           auto fallback_rows = LoadEligibleSeedRowsFromSqlFallback (
               tx, retrieval_query_embedding,
               static_cast<long long> (exclusion_ts),
-              seed_limit, fallback_materialization_limit,
+              sql_seed_limit, fallback_materialization_limit,
               duplicate_threshold,
               constructive_recall_enabled,
               surface_search_state && surface_search_state
@@ -2495,7 +2796,8 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
               context.GetStore (), p_ctx, retrieval_query_embedding,
               static_cast<long long> (exclusion_ts), seed_search_limit,
               duplicate_threshold, nullptr, false,
-              false, sparse_route_capacity, anisotropy_ptr, nullptr);
+              false, sparse_route_capacity, anisotropy_ptr, nullptr, zca_ptr,
+              zca_stage1_top_k, nullptr);
         }
     }
   else if (capture_sparse_exact_control && !rows.empty ())
@@ -2513,6 +2815,8 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
                                 bool rows_are_current) {
     std::vector<Candidate> result;
     result.reserve (seed_rows.size ());
+    std::vector<std::size_t> need_zca_indices;
+    std::size_t pre_scored_zca = 0;
     for (const auto &row : seed_rows)
       {
         Candidate candidate;
@@ -2525,17 +2829,67 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
             || !AnyToEmbedding (it_embedding->second, embedding_dim,
                                 candidate.embedding))
           continue;
+        bool embedding_replaced = false;
         if (constructive_recall_enabled)
           {
+            const long long prev_emb_id = candidate.embedding_id;
             if (!rows_are_current
                 && !RefreshCandidateFromProcessorSurface (
                     p_ctx, candidate, embedding_dim))
               (void)RefreshCandidateToCurrentSurface (
                   tx, candidate, embedding_dim);
+            embedding_replaced = (candidate.embedding_id != prev_emb_id);
           }
-        candidate.seed_score = core::Map01 (score_cosine (candidate.embedding));
-        candidate.score = core::Clamp (candidate.seed_score, 0.0, 1.0);
+        if (zca_active)
+          {
+            const auto zca_it = row.find ("zca_score");
+            if (!embedding_replaced && zca_it != row.end ()
+                && zca_it->second.type () == typeid (double))
+              {
+                const double s = std::any_cast<double> (zca_it->second);
+                candidate.seed_score = core::Map01 (s);
+                candidate.score = core::Clamp (candidate.seed_score, 0.0, 1.0);
+                ++pre_scored_zca;
+              }
+            else if (pre_scored_zca >= static_cast<std::size_t> (seed_limit))
+              {
+                // Stage-2 already scored >= seed_limit distinct Stage-1 leaders;
+                // skip tail rows to keep Stage-2 GEMM strictly O(1).
+                continue;
+              }
+            else
+              {
+                need_zca_indices.push_back (result.size ());
+              }
+          }
+        else
+          {
+            candidate.seed_score
+                = core::Map01 (score_cosine (candidate.embedding));
+            candidate.score = core::Clamp (candidate.seed_score, 0.0, 1.0);
+          }
         result.push_back (std::move (candidate));
+      }
+    if (zca_active && !need_zca_indices.empty ())
+      {
+        const auto rescore_started = std::chrono::steady_clock::now ();
+        Eigen::MatrixXf cols (
+            embedding_dim, static_cast<Eigen::Index> (need_zca_indices.size ()));
+        for (std::size_t j = 0; j < need_zca_indices.size (); ++j)
+          cols.col (static_cast<Eigen::Index> (j))
+              = result[need_zca_indices[j]].embedding;
+        std::vector<double> scores;
+        zca_whitening_internal::ScoreColumns (zca_query, cols, scores);
+        zca_rescore_ms += std::chrono::duration<double, std::milli> (
+                              std::chrono::steady_clock::now ()
+                              - rescore_started)
+                              .count ();
+        for (std::size_t j = 0; j < need_zca_indices.size (); ++j)
+          {
+            auto &cand = result[need_zca_indices[j]];
+            cand.seed_score = core::Map01 (scores[j]);
+            cand.score = core::Clamp (cand.seed_score, 0.0, 1.0);
+          }
       }
     if (rows_are_current)
       SortAndLimitCandidates (result, seed_limit);
@@ -2581,10 +2935,6 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
 
   // Member scoring for queries of any modality (see MemberSeedConfig).
   start_profile_timing ();
-  static const MemberSeedConfig member_cfg = LoadMemberSeedConfig ();
-  std::size_t member_index_size = 0;
-  std::size_t member_refresh_rows = 0;
-  double member_warm_wait_ms = 0.0;
   std::size_t member_hits = 0;
   std::size_t member_raised = 0;
   std::size_t member_added = 0;
@@ -2598,7 +2948,9 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
                                       embedding_dim, member_cfg.limit,
                                       &member_index_size,
                                       &member_refresh_rows,
-                                      &member_warm_wait_ms, anisotropy_ptr);
+                                      &member_warm_wait_ms, anisotropy_ptr,
+                                      zca_ptr, &zca_rescore_ms,
+                                      member_index_refreshed);
         }
       catch (const std::exception &e)
         {
@@ -2612,6 +2964,7 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
           std::unordered_map<long long, std::size_t> seeded_at;
           for (std::size_t i = 0; i < seeded.size (); ++i)
             seeded_at.emplace (seeded[i].memory_id, i);
+          std::vector<std::pair<Candidate, double> > pending_added;
           for (const auto &[memory_id, cosine] : hits)
             {
               const double member_score = core::Map01 (cosine);
@@ -2633,13 +2986,48 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
                   embedding_dim);
               if (!candidate)
                 continue;
-              candidate->seed_score = std::max (
-                  member_score,
-                  core::Map01 (score_cosine (candidate->embedding)));
-              candidate->score = core::Clamp (candidate->seed_score, 0.0, 1.0);
-              seeded_at.emplace (memory_id, seeded.size ());
-              seeded.push_back (std::move (*candidate));
-              ++member_added;
+              if (zca_active)
+                {
+                  pending_added.emplace_back (std::move (*candidate),
+                                              member_score);
+                }
+              else
+                {
+                  candidate->seed_score = std::max (
+                      member_score,
+                      core::Map01 (score_cosine (candidate->embedding)));
+                  candidate->score
+                      = core::Clamp (candidate->seed_score, 0.0, 1.0);
+                  seeded_at.emplace (memory_id, seeded.size ());
+                  seeded.push_back (std::move (*candidate));
+                  ++member_added;
+                }
+            }
+          if (zca_active && !pending_added.empty ())
+            {
+              const auto rescore_started = std::chrono::steady_clock::now ();
+              Eigen::MatrixXf cols (
+                  embedding_dim,
+                  static_cast<Eigen::Index> (pending_added.size ()));
+              for (std::size_t j = 0; j < pending_added.size (); ++j)
+                cols.col (static_cast<Eigen::Index> (j))
+                    = pending_added[j].first.embedding;
+              std::vector<double> scores;
+              zca_whitening_internal::ScoreColumns (zca_query, cols, scores);
+              zca_rescore_ms += std::chrono::duration<double, std::milli> (
+                                    std::chrono::steady_clock::now ()
+                                    - rescore_started)
+                                    .count ();
+              for (std::size_t j = 0; j < pending_added.size (); ++j)
+                {
+                  auto &cand = pending_added[j].first;
+                  cand.seed_score = std::max (pending_added[j].second,
+                                              core::Map01 (scores[j]));
+                  cand.score = core::Clamp (cand.seed_score, 0.0, 1.0);
+                  seeded_at.emplace (cand.memory_id, seeded.size ());
+                  seeded.push_back (std::move (cand));
+                  ++member_added;
+                }
             }
           std::stable_sort (seeded.begin (), seeded.end (),
                             [] (const Candidate &a, const Candidate &b) {
@@ -2949,7 +3337,7 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
               standing_ids = SelectStandingSignals (
                   p_ctx, tx, signal, static_cast<long long> (exclusion_ts),
                   embedding_dim, lexical_cfg.rrf_k, standing_mode,
-                  anisotropy_ptr);
+                  anisotropy_ptr, zca_ptr, &zca_rescore_ms);
             }
           catch (const std::exception &e)
             {
@@ -3070,6 +3458,8 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
                                   rows_visited > 0 ? 1.0 : 0.0);
     }
   context.AddOperationTiming ("GraphRetrieve.rank1_proj_ms", rank1_proj_ms);
+  context.AddOperationTiming ("GraphRetrieve.zca_build_ms", zca_build_ms);
+  context.AddOperationTiming ("GraphRetrieve.zca_rescore_ms", zca_rescore_ms);
   context.AddOperationTiming (
       "GraphRetrieve.total",
       std::chrono::duration<double, std::milli> (
@@ -3083,7 +3473,10 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
                                  static_cast<int64_t> (seeded.size ())),
     telemetry::Attribute::Double (
         "cortext.retrieval.anisotropy_beta",
-        anisotropy_active ? anisotropy_proj.beta : 0.0)
+        anisotropy_active ? anisotropy_proj.beta : 0.0),
+    telemetry::Attribute::Double (
+        "cortext.retrieval.zca_eps_eff",
+        zca_active && zca_query.state ? zca_query.state->eps_eff : 0.0)
   });
 }
 
