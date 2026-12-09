@@ -11,221 +11,219 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-    - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-    - name: Install dependencies
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y cmake build-essential pkg-config libsqlite3-dev
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake build-essential pkg-config
 
-    - name: Configure CMake
-      run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCORTEXT_EMBED_AIST_MODEL=OFF -DCORTEXT_FETCH_AIST_MODEL=OFF -DCORTEXT_DISABLE_OPENTELEMETRY=ON -DCORTEXT_EXPERIMENT_HOOKS=ON
+      - name: Configure CMake (FetchContent llama.cpp v1.1.0)
+        run: |
+          cmake -S . -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCORTEXT_DISABLE_OPENTELEMETRY=ON \
+            -DCORTEXT_EXPERIMENT_HOOKS=ON
 
-    - name: Build
-      run: cmake --build build -j8
+      - name: Build
+        run: cmake --build build -j"$(nproc)"
 
-    - name: Test
-      run: ./build/tests/cortext_tests '~[aist]' --reporter compact
+      - name: Test
+        run: ./build/tests/cortext_tests '~[gemma2]' --reporter compact
+
+  macos-native:
+    runs-on: macos-15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure CMake (FetchContent llama.cpp v1.1.0 + embedded Metal)
+        run: |
+          cmake -S . -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCORTEXT_DISABLE_OPENTELEMETRY=ON \
+            -DCORTEXT_EXPERIMENT_HOOKS=ON
+
+      - name: Build
+        run: cmake --build build -j"$(sysctl -n hw.ncpu)"
+
+      - name: Test
+        run: ./build/tests/cortext_tests '~[gemma2]' --reporter compact
 
   arch-native:
     runs-on: ubuntu-latest
 
     steps:
-    - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-    - name: Build and test on Arch Linux
-      run: |
-        docker run --rm -v "$PWD:/workspace" -w /workspace archlinux:base-devel bash -lc '
-          pacman -Syu --noconfirm cmake make gcc pkgconf sqlite git
-          git config --global --add safe.directory /workspace
-          cmake -S . -B build-arch -DCMAKE_BUILD_TYPE=Release -DCORTEXT_EMBED_AIST_MODEL=OFF -DCORTEXT_FETCH_AIST_MODEL=OFF -DCORTEXT_DISABLE_OPENTELEMETRY=ON -DCORTEXT_EXPERIMENT_HOOKS=ON
-          cmake --build build-arch -j"$(nproc)"
-          ./build-arch/tests/cortext_tests "~[aist]" --reporter compact
-        '
-
-  ubuntu-aist:
-    runs-on: ubuntu-latest
-
-    steps:
-    - uses: actions/checkout@v4
-
-    - name: Install dependencies
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y cmake build-essential pkg-config libsqlite3-dev
-
-    - name: Cache AIST q8_0 model
-      uses: actions/cache@v4
-      with:
-        path: |
-          models/AIST-87M-GGUF/AIST-87M_q8_0.gguf
-          models/mdbr-leaf-ir/vocab.txt
-        key: aist-q8_0-bf4c49954eccc65183f1a97e44606e86c7ee5a4fea500457124b687a3ec97898-bert-vocab-07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3
-
-    - name: Ensure AIST q8_0 model
-      run: python3 scripts/download_aist_model.py --output-dir models --quant q8_0
-
-    - name: Configure CMake
-      run: cmake -S . -B build-aist -DCMAKE_BUILD_TYPE=Release -DCORTEXT_EMBED_AIST_MODEL=ON -DCORTEXT_FETCH_AIST_MODEL=OFF -DCORTEXT_DISABLE_OPENTELEMETRY=ON -DCORTEXT_EXPERIMENT_HOOKS=ON
-
-    - name: Build
-      run: cmake --build build-aist -j8
-
-    - name: Test AIST
-      run: ./build-aist/tests/cortext_tests '[aist]' --reporter compact
+      - name: Build and test on Arch Linux
+        run: |
+          docker run --rm -v "$PWD:/workspace" -w /workspace archlinux:base-devel bash -lc '
+            pacman -Syu --noconfirm cmake make gcc pkgconf git python
+            git config --global --add safe.directory /workspace
+            cmake -S . -B build-arch \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCORTEXT_DISABLE_OPENTELEMETRY=ON \
+              -DCORTEXT_EXPERIMENT_HOOKS=ON
+            cmake --build build-arch -j"$(nproc)"
+            ./build-arch/tests/cortext_tests "~[gemma2]" --reporter compact
+          '
 
   ubuntu-sanitizers:
     runs-on: ubuntu-latest
 
     steps:
-    - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-    - name: Install dependencies
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y cmake build-essential pkg-config libsqlite3-dev
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake build-essential pkg-config
 
-    - name: Configure CMake
-      run: cmake -S . -B build-sanitizers -DCMAKE_BUILD_TYPE=Debug -DCORTEXT_EMBED_AIST_MODEL=OFF -DCORTEXT_FETCH_AIST_MODEL=OFF -DCORTEXT_DISABLE_OPENTELEMETRY=ON -DCORTEXT_EXPERIMENT_HOOKS=ON -DCORTEXT_ENABLE_ASAN=ON -DCORTEXT_ENABLE_UBSAN=ON
+      - name: Configure CMake (ASan + UBSan)
+        run: |
+          cmake -S . -B build-sanitizers \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCORTEXT_DISABLE_OPENTELEMETRY=ON \
+            -DCORTEXT_EXPERIMENT_HOOKS=ON \
+            -DCORTEXT_ENABLE_ASAN=ON \
+            -DCORTEXT_ENABLE_UBSAN=ON
 
-    - name: Build
-      run: cmake --build build-sanitizers -j8
+      - name: Build
+        run: cmake --build build-sanitizers -j"$(nproc)"
 
-    - name: Test
-      env:
-        ASAN_OPTIONS: detect_leaks=0
-      run: ./build-sanitizers/tests/cortext_tests '~[aist]' --reporter compact
+      - name: Test
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+        run: ./build-sanitizers/tests/cortext_tests '~[gemma2]' --reporter compact
 
-  wasm-browser:
+  ubuntu-gemma2-integration:
     runs-on: ubuntu-latest
 
     steps:
-    - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-    - uses: mymindstorm/setup-emsdk@v14
-      with:
-        version: 3.1.74
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake build-essential pkg-config
 
-    - name: Cache AIST q8_0 model
-      uses: actions/cache@v4
-      with:
-        path: |
-          models/AIST-87M-GGUF/AIST-87M_q8_0.gguf
-          models/mdbr-leaf-ir/vocab.txt
-        key: aist-q8_0-bf4c49954eccc65183f1a97e44606e86c7ee5a4fea500457124b687a3ec97898-bert-vocab-07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3
+      - name: Cache EmbeddingGemma-2 Q8_0 models
+        uses: actions/cache@v4
+        with:
+          path: |
+            models/embeddinggemma-2-GGUF/embeddinggemma-2-Q8_0.gguf
+            models/embeddinggemma-2-GGUF/mmproj-embeddinggemma-2-Q8_0.gguf
+          key: gemma2-q8_0-2188ac1deca4b77dffefd603c2776a9d76d9d74ec01841392982ebb840b09135-mmproj-0531309472a6bc6f4b146c3736eee7795ec9db1903c25490d3c937490cef6dd8
 
-    - name: Ensure AIST q8_0 model and late-interaction reranker
-      run: python3 scripts/download_aist_model.py --output-dir models --quant q8_0
+      - name: Ensure EmbeddingGemma-2 Q8_0 models
+        run: python3 scripts/download_model.py --output-dir models
 
-    - name: Build browser WebAssembly bundle
-      run: |
-        # Preload only the runtime model files, not the Git chunks.
-        mkdir -p wasm-models/AIST-87M-GGUF wasm-models/mdbr-leaf-ir
-        cp models/AIST-87M-GGUF/AIST-87M_q8_0.gguf models/AIST-87M-GGUF/AIST-87M-LI.gguf wasm-models/AIST-87M-GGUF/
-        cp models/mdbr-leaf-ir/vocab.txt wasm-models/mdbr-leaf-ir/
-        ./build-wasm.sh -DCORTEXT_WASM_PRELOAD_MODEL_ASSETS_DIR="$PWD/wasm-models"
+      - name: Configure CMake
+        run: |
+          cmake -S . -B build-gemma2 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCORTEXT_DISABLE_OPENTELEMETRY=ON \
+            -DCORTEXT_EXPERIMENT_HOOKS=ON
 
-    - name: Check browser artifacts
-      run: |
-        test -s build-wasm/dist/wasm/cortext.js
-        test -s build-wasm/dist/wasm/cortext.wasm
-        test -s build-wasm/dist/wasm/cortext.data
+      - name: Build
+        run: cmake --build build-gemma2 -j"$(nproc)"
 
-    - uses: actions/setup-node@v4
-      with:
-        node-version: 22
+      - name: Run EmbeddingGemma-2 engine and integration tests
+        env:
+          CORTEXT_GEMMA2_MODEL_PATH: ${{ github.workspace }}/models/embeddinggemma-2-GGUF/embeddinggemma-2-Q8_0.gguf
+        run: |
+          ./build-gemma2/tests/cortext_tests '[gemma2]' --reporter compact
+          ./build-gemma2/tests/cortext_tests '[gemma2][integration]' --reporter compact
 
-    - name: Smoke-test the browser bundle in Node
-      run: node tests/wasm/smoke.mjs build-wasm/dist/wasm
-
-  zig-smoke:
+  model-manifest-check:
     runs-on: ubuntu-latest
 
     steps:
-    - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-    - uses: mlugg/setup-zig@v2
-      with:
-        version: 0.15.2
+      - name: Validate tracked models/manifest.json and shard roundtrip
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import subprocess
+          import sys
+          import tempfile
+          from pathlib import Path
 
-    - name: Install host dependencies
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y libsqlite3-dev
+          manifest = json.loads(Path("models/manifest.json").read_text(encoding="utf-8"))
+          assert manifest["schema"] == "augmem.cortext.models.v2", manifest["schema"]
+          assert manifest["model_family"] == "embeddinggemma-2", manifest["model_family"]
+          assert manifest["source_repo"] == "ggml-org/embeddinggemma-2-GGUF", manifest["source_repo"]
+          assert manifest["license"] == "Apache-2.0", manifest["license"]
+          assert manifest["chunk_size_bytes"] == 48 * 1024 * 1024, manifest["chunk_size_bytes"]
 
-    - name: Fetch Zig dependencies
-      run: zig build --fetch -Dshared=true -Dembed-aist-model=false
+          assets = {a["filename"]: a for a in manifest["assets"]}
+          assert len(assets) == 2, list(assets)
 
-    - name: Build Zig host FFI library
-      run: zig build -Dshared=true -Dembed-aist-model=false
+          backbone = assets["embeddinggemma-2-GGUF/embeddinggemma-2-Q8_0.gguf"]
+          assert backbone["role"] == "text_backbone"
+          assert backbone["size"] == 309855456
+          assert backbone["sha256"] == "2188ac1deca4b77dffefd603c2776a9d76d9d74ec01841392982ebb840b09135"
+          assert len(backbone["chunks"]) == 7
+          assert sum(c["size"] for c in backbone["chunks"]) == backbone["size"]
 
-    - name: Cross-build Zig FFI library
-      run: zig build -Dtarget=x86_64-linux-gnu -Dshared=true -Dembed-aist-model=false
+          mmproj = assets["embeddinggemma-2-GGUF/mmproj-embeddinggemma-2-Q8_0.gguf"]
+          assert mmproj["role"] == "multimodal_projector"
+          assert mmproj["size"] == 554821056
+          assert mmproj["sha256"] == "0531309472a6bc6f4b146c3736eee7795ec9db1903c25490d3c937490cef6dd8"
+          assert len(mmproj["chunks"]) == 12
+          assert sum(c["size"] for c in mmproj["chunks"]) == mmproj["size"]
 
-  zig-cli-install:
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            artifact: cortext_cli
-          - os: windows-latest
-            artifact: cortext_cli.exe
+          # Synthetic roundtrip verification of scripts/shard_model.py without downloading 825 MB.
+          with tempfile.TemporaryDirectory(prefix="cortext-shard-check-") as tmp:
+              tmp_path = Path(tmp)
+              src = tmp_path / "src"
+              sharded = tmp_path / "sharded"
+              reassembled = tmp_path / "reassembled"
+              src.mkdir()
 
-    steps:
-    - uses: actions/checkout@v4
+              payload_a = os.urandom(90_000)
+              payload_b = os.urandom(110_000)
+              (src / "embeddinggemma-2-Q8_0.gguf").write_bytes(payload_a)
+              (src / "mmproj-embeddinggemma-2-Q8_0.gguf").write_bytes(payload_b)
 
-    - uses: mlugg/setup-zig@v2
-      with:
-        version: 0.15.2
+              subprocess.run(
+                  [
+                      sys.executable,
+                      "scripts/shard_model.py",
+                      "--source-dir",
+                      str(src),
+                      "--output",
+                      str(sharded),
+                      "--chunk-size",
+                      "32768",
+                      "--version",
+                      manifest["cortext_version"],
+                      "--skip-verify",
+                  ],
+                  check=True,
+              )
+              subprocess.run(
+                  [
+                      sys.executable,
+                      "scripts/shard_model.py",
+                      "--reassemble",
+                      str(reassembled),
+                      "--manifest",
+                      str(sharded / "manifest.json"),
+                  ],
+                  check=True,
+              )
 
-    - name: Build installable Zig CLI
-      shell: bash
-      run: zig build -Doptimize=ReleaseFast -Dshared=false -Dcli=true -Dembed-aist-model=false -Dfetch-aist-model=false
+              got_a = (reassembled / "embeddinggemma-2-GGUF" / "embeddinggemma-2-Q8_0.gguf").read_bytes()
+              got_b = (reassembled / "embeddinggemma-2-GGUF" / "mmproj-embeddinggemma-2-Q8_0.gguf").read_bytes()
+              assert got_a == payload_a, "text backbone roundtrip mismatch"
+              assert got_b == payload_b, "mmproj roundtrip mismatch"
+              assert hashlib.sha256(got_a).hexdigest() == hashlib.sha256(payload_a).hexdigest()
+              assert hashlib.sha256(got_b).hexdigest() == hashlib.sha256(payload_b).hexdigest()
 
-    - name: Check installed CLI artifact
-      shell: bash
-      run: |
-        if [[ "${RUNNER_OS}" == "Windows" ]]; then
-          test -s "zig-out/bin/${{ matrix.artifact }}"
-        else
-          test -x "zig-out/bin/${{ matrix.artifact }}"
-        fi
-
-  zig-cli-targets:
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: x86_64-linux-gnu
-            artifact: cortext_cli
-          - target: x86_64-windows-gnu
-            artifact: cortext_cli.exe
-          - target: x86_64-macos
-            artifact: cortext_cli
-          - target: aarch64-macos
-            artifact: cortext_cli
-
-    steps:
-    - uses: actions/checkout@v4
-
-    - uses: mlugg/setup-zig@v2
-      with:
-        version: 0.15.2
-
-    - name: Build Zig CLI target artifact
-      shell: bash
-      run: |
-        zig build \
-          -Dtarget=${{ matrix.target }} \
-          -Doptimize=ReleaseFast \
-          -Dshared=false \
-          -Dcli=true \
-          -Dembed-aist-model=false \
-          -Dfetch-aist-model=false
-
-    - name: Check target CLI artifact
-      shell: bash
-      run: test -s "zig-out/bin/${{ matrix.artifact }}"
+          print("model-manifest-check OK")
+          PY

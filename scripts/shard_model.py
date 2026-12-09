@@ -1,84 +1,92 @@
 #!/usr/bin/env python3
-"""Split the AIST GGUF models into Git-friendly chunks for language bindings.
+"""Shard, manifest, and reassemble EmbeddingGemma-2 GGUF release assets.
 
-Ownership: this repo is the source of truth for model shards. Binding packages
-(cortext.go, cortext.py, hermes plugins, …) should copy the produced tree under
-`models/` (or the release-assets models/ subtree) rather than re-implementing
-sharding.
+Ownership: this repository is the authoritative source of truth for the
+EmbeddingGemma-2 model shard layout and checksums (`models/manifest.json`).
+48 MiB binary chunks are shipped inside GitHub Release assets
+(`cortext-assets-<version>.tar.gz`) rather than committed to Git.
 
-Parts stay under 100 MiB (default 48 MiB) so they can live in ordinary Git
-without LFS. Writes `manifest.json` with per-chunk and whole-file SHA-256.
+Layout written under `--output` (default `dist/release-assets/models`):
 
-Layout (matches cortext.go MaterializeModel):
-
-  models/manifest.json
-  models/AIST-87M-GGUF/chunks/AIST-87M_q8_0.gguf.part-000
-  models/AIST-87M-GGUF/chunks/AIST-87M_q8_0.gguf.part-001
-  models/AIST-87M-GGUF/chunks/AIST-87M_q8_0.gguf.part-002
-  models/AIST-87M-GGUF/chunks/AIST-87M-LI.gguf.part-000
-  models/mdbr-leaf-ir/vocab.txt
-
-The late-interaction reranker (AIST-87M-LI.gguf, required with the AIST model)
-is sharded the same way: from the exported whole file when present
-(tools/reranker/export_gguf.py), otherwise the tracked parts are adopted.
+  manifest.json
+  embeddinggemma-2-GGUF/chunks/embeddinggemma-2-Q8_0.gguf.part-000 .. part-006
+  embeddinggemma-2-GGUF/chunks/mmproj-embeddinggemma-2-Q8_0.gguf.part-000 .. part-011
 
 Examples:
-  python3 scripts/shard_model.py
-  python3 scripts/shard_model.py --source models/AIST-87M-GGUF/AIST-87M_q8_0.gguf
-  python3 scripts/shard_model.py --output dist/release-assets/models --version 1.2.3
+  python3 scripts/shard_model.py --source-dir models/embeddinggemma-2-GGUF
+  python3 scripts/shard_model.py --source-dir /path/to/models --manifest-only models/manifest.json
+  python3 scripts/shard_model.py --reassemble /tmp/models --manifest dist/release-assets/models/manifest.json
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
+import os
 import re
-import shutil
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_OUTPUT = REPO_ROOT / "models"
-DEFAULT_SOURCE = REPO_ROOT / "models" / "AIST-87M-GGUF" / "AIST-87M_q8_0.gguf"
-DEFAULT_VOCAB = REPO_ROOT / "models" / "mdbr-leaf-ir" / "vocab.txt"
-MODEL_REL = "AIST-87M-GGUF/AIST-87M_q8_0.gguf"
-VOCAB_REL = "mdbr-leaf-ir/vocab.txt"
-# Late-interaction reranker (tools/reranker/export_gguf.py); sharded like the model.
-LI_NAME = "AIST-87M-LI.gguf"
-LI_REL = f"AIST-87M-GGUF/{LI_NAME}"
-DEFAULT_LI = REPO_ROOT / "models" / LI_REL
-REPO_CHUNK_DIR = REPO_ROOT / "models" / "AIST-87M-GGUF" / "chunks"
-MODEL_NAME = "AIST-87M_q8_0.gguf"
-DEFAULT_CHUNK = 48 * 1024 * 1024  # Git-friendly; matches cortext.go / hermes
-SCHEMA = "augmem.cortext.models.v1"
-# Expected whole-file digest for the shipping q8_0 quant (download_aist_model.py).
-EXPECTED_MODEL_SHA256 = "bf4c49954eccc65183f1a97e44606e86c7ee5a4fea500457124b687a3ec97898"
-EXPECTED_MODEL_SIZE = 141491936
-EXPECTED_VOCAB_SHA256 = "07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3"
+DEFAULT_OUTPUT = REPO_ROOT / "dist" / "release-assets" / "models"
+DEFAULT_SOURCE_DIR = REPO_ROOT / "models" / "embeddinggemma-2-GGUF"
+DEFAULT_CHUNK_SIZE = 48 * 1024 * 1024  # 48 MiB -> 7 + 12 parts
+READ_BLOCK_BYTES = 1024 * 1024
+
+SCHEMA = "augmem.cortext.models.v2"
+MODEL_FAMILY = "embeddinggemma-2"
+SOURCE_REPO = "ggml-org/embeddinggemma-2-GGUF"
+LICENSE = "Apache-2.0"
+SUBDIR_NAME = "embeddinggemma-2-GGUF"
+MANIFEST_NOTE = (
+    "48 MiB EmbeddingGemma-2 GGUF shards are published in GitHub Release assets "
+    "(cortext-assets-<version>.tar.gz) and are NOT committed to Git. "
+    "This tracked models/manifest.json is the authoritative schema and checksum "
+    "source of truth for release packaging and language-binding reassembly."
+)
 
 
-def digest_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as handle:
-        for block in iter(lambda: handle.read(1024 * 1024), b""):
-            h.update(block)
-    return h.hexdigest()
+@dataclass(frozen=True, slots=True)
+class AssetSpec:
+    basename: str
+    rel_filename: str
+    role: str
+    required_for: tuple[str, ...]
+    expected_size: int
+    expected_sha256: str
+
+
+ASSET_SPECS: tuple[AssetSpec, ...] = (
+    AssetSpec(
+        basename="embeddinggemma-2-Q8_0.gguf",
+        rel_filename=f"{SUBDIR_NAME}/embeddinggemma-2-Q8_0.gguf",
+        role="text_backbone",
+        required_for=("text", "image", "audio"),
+        expected_size=309855456,
+        expected_sha256="2188ac1deca4b77dffefd603c2776a9d76d9d74ec01841392982ebb840b09135",
+    ),
+    AssetSpec(
+        basename="mmproj-embeddinggemma-2-Q8_0.gguf",
+        rel_filename=f"{SUBDIR_NAME}/mmproj-embeddinggemma-2-Q8_0.gguf",
+        role="multimodal_projector",
+        required_for=("image", "audio"),
+        expected_size=554821056,
+        expected_sha256="0531309472a6bc6f4b146c3736eee7795ec9db1903c25490d3c937490cef6dd8",
+    ),
+)
 
 
 def detect_version(explicit: str | None) -> str:
     if explicit:
         return explicit.lstrip("v")
-    pyproject = REPO_ROOT / "bindings" / "python" / "pyproject.toml"
-    if pyproject.is_file():
-        text = pyproject.read_text(encoding="utf-8")
-        m = re.search(r'(?m)^version\s*=\s*"([^"]+)"', text)
-        if m:
-            return m.group(1)
     cmake = REPO_ROOT / "CMakeLists.txt"
     if cmake.is_file():
         text = cmake.read_text(encoding="utf-8")
-        m = re.search(r"project\s*\(\s*cortext[^)]*VERSION\s+([0-9.]+)", text, re.I | re.S)
+        m = re.search(
+            r"project\s*\(\s*cortext[^)]*VERSION\s+([0-9.]+)", text, re.I | re.S
+        )
         if m:
             return m.group(1)
     try:
@@ -95,283 +103,415 @@ def detect_version(explicit: str | None) -> str:
     return "0.0.0-dev"
 
 
-def verify_shipping_assets(model: Path, vocab: Path) -> None:
-    """Reject stale/corrupt cache before sharding into release assets."""
-    if not model.is_file():
-        raise SystemExit(f"model missing: {model}")
-    if not vocab.is_file():
-        raise SystemExit(f"vocab missing: {vocab}")
-    size = model.stat().st_size
-    sha = digest_file(model)
-    if size != EXPECTED_MODEL_SIZE or sha != EXPECTED_MODEL_SHA256:
-        raise SystemExit(
-            f"model digest/size mismatch before shard: path={model} "
-            f"size={size} sha256={sha} "
-            f"(expected {EXPECTED_MODEL_SIZE} / {EXPECTED_MODEL_SHA256})"
-        )
-    vocab_sha = digest_file(vocab)
-    if vocab_sha != EXPECTED_VOCAB_SHA256:
-        raise SystemExit(
-            f"vocab digest mismatch before shard: path={vocab} sha256={vocab_sha} "
-            f"(expected {EXPECTED_VOCAB_SHA256})"
-        )
+def resolve_source_files(source_dir: Path | None) -> dict[str, Path]:
+    """Locate both required GGUF files under `source_dir`, downloading if absent."""
+    candidates: list[Path] = []
+    if source_dir is not None:
+        resolved = source_dir.expanduser().resolve()
+        candidates.append(resolved)
+        candidates.append(resolved / SUBDIR_NAME)
+    else:
+        candidates.append(DEFAULT_SOURCE_DIR)
 
+    for candidate in candidates:
+        files = {spec.basename: candidate / spec.basename for spec in ASSET_SPECS}
+        if all(path.is_file() for path in files.values()):
+            return files
 
-def ensure_source(source: Path | None, quant: str = "q8_0") -> tuple[Path, Path]:
-    model = source if source is not None else DEFAULT_SOURCE
-    model = model.expanduser().resolve()
-    vocab = DEFAULT_VOCAB
-    if model.is_file() and vocab.is_file():
-        # Always verify known shipping digests — do not trust cache/early return.
-        if quant == "q8_0" and model.name == "AIST-87M_q8_0.gguf":
-            verify_shipping_assets(model, vocab)
-        return model, vocab
-    # Download into the default models tree; if --source pointed elsewhere and is
-    # missing, still fall back to the standard location after download.
-    print("source model or vocab missing; running download_aist_model.py", flush=True)
+    # Missing source files: download via scripts/download_model.py.
+    if source_dir is not None:
+        download_base = source_dir.expanduser().resolve()
+        if download_base.name == SUBDIR_NAME:
+            download_base = download_base.parent
+    else:
+        download_base = REPO_ROOT / "models"
+
+    print(
+        f"source GGUF assets missing; running scripts/download_model.py "
+        f"--output-dir {download_base}",
+        flush=True,
+    )
     subprocess.run(
         [
             sys.executable,
-            str(REPO_ROOT / "scripts" / "download_aist_model.py"),
+            str(REPO_ROOT / "scripts" / "download_model.py"),
             "--output-dir",
-            str(REPO_ROOT / "models"),
-            "--quant",
-            quant,
+            str(download_base),
         ],
         cwd=REPO_ROOT,
         check=True,
     )
-    if not model.is_file():
-        model = DEFAULT_SOURCE
-    if not model.is_file():
-        raise SystemExit(f"model missing after download: {model}")
-    if not vocab.is_file():
-        raise SystemExit(f"vocab missing after download: {vocab}")
-    if quant == "q8_0" and model.name == "AIST-87M_q8_0.gguf":
-        verify_shipping_assets(model, vocab)
-    return model, vocab
+
+    final_dir = download_base / SUBDIR_NAME
+    files = {spec.basename: final_dir / spec.basename for spec in ASSET_SPECS}
+    missing = [str(p) for p in files.values() if not p.is_file()]
+    if missing:
+        raise SystemExit(f"required GGUF files missing after download: {', '.join(missing)}")
+    return files
 
 
-def shard_from_file(
-    source: Path,
-    models_root: Path,
+def stream_shard_asset(
+    spec: AssetSpec,
+    source_path: Path,
+    *,
     chunk_size: int,
-    name: str = MODEL_NAME,
-) -> tuple[list[dict[str, object]], str, int]:
-    """Write ``chunks/<name>.part-NNN`` from ``source`` (replacing that name's parts only)."""
-    chunk_dir = models_root / "AIST-87M-GGUF" / "chunks"
-    chunk_dir.mkdir(parents=True, exist_ok=True)
-    for stale in chunk_dir.glob(f"{name}.part-*"):
-        stale.unlink()
+    output_root: Path | None,
+    verify_expected: bool,
+) -> dict[str, object]:
+    """Stream `source_path` in `chunk_size` slices, computing hashes and optionally writing parts."""
+    if not source_path.is_file():
+        raise SystemExit(f"source asset missing: {source_path}")
 
-    whole = hashlib.sha256()
+    chunk_dir: Path | None = None
+    if output_root is not None:
+        chunk_dir = output_root / SUBDIR_NAME / "chunks"
+        chunk_dir.mkdir(parents=True, exist_ok=True)
+        for stale in chunk_dir.glob(f"{spec.basename}.part-*"):
+            stale.unlink()
+
+    whole_hash = hashlib.sha256()
+    whole_size = 0
     chunks: list[dict[str, object]] = []
-    index = 0
-    total = 0
-    with source.open("rb") as handle:
+    part_index = 0
+
+    with source_path.open("rb") as src:
         while True:
-            data = handle.read(chunk_size)
-            if not data:
+            part_hash = hashlib.sha256()
+            part_size = 0
+            part_name = f"{spec.basename}.part-{part_index:03d}"
+            part_rel = f"{SUBDIR_NAME}/chunks/{part_name}"
+            part_path = (output_root / part_rel) if output_root is not None else None
+            part_tmp = (
+                (part_path.parent / f".{part_name}.tmp.{os.getpid()}")
+                if part_path is not None
+                else None
+            )
+
+            out_handle = part_tmp.open("wb") if part_tmp is not None else None
+            try:
+                remaining = chunk_size
+                while remaining > 0:
+                    block = src.read(min(READ_BLOCK_BYTES, remaining))
+                    if not block:
+                        break
+                    part_hash.update(block)
+                    whole_hash.update(block)
+                    if out_handle is not None:
+                        out_handle.write(block)
+                    block_len = len(block)
+                    part_size += block_len
+                    whole_size += block_len
+                    remaining -= block_len
+            finally:
+                if out_handle is not None:
+                    out_handle.close()
+
+            if part_size == 0:
+                if part_tmp is not None and part_tmp.exists():
+                    part_tmp.unlink()
                 break
-            part_name = f"{name}.part-{index:03d}"
-            rel = f"AIST-87M-GGUF/chunks/{part_name}"
-            path = models_root / rel
-            path.write_bytes(data)
-            part_hash = hashlib.sha256(data).hexdigest()
-            whole.update(data)
-            chunks.append({"filename": rel, "sha256": part_hash})
-            total += len(data)
+
+            if part_tmp is not None and part_path is not None:
+                os.replace(part_tmp, part_path)
+
+            digest = part_hash.hexdigest()
+            chunks.append(
+                {
+                    "filename": part_rel,
+                    "size": part_size,
+                    "sha256": digest,
+                }
+            )
+            action = "wrote" if output_root is not None else "hashed"
             print(
-                f"wrote {rel} ({len(data) / (1024 * 1024):.2f} MiB) {part_hash}",
+                f"{action} {part_rel} ({part_size / (1024 * 1024):.2f} MiB) {digest}",
                 flush=True,
             )
-            index += 1
-    if index == 0:
-        raise SystemExit(f"source is empty: {source}")
-    return chunks, whole.hexdigest(), total
+            part_index += 1
+
+    if part_index == 0:
+        raise SystemExit(f"source asset is empty: {source_path}")
+
+    whole_digest = whole_hash.hexdigest()
+    if verify_expected:
+        if whole_size != spec.expected_size or whole_digest != spec.expected_sha256:
+            raise SystemExit(
+                f"asset verification failed for {source_path}: "
+                f"got size={whole_size} sha256={whole_digest}, "
+                f"expected size={spec.expected_size} sha256={spec.expected_sha256}"
+            )
+
+    return {
+        "filename": spec.rel_filename,
+        "role": spec.role,
+        "required_for": list(spec.required_for),
+        "sha256": whole_digest,
+        "size": whole_size,
+        "chunks": chunks,
+    }
 
 
-def adopt_existing_chunks(
-    chunk_dir: Path,
-    models_root: Path,
-    name: str = MODEL_NAME,
-) -> tuple[list[dict[str, object]], str, int]:
-    parts = sorted(chunk_dir.glob(f"{name}.part-*"))
-    if not parts:
-        raise SystemExit(f"no part files in {chunk_dir}")
-    dest_dir = models_root / "AIST-87M-GGUF" / "chunks"
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    whole = hashlib.sha256()
-    chunks: list[dict[str, object]] = []
-    total = 0
-    for part in parts:
-        dest = dest_dir / part.name
-        if part.resolve() != dest.resolve():
-            shutil.copy2(part, dest)
-        data_hash = digest_file(dest)
-        with dest.open("rb") as handle:
-            for block in iter(lambda: handle.read(1024 * 1024), b""):
-                whole.update(block)
-        rel = f"AIST-87M-GGUF/chunks/{part.name}"
-        size = dest.stat().st_size
-        total += size
-        chunks.append({"filename": rel, "sha256": data_hash})
-        print(f"adopted {rel} ({size / (1024 * 1024):.2f} MiB) {data_hash}", flush=True)
-    return chunks, whole.hexdigest(), total
-
-
-def write_manifest(
-    models_root: Path,
+def build_manifest_payload(
+    *,
     version: str,
-    chunks: list[dict[str, object]],
-    model_sha: str,
-    size: int,
-    vocab_sha: str,
-    li_chunks: list[dict[str, object]],
-    li_sha: str,
-    li_size: int,
-) -> Path:
-    manifest = {
+    chunk_size: int,
+    assets: list[dict[str, object]],
+) -> dict[str, object]:
+    return {
         "schema": SCHEMA,
         "cortext_version": version,
-        "note": (
-            "AIST models are Git-chunked under 100 MiB so they can live in ordinary "
-            "Git without LFS. Language bindings reassemble and checksum on first use; "
-            "do not re-shard in binding repos — copy this tree from cortext."
-        ),
-        "assets": [
-            {
-                "filename": MODEL_REL,
-                "sha256": model_sha,
-                "size": size,
-                "chunks": chunks,
-            },
-            {"filename": VOCAB_REL, "sha256": vocab_sha},
-            {
-                "filename": LI_REL,
-                "sha256": li_sha,
-                "size": li_size,
-                "chunks": li_chunks,
-            },
-        ],
+        "model_family": MODEL_FAMILY,
+        "source_repo": SOURCE_REPO,
+        "license": LICENSE,
+        "chunk_size_bytes": chunk_size,
+        "note": MANIFEST_NOTE,
+        "assets": assets,
     }
-    out = models_root / "manifest.json"
-    out.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    return out
 
 
-def shard_late_interaction(
-    models_root: Path, chunk_size: int
-) -> tuple[list[dict[str, object]], str, int]:
-    """Shard the reranker from its exported whole file, else adopt the tracked parts."""
-    if DEFAULT_LI.is_file():
-        print(f"sharding late-interaction model from {DEFAULT_LI}", flush=True)
-        return shard_from_file(DEFAULT_LI, models_root, chunk_size, LI_NAME)
-    if any(REPO_CHUNK_DIR.glob(f"{LI_NAME}.part-*")):
-        return adopt_existing_chunks(REPO_CHUNK_DIR, models_root, LI_NAME)
-    raise SystemExit(
-        f"late-interaction model missing: neither {DEFAULT_LI} nor "
-        f"{REPO_CHUNK_DIR}/{LI_NAME}.part-* exists"
-    )
+def write_json_atomic(path: Path, payload: dict[str, object]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}"
+    try:
+        tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 
 
 def shard_models(
     *,
-    output: Path,
+    output: Path | None,
+    manifest_only: Path | None,
     version: str,
-    chunk_size: int = DEFAULT_CHUNK,
-    source: Path | None = None,
+    chunk_size: int = DEFAULT_CHUNK_SIZE,
+    source_dir: Path | None = None,
     verify_expected: bool = True,
 ) -> dict[str, object]:
-    """Shard (or adopt) the AIST model into ``output`` (a models/ root).
+    if chunk_size <= 0:
+        raise SystemExit(f"--chunk-size must be a positive integer (got {chunk_size})")
 
-    Returns the manifest dict that was written.
-    """
-    models_root = output.expanduser().resolve()
-    models_root.mkdir(parents=True, exist_ok=True)
+    source_files = resolve_source_files(source_dir)
+    output_root = output.expanduser().resolve() if output is not None else None
+    if output_root is not None:
+        output_root.mkdir(parents=True, exist_ok=True)
 
-    if source is not None and source.is_dir():
-        chunks, model_sha, size = adopt_existing_chunks(source.resolve(), models_root)
-        vocab_src = DEFAULT_VOCAB if DEFAULT_VOCAB.is_file() else None
-        if vocab_src is None:
-            # Try sibling of chunk parent: .../models/mdbr-leaf-ir/vocab.txt
-            candidate = source.resolve().parents[1] / "mdbr-leaf-ir" / "vocab.txt"
-            if candidate.is_file():
-                vocab_src = candidate
-        if vocab_src is None or not vocab_src.is_file():
-            _, vocab_src = ensure_source(None)
-    else:
-        model_src, vocab_src = ensure_source(source)
-        chunks, model_sha, size = shard_from_file(model_src, models_root, chunk_size)
+    asset_entries: list[dict[str, object]] = []
+    for spec in ASSET_SPECS:
+        entry = stream_shard_asset(
+            spec,
+            source_files[spec.basename],
+            chunk_size=chunk_size,
+            output_root=output_root,
+            verify_expected=verify_expected,
+        )
+        asset_entries.append(entry)
 
-    vocab_dest = models_root / VOCAB_REL
-    vocab_dest.parent.mkdir(parents=True, exist_ok=True)
-    if vocab_src.resolve() != vocab_dest.resolve():
-        shutil.copy2(vocab_src, vocab_dest)
-    vocab_sha = digest_file(vocab_dest)
-    li_chunks, li_sha, li_size = shard_late_interaction(models_root, chunk_size)
+    payload = build_manifest_payload(
+        version=version,
+        chunk_size=chunk_size,
+        assets=asset_entries,
+    )
 
-    if verify_expected:
-        if model_sha != EXPECTED_MODEL_SHA256 or size != EXPECTED_MODEL_SIZE:
-            raise SystemExit(
-                f"model digest/size mismatch: sha256={model_sha} size={size} "
-                f"(expected {EXPECTED_MODEL_SHA256} / {EXPECTED_MODEL_SIZE})"
+    manifest_path = (
+        manifest_only.expanduser().resolve()
+        if manifest_only is not None
+        else (output_root / "manifest.json" if output_root is not None else None)
+    )
+    if manifest_path is None:
+        raise SystemExit("internal error: no manifest destination")
+
+    write_json_atomic(manifest_path, payload)
+    print(f"wrote {manifest_path}", flush=True)
+    for entry in asset_entries:
+        print(
+            f"asset {entry['filename']}: size={entry['size']} "
+            f"chunks={len(entry['chunks'])} sha256={entry['sha256']}",
+            flush=True,
+        )
+    return payload
+
+
+def reassemble_models(manifest_path: Path, dest_dir: Path) -> list[Path]:
+    """Reassemble and verify all assets declared in `manifest_path` into `dest_dir`."""
+    manifest_path = manifest_path.expanduser().resolve()
+    if not manifest_path.is_file():
+        raise SystemExit(f"manifest not found: {manifest_path}")
+
+    payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if payload.get("schema") != SCHEMA:
+        raise SystemExit(
+            f"unsupported manifest schema: {payload.get('schema')!r} (expected {SCHEMA!r})"
+        )
+
+    assets = payload.get("assets")
+    if not isinstance(assets, list) or not assets:
+        raise SystemExit(f"manifest contains no assets: {manifest_path}")
+
+    manifest_root = manifest_path.parent
+    dest_root = dest_dir.expanduser().resolve()
+    dest_root.mkdir(parents=True, exist_ok=True)
+
+    outputs: list[Path] = []
+    for asset in assets:
+        rel_filename = str(asset["filename"])
+        expected_size = int(asset["size"])
+        expected_sha = str(asset["sha256"])
+        chunks = asset.get("chunks")
+        if not isinstance(chunks, list) or not chunks:
+            raise SystemExit(f"asset {rel_filename} has no chunks in {manifest_path}")
+
+        dest_path = (dest_root / rel_filename).resolve()
+        if not dest_path.is_relative_to(dest_root):
+            raise SystemExit(f"unsafe asset path outside destination: {rel_filename}")
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = dest_path.parent / f".{dest_path.name}.tmp.{os.getpid()}"
+
+        whole_hash = hashlib.sha256()
+        whole_size = 0
+        try:
+            with tmp_path.open("wb") as out:
+                for chunk in chunks:
+                    chunk_rel = str(chunk["filename"])
+                    chunk_expected_size = int(chunk["size"])
+                    chunk_expected_sha = str(chunk["sha256"])
+                    chunk_path = (manifest_root / chunk_rel).resolve()
+                    if not chunk_path.is_relative_to(manifest_root):
+                        raise SystemExit(f"unsafe chunk path: {chunk_rel}")
+                    if not chunk_path.is_file():
+                        raise SystemExit(f"missing chunk file: {chunk_path}")
+
+                    part_hash = hashlib.sha256()
+                    part_size = 0
+                    with chunk_path.open("rb") as inp:
+                        while True:
+                            block = inp.read(READ_BLOCK_BYTES)
+                            if not block:
+                                break
+                            out.write(block)
+                            part_hash.update(block)
+                            whole_hash.update(block)
+                            part_size += len(block)
+                            whole_size += len(block)
+
+                    part_digest = part_hash.hexdigest()
+                    if part_size != chunk_expected_size or part_digest != chunk_expected_sha:
+                        raise SystemExit(
+                            f"chunk verification failed for {chunk_path}: "
+                            f"got size={part_size} sha256={part_digest}, "
+                            f"expected size={chunk_expected_size} sha256={chunk_expected_sha}"
+                        )
+
+            whole_digest = whole_hash.hexdigest()
+            if whole_size != expected_size or whole_digest != expected_sha:
+                raise SystemExit(
+                    f"reassembled asset verification failed for {rel_filename}: "
+                    f"got size={whole_size} sha256={whole_digest}, "
+                    f"expected size={expected_size} sha256={expected_sha}"
+                )
+            os.replace(tmp_path, dest_path)
+            print(
+                f"reassembled {dest_path} ({whole_size} bytes, "
+                f"{len(chunks)} chunks, sha256={whole_digest})",
+                flush=True,
             )
-        if vocab_sha != EXPECTED_VOCAB_SHA256:
-            raise SystemExit(
-                f"vocab digest mismatch: {vocab_sha} (expected {EXPECTED_VOCAB_SHA256})"
-            )
+            outputs.append(dest_path)
+        finally:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
 
-    write_manifest(models_root, version, chunks, model_sha, size, vocab_sha,
-                   li_chunks, li_sha, li_size)
-    print(f"wrote {models_root / 'manifest.json'}", flush=True)
-    print(f"model sha256={model_sha} size={size}", flush=True)
-    return json.loads((models_root / "manifest.json").read_text(encoding="utf-8"))
+    return outputs
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--source",
+        "--source-dir",
         type=Path,
         default=None,
-        help="Full .gguf file, or a directory of existing .part-* chunks to adopt.",
+        help=(
+            "Directory containing embeddinggemma-2-Q8_0.gguf and "
+            "mmproj-embeddinggemma-2-Q8_0.gguf (default: models/embeddinggemma-2-GGUF; "
+            "downloads automatically if missing)."
+        ),
     )
     parser.add_argument(
         "--output",
         type=Path,
         default=DEFAULT_OUTPUT,
-        help="models/ root to write (default: repo models/).",
+        help="Destination models/ root for shards + manifest (default: dist/release-assets/models).",
+    )
+    parser.add_argument(
+        "--manifest-only",
+        type=Path,
+        default=None,
+        help="Compute exact chunk and whole-file hashes and write ONLY this manifest JSON (no .part-* files).",
+    )
+    parser.add_argument(
+        "--reassemble",
+        type=Path,
+        default=None,
+        help="Reassemble and verify all assets declared in --manifest into this destination directory.",
+    )
+    parser.add_argument(
+        "--manifest",
+        type=Path,
+        default=None,
+        help="Path to manifest.json (required with --reassemble).",
     )
     parser.add_argument(
         "--chunk-size",
         type=int,
-        default=DEFAULT_CHUNK,
-        help=f"Bytes per part (default {DEFAULT_CHUNK}; must be > 0).",
+        default=DEFAULT_CHUNK_SIZE,
+        help=f"Bytes per shard part (default: {DEFAULT_CHUNK_SIZE} = 48 MiB).",
     )
     parser.add_argument(
         "--version",
         default=None,
-        help="cortext_version recorded in manifest (default: detect).",
+        help="cortext_version recorded in manifest (default: detect from CMakeLists.txt).",
     )
     parser.add_argument(
         "--skip-verify",
         action="store_true",
-        help="Do not require the shipping q8_0/vocab digests (for experiments).",
+        help="Skip expected official GGUF size/SHA-256 verification (for synthetic tests).",
     )
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
-def main() -> int:
-    args = parse_args()
-    if args.chunk_size <= 0:
-        raise SystemExit(f"--chunk-size must be a positive integer (got {args.chunk_size})")
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+
+    if args.reassemble is not None:
+        if args.manifest is None:
+            raise SystemExit("--reassemble requires --manifest <path>")
+        reassemble_models(args.manifest, args.reassemble)
+        return 0
+
     version = detect_version(args.version)
+    if args.manifest_only is not None:
+        shard_models(
+            output=None,
+            manifest_only=args.manifest_only,
+            version=version,
+            chunk_size=args.chunk_size,
+            source_dir=args.source_dir,
+            verify_expected=not args.skip_verify,
+        )
+        return 0
+
     shard_models(
         output=args.output,
+        manifest_only=None,
         version=version,
         chunk_size=args.chunk_size,
-        source=args.source,
+        source_dir=args.source_dir,
         verify_expected=not args.skip_verify,
     )
     return 0

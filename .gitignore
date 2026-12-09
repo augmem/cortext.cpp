@@ -5,6 +5,7 @@ wasm-models/
 eval_runs/
 .zig-cache/
 zig-out/
+zig-pkg/
 cmake-build-*/
 out/
 bin/
@@ -146,18 +147,10 @@ data/ravdess/
 !/data/surnames/chunks/
 /data/surnames/chunks/*
 !/data/surnames/chunks/*.part-*
-# Full GGUF payloads stay local/build-time only. Git-friendly AIST shards +
-# vocab + manifest are tracked so binding repos can vendor without re-sharding.
+# EmbeddingGemma-2 GGUF weights and shards stay local or ship in GitHub Release
+# assets (`cortext-assets-<version>.tar.gz`). Only `models/manifest.json` is tracked.
 /models/*
 !/models/manifest.json
-!/models/AIST-87M-GGUF/
-/models/AIST-87M-GGUF/*
-!/models/AIST-87M-GGUF/chunks/
-/models/AIST-87M-GGUF/chunks/*
-!/models/AIST-87M-GGUF/chunks/*.part-*
-!/models/mdbr-leaf-ir/
-/models/mdbr-leaf-ir/*
-!/models/mdbr-leaf-ir/vocab.txt
 *.dat
 *.npy
 

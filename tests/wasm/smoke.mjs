@@ -4,8 +4,9 @@
 // Usage: node tests/wasm/smoke.mjs <dist-dir>
 //   <dist-dir> holds cortext.js, cortext.wasm and cortext.data, built with
 //   ./build-wasm.sh -DCORTEXT_WASM_PRELOAD_MODEL_ASSETS_DIR=<models> where
-//   <models> has AIST-87M-GGUF/AIST-87M_q8_0.gguf, AIST-87M-GGUF/AIST-87M-LI.gguf
-//   and mdbr-leaf-ir/vocab.txt (scripts/download_aist_model.py writes them).
+//   <models> has embeddinggemma-2-GGUF/embeddinggemma-2-Q8_0.gguf and
+//   embeddinggemma-2-GGUF/mmproj-embeddinggemma-2-Q8_0.gguf
+//   (scripts/download_model.py writes them).
 //
 // Covers an in-memory and a file database: store open, text, text with
 // caller media, image, embedImage, standing memory, per-content timestamps,

@@ -42,7 +42,7 @@ option(CORTEXT_ENABLE_IMAGE "Build Cortext image ingestion and embedding support
 option(CORTEXT_ALLOW_UNSUPPORTED_TEXT_ONLY_BUILD
        "Allow unsupported builds with Cortext audio or image support disabled" OFF)
 set(CORTEXT_LLAMA_CPP_PREFIX "" CACHE PATH
-    "Optional prefix for llama.cpp (libllama + libmtmd + ggml); auto-detects /opt/homebrew/opt/llama.cpp when unset")
+    "Optional prefix for prebuilt llama.cpp >= v1.1.0 (libllama + libmtmd + ggml); probes standard prefixes and falls back to FetchContent v1.1.0 when unset")
 option(CORTEXT_DISABLE_OPENTELEMETRY "Disable OpenTelemetry integration" OFF)
 option(CORTEXT_OPENTELEMETRY_EXPORTERS
        "Build optional OpenTelemetry exporter dependencies" OFF)
@@ -269,131 +269,343 @@ if(WIN32)
   target_link_libraries(cortext PRIVATE shell32)
 endif()
 
+function(_cortext_llama_header_is_v110 header_path out_var)
+  if(EXISTS "${header_path}")
+    file(READ "${header_path}" _hdr_text)
+    string(FIND "${_hdr_text}" "llama_batch_ext" _pos)
+    if(NOT _pos EQUAL -1)
+      set(${out_var} TRUE PARENT_SCOPE)
+      return()
+    endif()
+  endif()
+  set(${out_var} FALSE PARENT_SCOPE)
+endfunction()
+
+function(_cortext_probe_llama_prefix prefix allow_split_ggml
+         out_ok out_reason out_llama_inc out_llama_lib out_mtmd_inc out_mtmd_lib
+         out_ggml_inc out_ggml_lib out_ggml_base_lib)
+  set(${out_ok} FALSE PARENT_SCOPE)
+  set(${out_reason} "" PARENT_SCOPE)
+  set(${out_llama_inc} "" PARENT_SCOPE)
+  set(${out_llama_lib} "" PARENT_SCOPE)
+  set(${out_mtmd_inc} "" PARENT_SCOPE)
+  set(${out_mtmd_lib} "" PARENT_SCOPE)
+  set(${out_ggml_inc} "" PARENT_SCOPE)
+  set(${out_ggml_lib} "" PARENT_SCOPE)
+  set(${out_ggml_base_lib} "" PARENT_SCOPE)
+
+  if(NOT EXISTS "${prefix}")
+    set(${out_reason} "prefix directory does not exist" PARENT_SCOPE)
+    return()
+  endif()
+
+  set(_llama_h "${prefix}/include/llama.h")
+  if(NOT EXISTS "${_llama_h}")
+    set(${out_reason} "missing ${_llama_h}" PARENT_SCOPE)
+    return()
+  endif()
+
+  _cortext_llama_header_is_v110("${_llama_h}" _is_v110)
+  if(NOT _is_v110)
+    set(${out_reason}
+      "${_llama_h} does not declare llama_batch_ext (llama.cpp >= v1.1.0 is required for EmbeddingGemma-2)"
+      PARENT_SCOPE)
+    return()
+  endif()
+
+  set(_mtmd_h "${prefix}/include/mtmd.h")
+  if(NOT EXISTS "${_mtmd_h}")
+    set(${out_reason} "missing ${_mtmd_h}" PARENT_SCOPE)
+    return()
+  endif()
+
+  set(_ggml_search_prefixes "${prefix}")
+  if(allow_split_ggml)
+    list(APPEND _ggml_search_prefixes
+      /opt/homebrew/opt/ggml
+      /usr/local/opt/ggml
+      /opt/homebrew
+      /usr/local
+      /usr
+    )
+  endif()
+
+  set(_found_ggml_inc "")
+  foreach(_gp IN LISTS _ggml_search_prefixes)
+    if(EXISTS "${_gp}/include/ggml.h" AND EXISTS "${_gp}/include/ggml-backend.h")
+      set(_found_ggml_inc "${_gp}/include")
+      break()
+    endif()
+  endforeach()
+  if(NOT _found_ggml_inc)
+    set(${out_reason} "missing ggml.h / ggml-backend.h under ${prefix}/include" PARENT_SCOPE)
+    return()
+  endif()
+
+  unset(_probe_llama_lib CACHE)
+  find_library(_probe_llama_lib
+    NAMES llama libllama
+    PATHS "${prefix}"
+    PATH_SUFFIXES lib lib64
+    NO_DEFAULT_PATH
+  )
+  set(_res_llama_lib "${_probe_llama_lib}")
+  unset(_probe_llama_lib CACHE)
+  if(NOT _res_llama_lib)
+    set(${out_reason} "missing libllama under ${prefix}/lib" PARENT_SCOPE)
+    return()
+  endif()
+
+  unset(_probe_mtmd_lib CACHE)
+  find_library(_probe_mtmd_lib
+    NAMES mtmd libmtmd
+    PATHS "${prefix}"
+    PATH_SUFFIXES lib lib64
+    NO_DEFAULT_PATH
+  )
+  set(_res_mtmd_lib "${_probe_mtmd_lib}")
+  unset(_probe_mtmd_lib CACHE)
+  if(NOT _res_mtmd_lib)
+    set(${out_reason} "missing libmtmd under ${prefix}/lib" PARENT_SCOPE)
+    return()
+  endif()
+
+  unset(_probe_ggml_lib CACHE)
+  find_library(_probe_ggml_lib
+    NAMES ggml libggml
+    PATHS ${_ggml_search_prefixes}
+    PATH_SUFFIXES lib lib64
+    NO_DEFAULT_PATH
+  )
+  set(_res_ggml_lib "${_probe_ggml_lib}")
+  unset(_probe_ggml_lib CACHE)
+  if(NOT _res_ggml_lib)
+    set(${out_reason} "missing libggml under ${prefix}/lib" PARENT_SCOPE)
+    return()
+  endif()
+
+  unset(_probe_ggml_base_lib CACHE)
+  find_library(_probe_ggml_base_lib
+    NAMES ggml-base libggml-base
+    PATHS ${_ggml_search_prefixes}
+    PATH_SUFFIXES lib lib64
+    NO_DEFAULT_PATH
+  )
+  set(_res_ggml_base_lib "${_probe_ggml_base_lib}")
+  unset(_probe_ggml_base_lib CACHE)
+
+  set(${out_ok} TRUE PARENT_SCOPE)
+  set(${out_llama_inc} "${prefix}/include" PARENT_SCOPE)
+  set(${out_llama_lib} "${_res_llama_lib}" PARENT_SCOPE)
+  set(${out_mtmd_inc} "${prefix}/include" PARENT_SCOPE)
+  set(${out_mtmd_lib} "${_res_mtmd_lib}" PARENT_SCOPE)
+  set(${out_ggml_inc} "${_found_ggml_inc}" PARENT_SCOPE)
+  set(${out_ggml_lib} "${_res_ggml_lib}" PARENT_SCOPE)
+  set(${out_ggml_base_lib} "${_res_ggml_base_lib}" PARENT_SCOPE)
+endfunction()
+
 set(CORTEXT_EMBEDDINGGEMMA2_AVAILABLE OFF)
 if(NOT EMSCRIPTEN)
-  set(_cortext_llama_hints "")
-  if(CORTEXT_LLAMA_CPP_PREFIX)
-    list(APPEND _cortext_llama_hints "${CORTEXT_LLAMA_CPP_PREFIX}")
-  endif()
-  list(APPEND _cortext_llama_hints
-    /opt/homebrew/opt/llama.cpp
-    /usr/local/opt/llama.cpp
-    /opt/homebrew
-    /usr/local
-    /usr
-  )
-  set(_cortext_ggml_hints "")
-  if(CORTEXT_LLAMA_CPP_PREFIX)
-    list(APPEND _cortext_ggml_hints "${CORTEXT_LLAMA_CPP_PREFIX}")
-  endif()
-  list(APPEND _cortext_ggml_hints
-    /opt/homebrew/opt/ggml
-    /usr/local/opt/ggml
-    /opt/homebrew
-    /usr/local
-    /usr
-  )
-
-  find_package(ggml CONFIG QUIET
-    HINTS ${_cortext_ggml_hints}
-    PATH_SUFFIXES lib/cmake/ggml lib64/cmake/ggml
-  )
-  find_package(llama CONFIG QUIET
-    HINTS ${_cortext_llama_hints}
-    PATH_SUFFIXES lib/cmake/llama lib64/cmake/llama
-  )
-
+  set(_cortext_llama_prebuilt_ok FALSE)
+  set(_cortext_llama_matched_prefix "")
   set(_cortext_llama_include_dir "")
-  set(_cortext_llama_lib_dir "")
-  set(_cortext_llama_target "")
-  if(TARGET llama)
-    set(_cortext_llama_target llama)
-    if(LLAMA_INCLUDE_DIR)
-      set(_cortext_llama_include_dir "${LLAMA_INCLUDE_DIR}")
+  set(_cortext_llama_lib "")
+  set(_cortext_mtmd_include_dir "")
+  set(_cortext_mtmd_lib "")
+  set(_cortext_ggml_include_dir "")
+  set(_cortext_ggml_lib "")
+  set(_cortext_ggml_base_lib "")
+
+  if(CORTEXT_LLAMA_CPP_PREFIX)
+    _cortext_probe_llama_prefix(
+      "${CORTEXT_LLAMA_CPP_PREFIX}" FALSE
+      _cortext_llama_prebuilt_ok _cortext_llama_probe_reason
+      _cortext_llama_include_dir _cortext_llama_lib
+      _cortext_mtmd_include_dir _cortext_mtmd_lib
+      _cortext_ggml_include_dir _cortext_ggml_lib _cortext_ggml_base_lib
+    )
+    if(NOT _cortext_llama_prebuilt_ok)
+      message(FATAL_ERROR
+        "Cortext v3 requires llama.cpp >= v1.1.0 (with llama_batch_ext, mtmd.h, "
+        "libllama, libmtmd, and ggml), but CORTEXT_LLAMA_CPP_PREFIX='${CORTEXT_LLAMA_CPP_PREFIX}' "
+        "failed validation: ${_cortext_llama_probe_reason}. "
+        "Install llama.cpp >= v1.1.0 at that prefix or unset CORTEXT_LLAMA_CPP_PREFIX "
+        "to fetch and build llama.cpp v1.1.0 automatically via FetchContent.")
     endif()
-    if(LLAMA_LIB_DIR)
-      set(_cortext_llama_lib_dir "${LLAMA_LIB_DIR}")
-    endif()
+    set(_cortext_llama_matched_prefix "${CORTEXT_LLAMA_CPP_PREFIX}")
   else()
-    find_path(CORTEXT_LLAMA_INCLUDE_DIR
-      NAMES llama.h
-      HINTS ${_cortext_llama_hints}
-      PATH_SUFFIXES include
+    set(_cortext_standard_llama_prefixes
+      /opt/homebrew/opt/llama.cpp
+      /usr/local/opt/llama.cpp
+      /opt/homebrew
+      /usr/local
+      /usr
     )
-    find_library(CORTEXT_LLAMA_LIBRARY
-      NAMES llama libllama
-      HINTS ${_cortext_llama_hints}
-      PATH_SUFFIXES lib lib64
-    )
-    if(CORTEXT_LLAMA_INCLUDE_DIR AND CORTEXT_LLAMA_LIBRARY)
-      set(_cortext_llama_include_dir "${CORTEXT_LLAMA_INCLUDE_DIR}")
-      get_filename_component(_cortext_llama_lib_dir "${CORTEXT_LLAMA_LIBRARY}" DIRECTORY)
-      set(_cortext_llama_target "${CORTEXT_LLAMA_LIBRARY}")
-    endif()
+    foreach(_candidate_prefix IN LISTS _cortext_standard_llama_prefixes)
+      _cortext_probe_llama_prefix(
+        "${_candidate_prefix}" TRUE
+        _candidate_ok _candidate_reason
+        _cand_llama_inc _cand_llama_lib
+        _cand_mtmd_inc _cand_mtmd_lib
+        _cand_ggml_inc _cand_ggml_lib _cand_ggml_base_lib
+      )
+      if(_candidate_ok)
+        set(_cortext_llama_prebuilt_ok TRUE)
+        set(_cortext_llama_matched_prefix "${_candidate_prefix}")
+        set(_cortext_llama_include_dir "${_cand_llama_inc}")
+        set(_cortext_llama_lib "${_cand_llama_lib}")
+        set(_cortext_mtmd_include_dir "${_cand_mtmd_inc}")
+        set(_cortext_mtmd_lib "${_cand_mtmd_lib}")
+        set(_cortext_ggml_include_dir "${_cand_ggml_inc}")
+        set(_cortext_ggml_lib "${_cand_ggml_lib}")
+        set(_cortext_ggml_base_lib "${_cand_ggml_base_lib}")
+        break()
+      elseif(EXISTS "${_candidate_prefix}/include/llama.h")
+        message(STATUS
+          "Cortext: skipping prebuilt llama.cpp at ${_candidate_prefix} (${_candidate_reason})")
+      endif()
+    endforeach()
   endif()
 
-  find_path(CORTEXT_MTMD_INCLUDE_DIR
-    NAMES mtmd.h
-    HINTS "${_cortext_llama_include_dir}" ${_cortext_llama_hints}
-    PATH_SUFFIXES include
-  )
-  find_library(CORTEXT_MTMD_LIBRARY
-    NAMES mtmd libmtmd
-    HINTS "${_cortext_llama_lib_dir}" ${_cortext_llama_hints}
-    PATH_SUFFIXES lib lib64
-  )
-
-  set(_cortext_gemma2_ggml_include_dir "")
-  if(GGML_INCLUDE_DIR)
-    set(_cortext_gemma2_ggml_include_dir "${GGML_INCLUDE_DIR}")
-  else()
-    find_path(_cortext_gemma2_ggml_include_dir
-      NAMES ggml.h ggml-backend.h
-      HINTS ${_cortext_ggml_hints} "${_cortext_llama_include_dir}"
-      PATH_SUFFIXES include
+  if(_cortext_llama_prebuilt_ok)
+    get_filename_component(_cortext_llama_lib_dir "${_cortext_llama_lib}" DIRECTORY)
+    find_package(ggml CONFIG QUIET
+      PATHS "${_cortext_llama_matched_prefix}" /opt/homebrew/opt/ggml /usr/local/opt/ggml
+      PATH_SUFFIXES lib/cmake/ggml lib64/cmake/ggml
+      NO_DEFAULT_PATH
     )
-  endif()
+    find_package(llama CONFIG QUIET
+      PATHS "${_cortext_llama_matched_prefix}"
+      PATH_SUFFIXES lib/cmake/llama lib64/cmake/llama
+      NO_DEFAULT_PATH
+    )
 
-  if(NOT _cortext_llama_target
-     OR NOT _cortext_llama_include_dir
-     OR NOT CORTEXT_MTMD_INCLUDE_DIR
-     OR NOT CORTEXT_MTMD_LIBRARY
-     OR NOT _cortext_gemma2_ggml_include_dir)
-    message(FATAL_ERROR
-      "Cortext v3 requires libllama, libmtmd, and matching ggml headers/libraries. "
-      "Set CORTEXT_LLAMA_CPP_PREFIX to your llama.cpp install prefix (e.g. /opt/homebrew/opt/llama.cpp).")
+    target_include_directories(cortext SYSTEM PRIVATE
+      "${_cortext_llama_include_dir}"
+      "${_cortext_mtmd_include_dir}"
+      "${_cortext_ggml_include_dir}"
+    )
+    if(TARGET llama)
+      target_link_libraries(cortext PRIVATE llama)
+    else()
+      target_link_libraries(cortext PRIVATE "${_cortext_llama_lib}")
+    endif()
+    target_link_libraries(cortext PRIVATE "${_cortext_mtmd_lib}")
+    if(TARGET ggml::ggml)
+      target_link_libraries(cortext PRIVATE ggml::ggml)
+    else()
+      target_link_libraries(cortext PRIVATE "${_cortext_ggml_lib}")
+    endif()
+    if(TARGET ggml::ggml-base)
+      target_link_libraries(cortext PRIVATE ggml::ggml-base)
+    elseif(_cortext_ggml_base_lib)
+      target_link_libraries(cortext PRIVATE "${_cortext_ggml_base_lib}")
+    endif()
+    if(UNIX AND NOT APPLE AND _cortext_llama_lib_dir)
+      target_link_options(cortext PUBLIC "-Wl,-rpath,${_cortext_llama_lib_dir}")
+    endif()
+    message(STATUS
+      "Cortext: EmbeddingGemma-2 native encoder enabled via prebuilt llama.cpp >= v1.1.0 "
+      "(prefix=${_cortext_llama_matched_prefix}, mtmd=${_cortext_mtmd_lib})")
+  else()
+    message(STATUS
+      "Cortext: no prebuilt llama.cpp >= v1.1.0 found; fetching llama.cpp v1.1.0 statically via FetchContent")
+
+    # Save variables that llama.cpp mutates or overrides (especially output directories
+    # and BUILD_SHARED_LIBS, which must be forced OFF so libcortext is self-contained).
+    foreach(_saved_var IN ITEMS
+      BUILD_SHARED_LIBS
+      BUILD_TESTING
+      CMAKE_POSITION_INDEPENDENT_CODE
+      CMAKE_RUNTIME_OUTPUT_DIRECTORY
+      CMAKE_LIBRARY_OUTPUT_DIRECTORY
+      CMAKE_ARCHIVE_OUTPUT_DIRECTORY
+    )
+      if(DEFINED ${_saved_var})
+        set(_cortext_saved_has_${_saved_var} TRUE)
+        set(_cortext_saved_val_${_saved_var} "${${_saved_var}}")
+      else()
+        set(_cortext_saved_has_${_saved_var} FALSE)
+      endif()
+      if(DEFINED CACHE{${_saved_var}})
+        set(_cortext_saved_cache_has_${_saved_var} TRUE)
+        get_property(_cortext_saved_cache_type_${_saved_var} CACHE ${_saved_var} PROPERTY TYPE)
+        get_property(_cortext_saved_cache_help_${_saved_var} CACHE ${_saved_var} PROPERTY HELPSTRING)
+        set(_cortext_saved_cache_val_${_saved_var} "$CACHE{${_saved_var}}")
+      else()
+        set(_cortext_saved_cache_has_${_saved_var} FALSE)
+      endif()
+    endforeach()
+
+    set(BUILD_SHARED_LIBS OFF CACHE BOOL "Build static PIC llama.cpp for self-contained cortext" FORCE)
+    set(BUILD_SHARED_LIBS OFF)
+    set(BUILD_TESTING OFF CACHE BOOL "Disable tests while configuring llama.cpp" FORCE)
+    set(BUILD_TESTING OFF)
+    set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+    set(LLAMA_BUILD_COMMON OFF CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_SERVER OFF CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_APP OFF CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_MTMD ON CACHE BOOL "" FORCE)
+    set(LLAMA_OPENSSL OFF CACHE BOOL "" FORCE)
+    set(LLAMA_SUBPROCESS OFF CACHE BOOL "" FORCE)
+    set(MTMD_VIDEO OFF CACHE BOOL "" FORCE)
+    set(GGML_BACKEND_DL OFF CACHE BOOL "" FORCE)
+    set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
+    set(LLAMA_ALL_WARNINGS OFF CACHE BOOL "" FORCE)
+    set(LLAMA_FATAL_WARNINGS OFF CACHE BOOL "" FORCE)
+    set(GGML_ALL_WARNINGS OFF CACHE BOOL "" FORCE)
+    set(GGML_FATAL_WARNINGS OFF CACHE BOOL "" FORCE)
+    if(APPLE)
+      set(GGML_METAL ON CACHE BOOL "" FORCE)
+      set(GGML_METAL_EMBED_LIBRARY ON CACHE BOOL "" FORCE)
+    endif()
+
+    FetchContent_Declare(
+      llama_cpp
+      GIT_REPOSITORY https://github.com/ggml-org/llama.cpp.git
+      GIT_TAG v1.1.0
+      GIT_SHALLOW TRUE
+    )
+    FetchContent_MakeAvailable(llama_cpp)
+
+    foreach(_saved_var IN ITEMS
+      BUILD_SHARED_LIBS
+      BUILD_TESTING
+      CMAKE_POSITION_INDEPENDENT_CODE
+      CMAKE_RUNTIME_OUTPUT_DIRECTORY
+      CMAKE_LIBRARY_OUTPUT_DIRECTORY
+      CMAKE_ARCHIVE_OUTPUT_DIRECTORY
+    )
+      if(_cortext_saved_cache_has_${_saved_var})
+        set(${_saved_var} "${_cortext_saved_cache_val_${_saved_var}}"
+          CACHE ${_cortext_saved_cache_type_${_saved_var}}
+                "${_cortext_saved_cache_help_${_saved_var}}" FORCE)
+      else()
+        unset(${_saved_var} CACHE)
+      endif()
+      if(_cortext_saved_has_${_saved_var})
+        set(${_saved_var} "${_cortext_saved_val_${_saved_var}}")
+      else()
+        unset(${_saved_var})
+      endif()
+    endforeach()
+
+    target_include_directories(cortext SYSTEM PRIVATE
+      "${llama_cpp_SOURCE_DIR}/include"
+      "${llama_cpp_SOURCE_DIR}/tools/mtmd"
+      "${llama_cpp_SOURCE_DIR}/ggml/include"
+    )
+    target_link_libraries(cortext PRIVATE llama mtmd ggml ggml-base)
+    message(STATUS
+      "Cortext: EmbeddingGemma-2 native encoder enabled via FetchContent llama.cpp v1.1.0 (static PIC)")
   endif()
 
   set(CORTEXT_EMBEDDINGGEMMA2_AVAILABLE ON)
-  target_include_directories(cortext SYSTEM PRIVATE
-    "${_cortext_llama_include_dir}"
-    "${CORTEXT_MTMD_INCLUDE_DIR}"
-    "${_cortext_gemma2_ggml_include_dir}"
-  )
-  target_link_libraries(cortext PRIVATE
-    ${_cortext_llama_target}
-    ${CORTEXT_MTMD_LIBRARY}
-  )
-  if(TARGET ggml::ggml)
-    target_link_libraries(cortext PRIVATE ggml::ggml)
-  else()
-    find_library(_cortext_gemma2_ggml_lib NAMES ggml libggml HINTS ${_cortext_ggml_hints} PATH_SUFFIXES lib lib64 REQUIRED)
-    target_link_libraries(cortext PRIVATE ${_cortext_gemma2_ggml_lib})
-  endif()
-  if(TARGET ggml::ggml-base)
-    target_link_libraries(cortext PRIVATE ggml::ggml-base)
-  else()
-    find_library(_cortext_gemma2_ggml_base_lib NAMES ggml-base libggml-base HINTS ${_cortext_ggml_hints} PATH_SUFFIXES lib lib64)
-    if(_cortext_gemma2_ggml_base_lib)
-      target_link_libraries(cortext PRIVATE ${_cortext_gemma2_ggml_base_lib})
-    endif()
-  endif()
-  if(UNIX AND NOT APPLE AND _cortext_llama_lib_dir)
-    target_link_options(cortext PUBLIC "-Wl,-rpath,${_cortext_llama_lib_dir}")
-  endif()
   target_compile_definitions(cortext PUBLIC CORTEXT_ENABLE_EMBEDDINGGEMMA2=1)
-  message(STATUS
-    "Cortext: EmbeddingGemma-2 native encoder enabled (llama=${_cortext_llama_include_dir}, mtmd=${CORTEXT_MTMD_LIBRARY}, ggml=${_cortext_gemma2_ggml_include_dir})")
 endif()
 
 if(APPLE)
@@ -717,8 +929,8 @@ if(EMSCRIPTEN AND BUILD_WASM)
     -sALLOW_MEMORY_GROWTH=1
     -sALLOW_TABLE_GROWTH=1
     # Emscripten's 64 KiB default stack is smaller than one Eigen GEMM
-    # blocking buffer (EIGEN_STACK_ALLOCATION_LIMIT, 128 KiB) in the
-    # late-interaction reranker; overflowing it corrupts the heap.
+    # blocking buffer (EIGEN_STACK_ALLOCATION_LIMIT, 128 KiB); overflowing
+    # it corrupts the heap.
     -sSTACK_SIZE=2097152
     -sFORCE_FILESYSTEM=1
     -sMODULARIZE=1

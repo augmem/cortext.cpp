@@ -1,6 +1,6 @@
 const std = @import("std");
 
-const cortext_version = "2.0.0";
+const cortext_version = "3.0.0";
 
 const sqlite_header_template = @embedFile("third_party/sqlite/src/sqlite.h.in");
 
@@ -10,7 +10,6 @@ const cortext_cpp_sources = &.{
     "src/store/object_store.cpp",
     "src/store/schema.cpp",
     "src/store/schema_legacy_migrations.cpp",
-    "src/store/memory_text_index_internal.cpp",
     "src/internal/cancellation.cpp",
     "src/processor/operation_context.cpp",
     "src/signal_processor.cpp",
@@ -21,7 +20,7 @@ const cortext_cpp_sources = &.{
     "src/capi.cpp",
     "src/telemetry/telemetry.cpp",
     "src/data/centroids.cpp",
-    "src/data/embedded_centroid_vectors.cpp",
+    "src/data/gemma2_centroid_vectors.cpp",
     "src/operations/centroids.cpp",
     "src/operations/focus.cpp",
     "src/operations/recent_context.cpp",
@@ -40,12 +39,12 @@ const cortext_cpp_sources = &.{
     "src/operations/embedding_prediction_error.cpp",
     "src/operations/constructive_recall_internal.cpp",
     "src/operations/graph_retrieval.cpp",
+    "src/operations/zca_whitening_internal.cpp",
     "src/operations/member_vector_index_internal.cpp",
-    "src/operations/cross_modal_index_internal.cpp",
     "src/operations/sparse_retrieval_route_internal.cpp",
     "src/operations/sparse_retrieval_route_sqlite_internal.cpp",
     "src/operations/retrieval_trace_state.cpp",
-    "src/operations/standing_memory_internal.cpp",
+    "src/operations/gemma2_standing_prototypes.cpp",
     "src/operations/temporal_seed_internal.cpp",
     "src/operations/neuromodulators.cpp",
     "src/operations/signal_metrics_persistence.cpp",
@@ -59,9 +58,7 @@ const cortext_cpp_sources = &.{
     "src/operations/accumulator_reset.cpp",
     "src/operations/capacity_flush.cpp",
     "src/models/embedding_model_pin.cpp",
-    "src/models/aist_embedded_model.cpp",
-    "src/models/aist_gguf_encoder.cpp",
-    "src/models/aist_late_interaction.cpp",
+    "src/models/embeddinggemma2_encoder.cpp",
 };
 
 const objstore_c_sources = &.{
@@ -80,43 +77,6 @@ const objstore_c_sources = &.{
     "third_party/sqlite-objstore/src/backend_vfs.c",
     "third_party/sqlite-objstore/src/backend_file.c",
     "third_party/sqlite-objstore/src/backend_sqlite.c",
-};
-
-const ggml_base_sources = &.{
-    "src/ggml.c",
-    "src/ggml.cpp",
-    "src/ggml-alloc.c",
-    "src/ggml-backend.cpp",
-    "src/ggml-backend-reg.cpp",
-    "src/ggml-opt.cpp",
-    "src/ggml-threading.cpp",
-    "src/ggml-quants.c",
-    "src/gguf.cpp",
-};
-
-const ggml_cpu_sources = &.{
-    "src/ggml-cpu/ggml-cpu.c",
-    "src/ggml-cpu/ggml-cpu.cpp",
-    "src/ggml-cpu/repack.cpp",
-    "src/ggml-cpu/hbm.cpp",
-    "src/ggml-cpu/quants.c",
-    "src/ggml-cpu/traits.cpp",
-    "src/ggml-cpu/amx/amx.cpp",
-    "src/ggml-cpu/amx/mmq.cpp",
-    "src/ggml-cpu/binary-ops.cpp",
-    "src/ggml-cpu/unary-ops.cpp",
-    "src/ggml-cpu/vec.cpp",
-    "src/ggml-cpu/ops.cpp",
-};
-
-const ggml_cpu_x86_sources = &.{
-    "src/ggml-cpu/arch/x86/quants.c",
-    "src/ggml-cpu/arch/x86/repack.cpp",
-};
-
-const ggml_cpu_arm_sources = &.{
-    "src/ggml-cpu/arch/arm/quants.c",
-    "src/ggml-cpu/arch/arm/repack.cpp",
 };
 
 const sqlite_c_sources = &.{
@@ -276,19 +236,8 @@ pub fn build(b: *std.Build) void {
     const build_node_addon = b.option(bool, "node-addon", "Build and install the Node-API addon") orelse false;
     const node_include = b.option([]const u8, "node-include", "Directory containing node_api.h for Node-API addon builds");
     const node_lib = b.option([]const u8, "node-lib", "Windows node.exe import library for Node-API addon builds");
-    const unsupported_text_only = b.option(bool, "unsupported-text-only", "Allow unsupported builds without audio/image GGML kernel support") orelse false;
-    const enable_ggml = b.option(bool, "ggml", "Enable GGML audio/image kernel support") orelse !unsupported_text_only;
-    // Default ON: link Git AIST shards into libcortext; assemble at load.
-    // Opt out with -Dembed-aist-model=false.
-    const embed_aist_model = b.option(bool, "embed-aist-model", "Link AIST model shards into libcortext (default true; set false to opt out)") orelse true;
-    const fetch_aist_model = b.option(bool, "fetch-aist-model", "Download the AIST GGUF model during the build when local assets are missing") orelse false;
-    const aist_model_quant = b.option([]const u8, "aist-model-quant", "AIST quantization to download: q8_0, q5_1, or all") orelse "q8_0";
-    const model_assets_dir = b.option([]const u8, "model-assets-dir", "Directory where Cortext build-time model assets are stored") orelse "models";
-    const ggml_include = b.option([]const u8, "ggml_include", "Directory containing ggml.h and ggml-backend.h");
-    const ggml_lib = b.option([]const u8, "ggml_lib", "Path to libggml");
-    const ggml_base_lib = b.option([]const u8, "ggml_base_lib", "Path to libggml-base");
-    const ggml_cpu_lib = b.option([]const u8, "ggml_cpu_lib", "Path to libggml-cpu");
-    const ggml_blas_lib = b.option([]const u8, "ggml_blas_lib", "Optional path to libggml-blas");
+    const llama_cpp_prefix = b.option([]const u8, "llama-cpp-prefix", "Prefix containing prebuilt llama.cpp >= v1.1.0 (include/ and lib/)") orelse
+        fail(b, "Cortext v3 Zig builds require -Dllama-cpp-prefix=/path/to/llama.cpp-v1.1.0-install (or build with CMake for automatic FetchContent)");
 
     const eigen = b.dependency("eigen", .{});
     const hnswlib = b.dependency("hnswlib", .{});
@@ -323,41 +272,6 @@ pub fn build(b: *std.Build) void {
     prepare_hnswlib.addFileArg(b.path("cmake/PrepareHnswlibForZig.cmake"));
     prepare_hnswlib.addFileInput(b.path("cmake/hnswlib-prefetch-bounds.patch"));
 
-    if (embed_aist_model) {
-        // Link Git AIST shards (.part-*) into the library; assemble full GGUF at load.
-        const prepare_embed = b.addSystemCommand(&.{"python3"});
-        prepare_embed.addFileArg(b.path("scripts/prepare_embedded_aist.py"));
-        prepare_embed.addArg("--out-dir");
-        const embed_dir = prepare_embed.addOutputDirectoryArg("aist_embed");
-        prepare_embed.addFileInput(b.path("scripts/prepare_embedded_aist.py"));
-        prepare_embed.addFileInput(b.path("models/manifest.json"));
-        prepare_embed.addFileInput(b.path("models/mdbr-leaf-ir/vocab.txt"));
-        prepare_embed.addFileInput(b.path("models/AIST-87M-GGUF/chunks/AIST-87M-LI.gguf.part-000"));
-        lib.step.dependOn(&prepare_embed.step);
-        mod.addIncludePath(embed_dir);
-        mod.addCMacro("CORTEXT_HAS_EMBEDDED_AIST_MODEL", "1");
-        mod.addAssemblyFile(embed_dir.path(b, "aist_embedded_blobs.S"));
-    } else {
-        mod.addCMacro("CORTEXT_HAS_EMBEDDED_AIST_MODEL", "0");
-        if (fetch_aist_model) {
-            if (!std.mem.eql(u8, aist_model_quant, "q8_0") and
-                !std.mem.eql(u8, aist_model_quant, "q5_1") and
-                !std.mem.eql(u8, aist_model_quant, "all"))
-            {
-                fail(b, "-Daist-model-quant must be one of: q8_0, q5_1, all");
-            }
-            const aist_model = b.addSystemCommand(&.{
-                "python3",
-                "scripts/download_aist_model.py",
-                "--output-dir",
-                model_assets_dir,
-                "--quant",
-                aist_model_quant,
-            });
-            lib.step.dependOn(&aist_model.step);
-        }
-    }
-
     mod.addIncludePath(b.path("include"));
     mod.addIncludePath(b.path("src"));
     mod.addIncludePath(b.path("third_party/sqlite/src"));
@@ -366,6 +280,19 @@ pub fn build(b: *std.Build) void {
     mod.addIncludePath(eigen.path(""));
     mod.addIncludePath(patched_hnswlib);
     mod.addIncludePath(nlohmann_json.path("include"));
+
+    const llama_inc = b.fmt("{s}/include", .{llama_cpp_prefix});
+    const llama_lib_dir = b.fmt("{s}/lib", .{llama_cpp_prefix});
+    mod.addIncludePath(.{ .cwd_relative = llama_inc });
+    mod.addLibraryPath(.{ .cwd_relative = llama_lib_dir });
+    mod.addRPath(.{ .cwd_relative = llama_lib_dir });
+    mod.linkSystemLibrary("llama", .{ .use_pkg_config = .no });
+    mod.linkSystemLibrary("mtmd", .{ .use_pkg_config = .no });
+    mod.linkSystemLibrary("ggml", .{ .use_pkg_config = .no });
+    mod.linkSystemLibrary("ggml-base", .{ .use_pkg_config = .no });
+    if (target.result.os.tag == .macos) {
+        mod.linkFramework("Accelerate", .{});
+    }
 
     const generated = b.addWriteFiles();
     _ = generated.add("sqlite3.h", sqliteHeader(b));
@@ -444,6 +371,9 @@ pub fn build(b: *std.Build) void {
     mod.addCMacro("SQLITE_VEC_OMIT_FS", "1");
     mod.addCMacro("CORTEXT_EMBED_OBJSTORE", "1");
     mod.addCMacro("CORTEXT_DISABLE_OPENTELEMETRY", "1");
+    mod.addCMacro("CORTEXT_ENABLE_EMBEDDINGGEMMA2", "1");
+    mod.addCMacro("CORTEXT_ENABLE_AUDIO", "1");
+    mod.addCMacro("CORTEXT_ENABLE_IMAGE", "1");
     mod.addCMacro("CORTEXT_VERSION", b.fmt("\"{s}\"", .{cortext_version}));
     mod.addCMacro("BLAKE3_NO_SSE2", "1");
     mod.addCMacro("BLAKE3_NO_SSE41", "1");
@@ -460,86 +390,6 @@ pub fn build(b: *std.Build) void {
         (target.result.cpu.arch == .x86_64 or target.result.cpu.arch == .x86))
     {
         mod.addCMacro("EIGEN_DONT_VECTORIZE", "1");
-    }
-
-    if (!enable_ggml and !unsupported_text_only) {
-        fail(b, "-Dggml=false requires -Dunsupported-text-only=true");
-    }
-
-    if (enable_ggml) {
-        const use_prebuilt_ggml = ggml_include != null or ggml_lib != null or
-            ggml_base_lib != null or ggml_cpu_lib != null or ggml_blas_lib != null;
-
-        mod.addCMacro("CORTEXT_ENABLE_GGML", "1");
-        if (use_prebuilt_ggml) {
-            const ggml_include_dir = ggml_include orelse fail(b, "prebuilt GGML requires -Dggml_include=/path/to/include");
-            const ggml_library = ggml_lib orelse fail(b, "prebuilt GGML requires -Dggml_lib=/path/to/libggml");
-            const ggml_base_library = ggml_base_lib orelse fail(b, "prebuilt GGML requires -Dggml_base_lib=/path/to/libggml-base");
-            const ggml_cpu_library = ggml_cpu_lib orelse fail(b, "prebuilt GGML requires -Dggml_cpu_lib=/path/to/libggml-cpu");
-
-            mod.addIncludePath(.{ .cwd_relative = ggml_include_dir });
-            mod.addCMacro("CORTEXT_GGML_BACKEND_HEADER_PATH", b.fmt("\"{s}/ggml-backend.h\"", .{ggml_include_dir}));
-            mod.addObjectFile(.{ .cwd_relative = ggml_library });
-            mod.addObjectFile(.{ .cwd_relative = ggml_base_library });
-            mod.addObjectFile(.{ .cwd_relative = ggml_cpu_library });
-            if (ggml_blas_lib) |path| {
-                mod.addObjectFile(.{ .cwd_relative = path });
-                if (target.result.os.tag == .macos) {
-                    mod.linkFramework("Accelerate", .{});
-                }
-            }
-        } else {
-            const ggml = b.dependency("ggml", .{});
-            mod.addIncludePath(ggml.path("include"));
-            mod.addIncludePath(ggml.path("src"));
-            mod.addIncludePath(ggml.path("src/ggml-cpu"));
-            mod.addCMacro("CORTEXT_GGML_BACKEND_HEADER_PATH", "\"ggml-backend.h\"");
-            mod.addCMacro("GGML_USE_CPU", "1");
-            mod.addCMacro("GGML_VERSION", "\"0.9.5\"");
-            mod.addCMacro("GGML_COMMIT", "\"ebc3a0f4\"");
-            mod.addCMacro("GGML_SCHED_MAX_COPIES", "4");
-            mod.addCMacro("_GNU_SOURCE", "1");
-            mod.addCMacro("_XOPEN_SOURCE", "600");
-            mod.addCMacro("GGML_USE_CPU_REPACK", "1");
-            if (target.result.cpu.arch == .x86_64 or target.result.cpu.arch == .x86) {
-                // Zig's native x86 feature detection can define AVX-512 BF16
-                // without making the corresponding intrinsics available to
-                // its C frontend. Build the portable GGML path instead.
-                addGgmlSources(mod, ggml, ggml_base_sources, &.{
-                    "-w",
-                    "-D_GLIBCXX_ASSERTIONS",
-                    "-mno-avx512bf16",
-                    "-U__AVX512BF16__",
-                });
-            } else {
-                addGgmlSources(mod, ggml, ggml_base_sources, &.{
-                    "-w",
-                    "-D_GLIBCXX_ASSERTIONS",
-                });
-            }
-            addGgmlSources(mod, ggml, ggml_cpu_sources, &.{
-                "-w",
-                "-D_GLIBCXX_ASSERTIONS",
-            });
-            if (target.result.cpu.arch == .x86_64 or target.result.cpu.arch == .x86) {
-                addGgmlSources(mod, ggml, ggml_cpu_x86_sources, &.{
-                    "-w",
-                    "-D_GLIBCXX_ASSERTIONS",
-                });
-            }
-            if (target.result.cpu.arch.isArm() or target.result.cpu.arch.isAARCH64()) {
-                addGgmlSources(mod, ggml, ggml_cpu_arm_sources, &.{
-                    "-w",
-                    "-D_GLIBCXX_ASSERTIONS",
-                });
-            }
-        }
-        mod.addCMacro("CORTEXT_ENABLE_AUDIO", "1");
-        mod.addCMacro("CORTEXT_ENABLE_IMAGE", "1");
-        mod.addCMacro("CORTEXT_REQUIRE_AIST_GGML_KERNELS", "1");
-    } else {
-        mod.addCMacro("CORTEXT_DISABLE_AUDIO", "1");
-        mod.addCMacro("CORTEXT_DISABLE_IMAGE", "1");
     }
 
     const cxx_flags = &.{
@@ -564,8 +414,6 @@ pub fn build(b: *std.Build) void {
         mod.linkSystemLibrary("m", .{});
         mod.linkSystemLibrary("pthread", .{});
     } else {
-        // aist_embedded_model.cpp uses SHGetFolderPathA for the model cache root
-        // (same as CMake's WIN32 shell32 link). Required when embed is on.
         mod.linkSystemLibrary("shell32", .{});
     }
     if (target.result.os.tag == .linux) {
@@ -595,11 +443,11 @@ pub fn build(b: *std.Build) void {
             .file = b.path("tools/cli/main.cpp"),
             .flags = cxx_flags,
         });
+        cli_mod.linkLibrary(lib);
         const cli = b.addExecutable(.{
             .name = "cortext_cli",
             .root_module = cli_mod,
         });
-        cli.linkLibrary(lib);
         b.installArtifact(cli);
         check_step.dependOn(&cli.step);
     }
@@ -623,12 +471,12 @@ pub fn build(b: *std.Build) void {
             const node_import_lib = node_lib orelse fail(b, "Windows -Dnode-addon=true requires -Dnode-lib=/path/to/node.lib");
             addon_mod.addObjectFile(.{ .cwd_relative = node_import_lib });
         }
+        addon_mod.linkLibrary(lib);
         const addon = b.addLibrary(.{
             .name = "cortext_node",
             .linkage = .dynamic,
             .root_module = addon_mod,
         });
-        addon.linkLibrary(lib);
         if (target.result.os.tag != .windows) {
             addon.linker_allow_shlib_undefined = true;
         }
@@ -641,20 +489,6 @@ fn fail(b: *std.Build, comptime message: []const u8) noreturn {
     std.log.err(message, .{});
     b.invalid_user_input = true;
     @panic(message);
-}
-
-fn addGgmlSources(
-    mod: *std.Build.Module,
-    dependency: *std.Build.Dependency,
-    files: []const []const u8,
-    common_flags: []const []const u8,
-) void {
-    for (files) |file| {
-        mod.addCSourceFile(.{
-            .file = dependency.path(file),
-            .flags = common_flags,
-        });
-    }
 }
 
 fn sqliteHeader(b: *std.Build) []const u8 {
@@ -670,9 +504,4 @@ fn sqliteHeader(b: *std.Build) []const u8 {
 
 fn replaceAll(b: *std.Build, input: []u8, needle: []const u8, replacement: []const u8) []u8 {
     return std.mem.replaceOwned(u8, b.allocator, input, needle, replacement) catch @panic("OOM");
-}
-
-fn pathExists(path: []const u8) bool {
-    std.fs.cwd().access(path, .{}) catch return false;
-    return true;
 }

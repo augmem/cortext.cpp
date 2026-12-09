@@ -316,7 +316,7 @@ TEST_CASE ("MemoryStorage operates purely modality-agnostically with no FTS5 or 
 }
 
 TEST_CASE ("Supersession hydration attaches non-text predecessors and successors",
-           "[supersession][modality_agnostic][unit]")
+           "[supersession][modality_agnostic][gemma2][unit]")
 {
   auto store = std::shared_ptr<Store> (SQLiteStore::Create (":memory:"));
   Cortext::Config cfg;
@@ -468,7 +468,7 @@ TEST_CASE ("TryUnitMean tracks incremental appends, updates, removals, and inval
 }
 
 TEST_CASE ("Rank-1 anisotropy projection separates anisotropic cone and preserves Context::embedding",
-           "[anisotropy][modality_agnostic][unit]")
+           "[anisotropy][modality_agnostic][gemma2][unit]")
 {
   constexpr int kDim = 256;
   auto make_unit = [&] (float c0, int axis, float ca) {
@@ -864,7 +864,7 @@ TEST_CASE ("ZCA whitening operator properties, exact parity, dirty rebuild, and 
 }
 
 TEST_CASE ("ZCA whitening separates correlated background subspace where raw and Rank-1 fail",
-           "[zca][modality_agnostic][unit]")
+           "[zca][modality_agnostic][gemma2][unit]")
 {
   namespace zca = cortext::operations::zca_whitening_internal;
   constexpr int kDim = 256;

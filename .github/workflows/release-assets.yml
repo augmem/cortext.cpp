@@ -1,17 +1,18 @@
 name: Release assets
 
-# Publishes multi-arch shared libraries + AIST model and late-interaction
-# reranker shards as GitHub Release
-# assets so language packages (cortext.py, cortext.go, plugins) do not each
-# vendor the same ~160 MiB of natives/model data.
+# Publishes self-contained multi-platform CMake shared libraries (statically
+# linked with llama.cpp v1.1.0, Metal embedded on macOS) + 48 MiB
+# EmbeddingGemma-2 GGUF shards as GitHub Release assets so language packages
+# (cortext.py, cortext.go, cortext.ts, plugins) consume one canonical bundle.
 #
 # Artifact names:
 #   cortext-assets-<version>.tar.gz
 #   cortext-assets-<version>.tar.gz.sha256
 #
-# Unpacked layout (also documented in scripts/build_release_assets.py):
-#   native/<platform-tag>/libcortext.* | cortext.dll
-#   models/manifest.json + chunked AIST + chunked AIST-87M-LI reranker + vocab
+# Unpacked layout (documented in scripts/build_release_assets.py):
+#   manifest.json
+#   native/<platform-tag>/libcortext.{so,dylib} | cortext.dll
+#   models/manifest.json + 48 MiB EmbeddingGemma-2 Q8_0 + mmproj chunks
 
 on:
   push:
@@ -22,7 +23,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing release tag to attach assets to (e.g. v1.2.3). Empty = build only."
+        description: "Existing release tag to attach assets to (e.g. v3.0.0). Empty = build only."
         required: false
         default: ""
       upload:
@@ -35,11 +36,14 @@ permissions:
   contents: write
 
 jobs:
-  build-and-upload:
+  resolve:
     runs-on: ubuntu-latest
+    outputs:
+      ref: ${{ steps.resolve.outputs.ref }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+
     steps:
-      # Resolve the git ref before checkout so workflow_dispatch with inputs.tag
-      # builds the same revision that the release will receive.
       - name: Resolve checkout ref
         id: checkout_ref
         shell: bash
@@ -49,37 +53,19 @@ jobs:
           elif [[ "${{ github.event_name }}" == "release" ]]; then
             REF="${{ github.event.release.tag_name }}"
           else
-            # Tag push (or any other trigger): use the event ref.
             REF="${{ github.ref }}"
           fi
           echo "ref=$REF" >> "$GITHUB_OUTPUT"
-          echo "Checkout ref=$REF"
 
       - uses: actions/checkout@v4
         with:
           ref: ${{ steps.checkout_ref.outputs.ref }}
 
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: 0.15.2
-
-      - name: Install host deps
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libsqlite3-dev
-
-      - name: Cache AIST q8_0 model
-        uses: actions/cache@v4
-        with:
-          path: |
-            models/AIST-87M-GGUF/AIST-87M_q8_0.gguf
-            models/mdbr-leaf-ir/vocab.txt
-          key: aist-q8_0-bf4c49954eccc65183f1a97e44606e86c7ee5a4fea500457124b687a3ec97898-bert-vocab-07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3
-
-      - name: Resolve version
-        id: ver
+      - name: Resolve version and tag
+        id: resolve
         shell: bash
         run: |
+          REF="${{ steps.checkout_ref.outputs.ref }}"
           if [[ "${{ github.event_name }}" == "push" && "${{ github.ref_type }}" == "tag" ]]; then
             TAG="${{ github.ref_name }}"
           elif [[ "${{ github.event_name }}" == "release" ]]; then
@@ -95,67 +81,215 @@ jobs:
             VERSION="$(python3 -c "import re,pathlib; t=pathlib.Path('CMakeLists.txt').read_text(); m=re.search(r'project\s*\(\s*cortext[^)]*VERSION\s+([0-9.]+)', t, re.I|re.S); print(m.group(1) if m else '0.0.0-dev')")"
             TAG="v${VERSION}"
           fi
+          echo "ref=$REF" >> "$GITHUB_OUTPUT"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "Resolved tag=$TAG version=$VERSION"
+          echo "Resolved ref=$REF tag=$TAG version=$VERSION"
 
-      - name: Build release asset tree + tarball
+  build-native:
+    needs: resolve
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - package_tag: linux-x86_64
+            os: ubuntu-latest
+            artifact: libcortext.so
+          - package_tag: linux-aarch64
+            os: ubuntu-24.04-arm
+            artifact: libcortext.so
+          - package_tag: macos-aarch64
+            os: macos-15
+            artifact: libcortext.dylib
+          - package_tag: macos-x86_64
+            os: macos-15-intel
+            artifact: libcortext.dylib
+          - package_tag: windows-x86_64
+            os: windows-latest
+            artifact: cortext.dll
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.ref }}
+
+      - name: Install Linux build tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake build-essential pkg-config
+
+      - name: Configure CMake (static FetchContent llama.cpp v1.1.0)
+        shell: bash
+        run: |
+          cmake -S . -B build-native \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=ON \
+            -DBUILD_TESTING=OFF \
+            -DCORTEXT_DISABLE_OPENTELEMETRY=ON
+
+      - name: Build libcortext
+        shell: bash
+        run: |
+          cmake --build build-native --target cortext --config Release --parallel
+
+      - name: Stage and verify self-contained shared library
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ matrix.package_tag }}"
+          ART="${{ matrix.artifact }}"
+          SRC=""
+          for cand in \
+            "build-native/${ART}" \
+            "build-native/Release/${ART}" \
+            "build-native/bin/${ART}" \
+            "build-native/bin/Release/${ART}" \
+            "build-native/lib/${ART}"; do
+            if [[ -f "$cand" ]]; then
+              SRC="$cand"
+              break
+            fi
+          done
+          if [[ -z "$SRC" ]]; then
+            echo "error: built shared library ${ART} not found under build-native" >&2
+            exit 1
+          fi
+          mkdir -p "staging/${TAG}"
+          cp "$SRC" "staging/${TAG}/${ART}"
+          ls -lh "staging/${TAG}/${ART}"
+
+          if [[ "${RUNNER_OS}" == "macOS" ]]; then
+            DEPS="$(otool -L "staging/${TAG}/${ART}")"
+            echo "$DEPS"
+            if echo "$DEPS" | grep -E "libllama|libmtmd|libggml" >/dev/null; then
+              echo "error: macOS dylib must statically embed llama/mtmd/ggml" >&2
+              exit 1
+            fi
+          elif [[ "${RUNNER_OS}" == "Linux" ]]; then
+            DEPS="$(ldd "staging/${TAG}/${ART}")"
+            echo "$DEPS"
+            if echo "$DEPS" | grep -E "libllama|libmtmd|libggml" >/dev/null; then
+              echo "error: Linux shared library must statically embed llama/mtmd/ggml" >&2
+              exit 1
+            fi
+          fi
+
+      - name: Upload platform shared library
+        uses: actions/upload-artifact@v4
+        with:
+          name: cortext-native-${{ matrix.package_tag }}
+          path: staging/${{ matrix.package_tag }}/${{ matrix.artifact }}
+          if-no-files-found: error
+
+  package-and-upload:
+    needs: [resolve, build-native]
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.ref }}
+
+      - name: Download built platform shared libraries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: cortext-native-*
+          merge-multiple: true
+          path: imported-natives
+
+      - name: Cache EmbeddingGemma-2 Q8_0 models
+        uses: actions/cache@v4
+        with:
+          path: |
+            models/embeddinggemma-2-GGUF/embeddinggemma-2-Q8_0.gguf
+            models/embeddinggemma-2-GGUF/mmproj-embeddinggemma-2-Q8_0.gguf
+          key: gemma2-q8_0-2188ac1deca4b77dffefd603c2776a9d76d9d74ec01841392982ebb840b09135-mmproj-0531309472a6bc6f4b146c3736eee7795ec9db1903c25490d3c937490cef6dd8
+
+      - name: Ensure EmbeddingGemma-2 Q8_0 models
+        run: python3 scripts/download_model.py --output-dir models
+
+      - name: Package release asset tree + tarball
         run: |
           python3 scripts/build_release_assets.py \
-            --version "${{ steps.ver.outputs.version }}" \
-            --optimize ReleaseSmall
+            --version "${{ needs.resolve.outputs.version }}" \
+            --import-native linux-x86_64=imported-natives/linux-x86_64/libcortext.so \
+            --import-native linux-aarch64=imported-natives/linux-aarch64/libcortext.so \
+            --import-native macos-aarch64=imported-natives/macos-aarch64/libcortext.dylib \
+            --import-native macos-x86_64=imported-natives/macos-x86_64/libcortext.dylib \
+            --import-native windows-x86_64=imported-natives/windows-x86_64/cortext.dll \
+            --model-dir models/embeddinggemma-2-GGUF
 
-      - name: Inventory assets
+      - name: Validate release asset inventory and chunk reassembly
         run: |
-          echo "== tree =="
-          find dist/release-assets -type f | sort
-          echo "== tarball =="
           ls -lh dist/cortext-assets-*.tar.gz*
           python3 - <<'PY'
-          import json
-          from pathlib import Path
-          root = Path("dist/release-assets")
-          native = json.loads((root / "native" / "manifest.json").read_text())
-          models = json.loads((root / "models" / "manifest.json").read_text())
-          tags = [t["package_tag"] for t in native["targets"]]
-          assert len(tags) == 6, tags
-          for tag in tags:
-              art = next(t["artifact"] for t in native["targets"] if t["package_tag"] == tag)
-              path = root / "native" / tag / art
-              assert path.is_file() and path.stat().st_size > 100_000, path
           import hashlib
-          tracked = json.loads(Path("models/manifest.json").read_text())
+          import json
+          import subprocess
+          import sys
+          import tempfile
+          from pathlib import Path
+
+          root = Path("dist/release-assets")
+          top = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+          native = json.loads((root / "native" / "manifest.json").read_text(encoding="utf-8"))
+          models = json.loads((root / "models" / "manifest.json").read_text(encoding="utf-8"))
+          tracked = json.loads(Path("models/manifest.json").read_text(encoding="utf-8"))
+
+          assert top["schema"] == "augmem.cortext.release_assets.v2", top["schema"]
+          assert native["schema"] == "augmem.cortext.native.v2", native["schema"]
+          assert native["build_system"] == "cmake", native["build_system"]
+          assert models["schema"] == "augmem.cortext.models.v2", models["schema"]
+
+          expected_tags = [
+              "linux-aarch64",
+              "linux-x86_64",
+              "macos-aarch64",
+              "macos-x86_64",
+              "windows-x86_64",
+          ]
+          got_tags = sorted(t["package_tag"] for t in native["targets"])
+          assert got_tags == expected_tags, (got_tags, expected_tags)
+          for target in native["targets"]:
+              bin_path = root / "native" / target["package_tag"] / target["artifact"]
+              assert bin_path.is_file() and bin_path.stat().st_size > 100_000, bin_path
+              actual_sha = hashlib.sha256(bin_path.read_bytes()).hexdigest()
+              assert actual_sha == target["sha256"], (bin_path, actual_sha)
+
           shipped = {a["filename"]: a for a in models["assets"]}
-          # Every tracked asset ships (AIST, vocab and the late-interaction
-          # reranker the engine requires with AIST), with the tracked digest,
-          # and its chunks reassemble to that digest.
           for want in tracked["assets"]:
               name = want["filename"]
               assert name in shipped, f"missing model asset {name}"
               got = shipped[name]
-              assert got["sha256"] == want["sha256"], (name, got["sha256"])
-              if "chunks" in got:
-                  h = hashlib.sha256()
-                  for c in got["chunks"]:
-                      p = root / "models" / c["filename"]
-                      assert p.is_file(), p
-                      h.update(p.read_bytes())
-                  assert h.hexdigest() == got["sha256"], f"{name} chunks do not reassemble"
-              else:
-                  assert (root / "models" / name).is_file(), name
-          aist = shipped["AIST-87M-GGUF/AIST-87M_q8_0.gguf"]["chunks"]
-          assert len(aist) >= 2, aist
-          assert "AIST-87M-GGUF/AIST-87M-LI.gguf" in shipped
-          print("inventory ok:", tags, "assets", sorted(shipped))
+              assert got["size"] == want["size"], (name, got["size"], want["size"])
+              assert got["sha256"] == want["sha256"], (name, got["sha256"], want["sha256"])
+              assert got["chunks"] == want["chunks"], f"chunk mismatch for {name}"
+
+          with tempfile.TemporaryDirectory(prefix="cortext-release-reassemble-") as tmp:
+              subprocess.run(
+                  [
+                      sys.executable,
+                      "scripts/shard_model.py",
+                      "--reassemble",
+                      tmp,
+                      "--manifest",
+                      str(root / "models" / "manifest.json"),
+                  ],
+                  check=True,
+              )
+
+          print("inventory + reassembly OK:", got_tags, sorted(shipped))
           PY
 
       - name: Upload workflow artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: cortext-assets-${{ steps.ver.outputs.version }}
+          name: cortext-assets-${{ needs.resolve.outputs.version }}
           path: |
-            dist/cortext-assets-${{ steps.ver.outputs.version }}.tar.gz
-            dist/cortext-assets-${{ steps.ver.outputs.version }}.tar.gz.sha256
+            dist/cortext-assets-${{ needs.resolve.outputs.version }}.tar.gz
+            dist/cortext-assets-${{ needs.resolve.outputs.version }}.tar.gz.sha256
             dist/release-assets/manifest.json
           if-no-files-found: error
 
@@ -169,20 +303,18 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          TAG="${{ steps.ver.outputs.tag }}"
-          VERSION="${{ steps.ver.outputs.version }}"
+          TAG="${{ needs.resolve.outputs.tag }}"
+          VERSION="${{ needs.resolve.outputs.version }}"
           TGZ="dist/cortext-assets-${VERSION}.tar.gz"
           SUM="dist/cortext-assets-${VERSION}.tar.gz.sha256"
           test -s "$TGZ"
           test -s "$SUM"
 
-          # Create a draft release if the tag exists but no release yet, so
-          # maintainers can edit notes before publishing.
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             echo "Creating draft release $TAG"
             gh release create "$TAG" \
               --title "Cortext v${VERSION}" \
-              --notes "Automated release assets for language bindings (natives + AIST model shards)." \
+              --notes "Automated release assets for language bindings (CMake natives + EmbeddingGemma-2 model shards)." \
               --draft \
               --verify-tag
           fi
