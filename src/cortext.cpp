@@ -23,6 +23,7 @@
 #include "cortext/processor/operation_set.hpp"
 #include "cortext/signal.hpp"
 #include "cortext/store/object_store.hpp"
+#include "cortext/store/schema.hpp"
 #include "cortext/store/sqlite_store.hpp"
 #include "cortext/store/utils.hpp"
 #include "cortext/telemetry/telemetry.hpp"
@@ -105,6 +106,9 @@ SourceBlobsDisabled ()
 }
 
 #if !defined(CORTEXT_DISABLE_IMAGE)
+constexpr int kMaxImageDim = 16384;
+constexpr std::size_t kMaxImagePixels = 64u * 1024u * 1024u;
+
 std::string
 RawImageMime (int width, int height, int channels)
 {
@@ -116,8 +120,21 @@ RawImageMime (int width, int height, int channels)
 std::size_t
 RawImageBytes (int width, int height, int channels)
 {
-  return static_cast<std::size_t> (width) * static_cast<std::size_t> (height)
-         * static_cast<std::size_t> (channels);
+  if (width <= 0 || height <= 0 || width > kMaxImageDim || height > kMaxImageDim
+      || (channels != 1 && channels != 3 && channels != 4))
+    {
+      throw std::invalid_argument (
+          "Invalid image dimensions or channels (channels must be 1, 3, or 4)");
+    }
+  const std::size_t pixels
+      = static_cast<std::size_t> (width) * static_cast<std::size_t> (height);
+  const std::size_t ch = static_cast<std::size_t> (channels);
+  if (pixels > kMaxImagePixels
+      || pixels > std::numeric_limits<std::size_t>::max () / ch)
+    {
+      throw std::invalid_argument ("Image pixel count exceeds maximum bounds");
+    }
+  return pixels * ch;
 }
 #endif
 
@@ -141,11 +158,7 @@ ValidateImageInput (const std::uint8_t *data, int width, int height,
     {
       throw std::invalid_argument ("data must not be NULL");
     }
-  if (width <= 0 || height <= 0 || channels <= 0)
-    {
-      throw std::invalid_argument (
-          "width, height, and channels must be positive");
-    }
+  (void)RawImageBytes (width, height, channels);
 }
 #endif
 
@@ -351,6 +364,7 @@ ApplyRetrievalScore (Cortext::Context::Memory &memory,
 }
 
 constexpr std::size_t kDefaultBlobCacheBytes = 64u * 1024u * 1024u;
+constexpr std::uint64_t kMaxBlobCacheBytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;
 
 std::size_t
 ResolveBlobCacheBytes ()
@@ -360,19 +374,34 @@ ResolveBlobCacheBytes ()
     {
       return kDefaultBlobCacheBytes;
     }
+  const std::string_view raw (env);
+  for (const char ch : raw)
+    {
+      if (ch < '0' || ch > '9')
+        {
+          throw std::invalid_argument (
+              "Invalid CORTEXT_BLOB_CACHE_BYTES: expected non-negative decimal "
+              "integer in [0, 4294967296]");
+        }
+    }
+  std::size_t consumed = 0;
+  unsigned long long parsed = 0;
   try
     {
-      std::size_t consumed = 0;
-      const unsigned long long parsed = std::stoull (env, &consumed);
-      if (consumed == std::strlen (env))
-        {
-          return static_cast<std::size_t> (parsed);
-        }
+      parsed = std::stoull (std::string (raw), &consumed, 10);
     }
   catch (const std::exception &)
     {
+      throw std::invalid_argument (
+          "Invalid CORTEXT_BLOB_CACHE_BYTES: value out of range");
     }
-  return kDefaultBlobCacheBytes;
+  if (consumed != raw.size ()
+      || static_cast<std::uint64_t> (parsed) > kMaxBlobCacheBytes)
+    {
+      throw std::invalid_argument (
+          "Invalid CORTEXT_BLOB_CACHE_BYTES: exceeds maximum 4 GiB");
+    }
+  return static_cast<std::size_t> (parsed);
 }
 
 // Byte-bounded LRU cache for immutable content-addressed object-store blobs
@@ -425,7 +454,7 @@ public:
         lru_.splice (lru_.begin (), lru_, it->second);
         return;
       }
-    while (current_bytes_ + payload.size () > max_bytes_ && !lru_.empty ())
+    while (payload.size () > max_bytes_ - current_bytes_ && !lru_.empty ())
       {
         current_bytes_ -= lru_.back ().payload.size ();
         map_.erase (lru_.back ().key);
@@ -496,7 +525,7 @@ struct SharedObjectReads
         object_tx = owned_object_tx.get ();
         return object_tx;
       }
-    catch (const std::exception &e)
+    catch (const std::exception &)
       {
         tx_failed = true;
         owned_object_tx.reset ();
@@ -504,7 +533,8 @@ struct SharedObjectReads
         telemetry::LogWarn (
             "Failed to begin shared object reads",
             { telemetry::Attribute::String ("component", "cortext"),
-              telemetry::Attribute::String ("error", e.what ()) });
+              telemetry::Attribute::String ("error_code",
+                                              "object_tx_begin_failed") });
         return nullptr;
       }
   }
@@ -520,15 +550,33 @@ struct SharedObjectReads
       {
         owned_object_tx->Commit ();
       }
-    catch (const std::exception &e)
+    catch (const std::exception &)
       {
-        telemetry::LogWarn (
-            "Failed to end shared object reads",
-            { telemetry::Attribute::String ("component", "cortext"),
-              telemetry::Attribute::String ("error", e.what ()) });
+        try
+          {
+            telemetry::LogWarn (
+                "Failed to end shared object reads",
+                { telemetry::Attribute::String ("component", "cortext"),
+                  telemetry::Attribute::String ("error_code",
+                                                  "object_tx_commit_failed") });
+          }
+        catch (...)
+          {
+          }
       }
     catch (...)
       {
+        try
+          {
+            telemetry::LogWarn (
+                "Failed to end shared object reads",
+                { telemetry::Attribute::String ("component", "cortext"),
+                  telemetry::Attribute::String ("error_code",
+                                                  "unknown_error") });
+          }
+        catch (...)
+          {
+          }
       }
     owned_object_tx.reset ();
     object_tx = nullptr;
@@ -1004,12 +1052,13 @@ LoadMemoryMetadataRows (Store *store, const std::vector<long long> &memory_ids)
             }
         }
     }
-  catch (const std::exception &e)
+  catch (const std::exception &)
     {
       telemetry::LogWarn (
           "Failed to batch-load memory metadata",
           { telemetry::Attribute::String ("component", "cortext"),
-            telemetry::Attribute::String ("error", e.what ()) });
+            telemetry::Attribute::String ("error_code",
+                                            "batch_metadata_load_failed") });
     }
   return out;
 }
@@ -1522,13 +1571,13 @@ private:
                                       memory, max_fallback_signal_blobs_,
                                       &fallback_signal_blobs, shared_);
               }
-            catch (const std::exception &e)
+            catch (const std::exception &)
               {
                 telemetry::LogWarn (
                     "Failed to hydrate prefetched memory",
                     { telemetry::Attribute::String ("component", "cortext"),
-                      telemetry::Attribute::Int64 ("memory_id", memory_id),
-                      telemetry::Attribute::String ("error", e.what ()) });
+                      telemetry::Attribute::String ("error_code",
+                                                      "hydration_failed") });
               }
             prefetched_rows_.erase (row_it);
           }
@@ -1694,12 +1743,14 @@ struct EvidenceFit
 // Cost: query-time only, and only for packets over the budget: one indexed
 // signal read for the retrieved memories plus their members' payloads.
 EvidenceFit
-FitEvidenceToBudget (Store *store, ObjectStore *object_store,
-                     SharedObjectReads *shared,
-                     std::vector<Cortext::Context::Memory> &memories,
-                     const std::vector<OwnContent> &own,
-                     std::size_t standing_bytes,
-                     const Eigen::VectorXf *query, std::size_t budget)
+FitEvidenceToBudget (
+    Store *store, ObjectStore *object_store, SharedObjectReads *shared,
+    std::vector<Cortext::Context::Memory> &memories,
+    const std::vector<OwnContent> &own, std::size_t standing_bytes,
+    const Eigen::VectorXf *query,
+    const cortext::SignalProcessor::Output::AnisotropyProjection
+        *anisotropy_proj,
+    std::size_t budget)
 {
   EvidenceFit fit;
   std::size_t total = standing_bytes;
@@ -1725,7 +1776,8 @@ FitEvidenceToBudget (Store *store, ObjectStore *object_store,
   };
   std::unordered_map<long long, std::vector<Member> > members;
   const float query_norm = query ? query->norm () : 0.0f;
-  if (store && query && query->size () > 0 && query_norm > 0.0f)
+  if (store && query && query->size () > 0 && std::isfinite (query_norm)
+      && query_norm > 0.0f)
     {
       std::string ids;
       std::vector<std::any> params;
@@ -1753,27 +1805,28 @@ FitEvidenceToBudget (Store *store, ObjectStore *object_store,
                     params);
           const int dim = static_cast<int> (query->size ());
           // Mirror active ZCA whitening or Rank-1 anisotropy projection (if any)
-          // when ranking multi-signal members under EvidenceBudget, without
-          // mutating `query` or `Context::embedding`.
-          const auto &anisotropy_trace
-              = operations::retrieval_trace::GetLastAnisotropyProjection ();
+          // passed directly from SignalProcessor::Output without touching
+          // thread-local diagnostic state or mutating `query` / `Context::embedding`.
           operations::zca_whitening_internal::QueryProjection zca_query;
           const bool use_zca
-              = anisotropy_trace.zca_state != nullptr
+              = anisotropy_proj != nullptr
+                && anisotropy_proj->zca_state != nullptr
                 && operations::zca_whitening_internal::BuildQueryProjection (
-                    anisotropy_trace.zca_state, *query, zca_query);
+                    anisotropy_proj->zca_state, *query, zca_query);
           bool use_centered = false;
           Eigen::VectorXf mu_hat;
           Eigen::VectorXf q_proj;
           double beta_d = 0.0;
           double q_proj_dot_mu = 0.0;
           double beta_quad = 0.0;
-          if (!use_zca && anisotropy_trace.beta > 0.0f
-              && static_cast<int> (anisotropy_trace.mu_hat.size ()) == dim)
+          if (!use_zca && anisotropy_proj != nullptr
+              && std::isfinite (anisotropy_proj->beta)
+              && anisotropy_proj->beta > 0.0f
+              && static_cast<int> (anisotropy_proj->mu_hat.size ()) == dim)
             {
               mu_hat = Eigen::Map<const Eigen::VectorXf> (
-                  anisotropy_trace.mu_hat.data (), dim);
-              beta_d = std::clamp (static_cast<double> (anisotropy_trace.beta),
+                  anisotropy_proj->mu_hat.data (), dim);
+              beta_d = std::clamp (static_cast<double> (anisotropy_proj->beta),
                                    0.0, 1.0);
               const float q_dot_mu = mu_hat.dot (*query);
               Eigen::VectorXf q_prime
@@ -1784,7 +1837,7 @@ FitEvidenceToBudget (Store *store, ObjectStore *object_store,
                   q_proj = q_prime / q_prime_norm;
                   q_proj_dot_mu = static_cast<double> (q_proj.dot (mu_hat));
                   beta_quad = beta_d * (2.0 - beta_d);
-                  use_centered = true;
+                  use_centered = std::isfinite (q_proj_dot_mu);
                 }
             }
           struct PendingZcaMember
@@ -1812,7 +1865,7 @@ FitEvidenceToBudget (Store *store, ObjectStore *object_store,
                   && core::DecodeFloatBlob (it->second, dim, vec))
                 {
                   const float n = vec.norm ();
-                  if (n > 0.0f)
+                  if (std::isfinite (n) && n > 0.0f && vec.allFinite ())
                     {
                       if (use_zca)
                         {
@@ -1830,15 +1883,20 @@ FitEvidenceToBudget (Store *store, ObjectStore *object_store,
                               = dot_qv - beta_d * dot_muv * q_proj_dot_mu;
                           const double denom_sq
                               = norm_sq - beta_quad * dot_muv * dot_muv;
-                          member.score
-                              = (denom_sq > 1e-12)
+                          const double score
+                              = (std::isfinite (denom_sq) && denom_sq > 1e-12
+                                 && std::isfinite (num))
                                     ? (num / std::sqrt (denom_sq))
                                     : 0.0;
+                          member.score = std::isfinite (score) ? score : 0.0;
                         }
                       else
                         {
-                          member.score = static_cast<double> (
-                              query->dot (vec) / (query_norm * n));
+                          const double score
+                              = static_cast<double> (query->dot (vec))
+                                / (static_cast<double> (query_norm)
+                                   * static_cast<double> (n));
+                          member.score = std::isfinite (score) ? score : 0.0;
                         }
                       member.has_vector = true;
                     }
@@ -3134,71 +3192,117 @@ namespace
 void
 VerifyEmbeddingModel (cortext::Store &store, const std::string &active)
 {
-  store.Execute ("CREATE TABLE IF NOT EXISTS cortext_embedding_model_pin ("
-                 "  id INTEGER PRIMARY KEY CHECK (id = 1),"
-                 "  fingerprint TEXT NOT NULL"
-                 ")",
-                 {});
-  auto rows = store.Execute (
-      "SELECT fingerprint FROM cortext_embedding_model_pin WHERE id = 1", {});
-  if (!rows.empty ())
+  store.Execute ("BEGIN IMMEDIATE", {});
+  bool committed = false;
+  try
     {
-      std::string stored;
-      auto it = rows[0].find ("fingerprint");
-      if (it != rows[0].end () && it->second.type () == typeid (std::string))
+      store.Execute ("CREATE TABLE IF NOT EXISTS cortext_embedding_model_pin ("
+                     "  id INTEGER PRIMARY KEY CHECK (id = 1),"
+                     "  fingerprint TEXT NOT NULL"
+                     ")",
+                     {});
+      auto read_stored = [&] () -> std::optional<std::string> {
+        auto rows = store.Execute (
+            "SELECT fingerprint FROM cortext_embedding_model_pin WHERE id = 1",
+            {});
+        if (rows.empty ())
+          {
+            return std::nullopt;
+          }
+        auto it = rows[0].find ("fingerprint");
+        if (it != rows[0].end () && it->second.type () == typeid (std::string))
+          {
+            return std::any_cast<std::string> (it->second);
+          }
+        return std::string ();
+      };
+
+      if (auto stored = read_stored ())
         {
-          stored = std::any_cast<std::string> (it->second);
+          if (*stored != active)
+            {
+              throw std::runtime_error (
+                  "embedding-model pin mismatch: database vectors were "
+                  "produced by '"
+                  + *stored + "' but the active encoder is '" + active
+                  + "'. Precomputed embeddings are not comparable across "
+                    "encoder spaces; re-ingest with the active encoder or "
+                    "restore the original model.");
+            }
+          store.Execute ("COMMIT", {});
+          committed = true;
+          return;
         }
-      if (stored != active)
+
+      long long existing = 0;
+      try
+        {
+          auto count_rows
+              = store.Execute ("SELECT COUNT(*) AS n FROM embeddings", {});
+          if (!count_rows.empty ())
+            {
+              auto it = count_rows[0].find ("n");
+              if (it != count_rows[0].end ())
+                {
+                  if (it->second.type () == typeid (long long))
+                    {
+                      existing = std::any_cast<long long> (it->second);
+                    }
+                  else if (it->second.type () == typeid (int))
+                    {
+                      existing = std::any_cast<int> (it->second);
+                    }
+                }
+            }
+        }
+      catch (const std::exception &)
+        {
+          // Fresh database without the embeddings table yet.
+        }
+      if (existing > 0)
         {
           throw std::runtime_error (
-              "embedding-model pin mismatch: database vectors were produced by '"
-              + stored + "' but the active encoder is '" + active
+              "embedding-model pin missing: database already contains "
+              + std::to_string (existing)
+              + " embeddings with no record of the model that produced them. "
+                "There is no override: vectors from an unknown model cannot be "
+                "compared against '"
+              + active + "'. Re-ingest the data with the active encoder.");
+        }
+
+      store.Execute (
+          "INSERT OR IGNORE INTO cortext_embedding_model_pin "
+          "(id, fingerprint) VALUES (1, ?)",
+          { active });
+      const auto final_stored = read_stored ();
+      if (!final_stored || *final_stored != active)
+        {
+          throw std::runtime_error (
+              "embedding-model pin mismatch: database vectors were produced "
+              "by '"
+              + final_stored.value_or ("") + "' but the active encoder is '"
+              + active
               + "'. Precomputed embeddings are not comparable across "
                 "encoder spaces; re-ingest with the active encoder or "
                 "restore the original model.");
         }
-      return;
+      store.Execute ("COMMIT", {});
+      committed = true;
     }
-
-  long long existing = 0;
-  try
+  catch (...)
     {
-      auto count_rows
-          = store.Execute ("SELECT COUNT(*) AS n FROM embeddings", {});
-      if (!count_rows.empty ())
+      if (!committed)
         {
-          auto it = count_rows[0].find ("n");
-          if (it != count_rows[0].end ())
+          try
             {
-              if (it->second.type () == typeid (long long))
-                {
-                  existing = std::any_cast<long long> (it->second);
-                }
-              else if (it->second.type () == typeid (int))
-                {
-                  existing = std::any_cast<int> (it->second);
-                }
+              store.Execute ("ROLLBACK", {});
+            }
+          catch (...)
+            {
             }
         }
+      throw;
     }
-  catch (const std::exception &)
-    {
-      // Fresh database without the embeddings table yet.
-    }
-  if (existing > 0)
-    {
-      throw std::runtime_error (
-          "embedding-model pin missing: database already contains "
-          + std::to_string (existing)
-          + " embeddings with no record of the model that produced them. "
-            "There is no override: vectors from an unknown model cannot be "
-            "compared against '"
-          + active + "'. Re-ingest the data with the active encoder.");
-    }
-  store.Execute (
-      "INSERT INTO cortext_embedding_model_pin (id, fingerprint) VALUES (1, ?)",
-      { active });
 }
 
 } // namespace
@@ -3270,11 +3374,17 @@ struct Cortext::Impl
 
     auto text_encoder = internal::CreatePreferredTextEncoder ();
     const int embedding_dim = text_encoder.encoder->EmbeddingDim ();
-    // Pin every precomputed vector to the encoder and dimensionality that
-    // produced it (see the vec0 schema in store/schema.cpp); comparing vectors
-    // across encoder spaces is silently wrong, so mismatches are fatal.
+    // Apply schema migrations and verify vec0 dimensionality BEFORE writing
+    // any embedding-model pin so a dimension mismatch fails cleanly without
+    // leaving a committed pin row.
+    cortext::store::ApplyMigrations (*store, embedding_dim);
+    // Pin every precomputed vector to the encoder, prompt mode, mmproj, and
+    // dimensionality that produced it (see the vec0 schema in store/schema.cpp);
+    // comparing vectors across encoder spaces is silently wrong, so mismatches
+    // are fatal.
     embedding_model_pin = models::ComputeEmbeddingModelPin (
-        text_encoder.backend_name, text_encoder.resolved_path, embedding_dim);
+        text_encoder.backend_name, text_encoder.resolved_path, embedding_dim,
+        text_encoder.prompt_mode, text_encoder.resolved_mmproj_path);
     VerifyEmbeddingModel (*store, embedding_model_pin);
     encoder = std::move (text_encoder.encoder);
 
@@ -3676,13 +3786,13 @@ struct Cortext::Impl
                                       &loaded_fallback_signal_blobs,
                                       &shared_reads);
               }
-            catch (const std::exception &e)
+            catch (const std::exception &)
               {
                 telemetry::LogWarn (
                     "Failed to hydrate memory",
                     { telemetry::Attribute::String ("component", "cortext"),
-                      telemetry::Attribute::Int64 ("memory_id", memory_id),
-                      telemetry::Attribute::String ("error", e.what ()) });
+                      telemetry::Attribute::String ("error_code",
+                                                      "hydration_failed") });
               }
           }
         ApplyRetrievalScore (m, ranked_by_memory_id);
@@ -3805,7 +3915,7 @@ struct Cortext::Impl
         const auto fit = FitEvidenceToBudget (
             store.get (), object_store.get (), &shared_reads,
             result.retrieved_memory, own_content, standing_bytes,
-            query_embedding, *evidence_budget);
+            query_embedding, &out.anisotropy_projection, *evidence_budget);
         result.output.operation_ms["Cortext.evidence_bytes"]
             = static_cast<double> (fit.bytes);
         result.output.operation_ms["Cortext.evidence_member_cap"]
@@ -4697,6 +4807,15 @@ Cortext::Reset ()
       return;
     }
   telemetry::ScopedSpan span ("cortext.api.reset");
+  operations::retrieval_trace::ClearLastAnisotropyProjection ();
+  operations::retrieval_trace::ClearLastStandingPicks ();
+  operations::retrieval_trace::ClearLastSelectedEmbeddingOrder ();
+  operations::retrieval_trace::ClearLastRankedCandidates ();
+  operations::retrieval_trace::ClearLastSeedCandidates ();
+  operations::retrieval_trace::ClearLastExactSeedCandidates ();
+  operations::retrieval_trace::ClearLastRejectedCandidates ();
+  operations::retrieval_trace::ClearLastEvidencePackets ();
+  operations::retrieval_trace::ClearLastRetrievalSummary ();
   impl_->ResetProcessor ();
   span.SetStatusOk ();
 }

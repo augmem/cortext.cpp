@@ -160,11 +160,12 @@ CosineCentered (const Rank1AnisotropyProjection &proj,
   const double norm_sq = static_cast<double> (target.squaredNorm ());
   const double num = dot_qv - proj.beta * dot_muv * proj.q_proj_dot_mu;
   const double denom_sq = norm_sq - proj.beta_quad * dot_muv * dot_muv;
-  if (!(denom_sq > 1e-12))
+  if (!std::isfinite (denom_sq) || !(denom_sq > 1e-12) || !std::isfinite (num))
     {
       return 0.0;
     }
-  return num / std::sqrt (denom_sq);
+  const double score = num / std::sqrt (denom_sq);
+  return std::isfinite (score) ? score : 0.0;
 }
 
 bool
@@ -2033,6 +2034,7 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
   retrieval_trace::ClearLastRankedCandidates ();
   retrieval_trace::ClearLastStandingPicks ();
   retrieval_trace::ClearLastAnisotropyProjection ();
+  context.SetQueryAnisotropyProjection ({});
   retrieval_trace::ClearLastSeedCandidates ();
   retrieval_trace::ClearLastExactSeedCandidates ();
   retrieval_trace::ClearLastRejectedCandidates ();
@@ -2155,11 +2157,12 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
           member_index_size = p_ctx.member_vector_index->signal_ids.size ();
           member_index_refreshed = true;
         }
-      catch (const std::exception &e)
+      catch (const std::exception &)
         {
           telemetry::LogWarn (
               "cortext.graph_retrieval.member_unavailable",
-              { telemetry::Attribute::String ("error", e.what ()) });
+              { telemetry::Attribute::String ("error_code",
+                                              "member_index_failed") });
         }
     }
 
@@ -2206,10 +2209,13 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
                                  .count ();
                     }
                 }
+              auto mu_vec = ToFloatVector (anisotropy_proj.mu_hat);
+              const float beta_f = static_cast<float> (anisotropy_proj.beta);
+              auto active_zca = zca_active ? zca_query.state : nullptr;
+              context.SetQueryAnisotropyProjection (
+                  { mu_vec, beta_f, active_zca });
               retrieval_trace::SetLastAnisotropyProjection (
-                  ToFloatVector (anisotropy_proj.mu_hat),
-                  static_cast<float> (anisotropy_proj.beta),
-                  zca_active ? zca_query.state : nullptr);
+                  std::move (mu_vec), beta_f, std::move (active_zca));
               telemetry::AddCounter (
                   "cortext.retrieval.anisotropy_proj_queries_total", 1);
               if (zca_active)
@@ -2651,11 +2657,12 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
                                       zca_ptr, &zca_rescore_ms,
                                       member_index_refreshed);
         }
-      catch (const std::exception &e)
+      catch (const std::exception &)
         {
           telemetry::LogWarn (
               "cortext.graph_retrieval.member_unavailable",
-              { telemetry::Attribute::String ("error", e.what ()) });
+              { telemetry::Attribute::String ("error_code",
+                                              "member_index_failed") });
         }
       member_hits = hits.size ();
       if (!hits.empty ())
@@ -2999,12 +3006,12 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
                                  static_cast<int64_t> (ranked.size ())),
     telemetry::Attribute::Int64 ("seed_count",
                                  static_cast<int64_t> (seeded.size ())),
-    telemetry::Attribute::Double (
-        "cortext.retrieval.anisotropy_beta",
-        anisotropy_active ? anisotropy_proj.beta : 0.0),
-    telemetry::Attribute::Double (
-        "cortext.retrieval.zca_eps_eff",
-        zca_active && zca_query.state ? zca_query.state->eps_eff : 0.0)
+    telemetry::Attribute::Bool ("cortext.retrieval.rank1_active",
+                                anisotropy_active),
+    telemetry::Attribute::Bool ("cortext.retrieval.zca_active", zca_active),
+    telemetry::Attribute::String (
+        "cortext.retrieval.zca_mode",
+        zca_active ? "zca" : (anisotropy_active ? "rank1" : "raw"))
   });
 }
 

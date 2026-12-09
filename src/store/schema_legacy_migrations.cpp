@@ -944,7 +944,7 @@ LegacyMigrations ()
       },
       {
           49,
-          "Retired lexical keyword index (removed in v3.0.0)",
+          "Reserved no-op migration slot",
           {},
       },
       {
@@ -972,7 +972,7 @@ LegacyMigrations ()
       },
       {
           51,
-          "Retired memory-level standing directives (superseded by migration 53)",
+          "Reserved no-op migration slot",
           {},
       },
       {
@@ -1006,7 +1006,7 @@ LegacyMigrations ()
       },
       {
           54,
-          "Retired late-interaction reranker codes (removed in v3.0.0)",
+          "Reserved no-op migration slot",
           {},
       },
       {

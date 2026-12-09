@@ -507,7 +507,7 @@ TEST_CASE ("Applying migrations twice changes nothing",
 {
   auto store = BaselineStore ();
   const auto first = Snapshot (*store);
-  cortext::store::ApplyMigrations (*store);
+  cortext::store::ApplyMigrations (*store, 256);
   RequireSameSchema (first, Snapshot (*store));
 }
 

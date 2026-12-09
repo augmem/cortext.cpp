@@ -280,9 +280,27 @@ StampEmbeddingModelPin (Store &store, int dim = 512)
     {
       return; // No model on this machine; engine creation fails earlier.
     }
-  const std::string pin
-      = cortext::models::ComputeEmbeddingModelPin ("EmbeddingGemma-2", *model,
-                                                   dim);
+  std::string prompt_mode = "asymmetric";
+  if (const char *env_pm = std::getenv ("CORTEXT_GEMMA2_PROMPT_MODE");
+      env_pm != nullptr && *env_pm != '\0')
+    {
+      const auto parsed = cortext::ParseEmbeddingGemma2PromptMode (env_pm);
+      if (parsed == cortext::EmbeddingGemma2PromptMode::DocumentOnly)
+        {
+          prompt_mode = "doc";
+        }
+      else if (parsed == cortext::EmbeddingGemma2PromptMode::Raw)
+        {
+          prompt_mode = "raw";
+        }
+    }
+  std::filesystem::path mmproj_path;
+  if (const auto mmproj = cortext::ResolveEmbeddingGemma2MmprojPath (*model))
+    {
+      mmproj_path = *mmproj;
+    }
+  const std::string pin = cortext::models::ComputeEmbeddingModelPin (
+      "EmbeddingGemma-2", *model, dim, prompt_mode, mmproj_path);
   store.Execute ("CREATE TABLE IF NOT EXISTS cortext_embedding_model_pin ("
                  "  id INTEGER PRIMARY KEY CHECK (id = 1),"
                  "  fingerprint TEXT NOT NULL"

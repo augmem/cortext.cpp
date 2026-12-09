@@ -2,8 +2,10 @@
 #include "cortext/telemetry/telemetry.hpp"
 #include "schema_internal.hpp"
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <vector>
@@ -567,6 +569,74 @@ enum class SchemaPath
   kLegacyChain,
 };
 
+std::optional<int>
+ExtractVec0FloatDim (const std::string &ddl)
+{
+  std::string lower = ddl;
+  for (char &ch : lower)
+    {
+      ch = static_cast<char> (std::tolower (static_cast<unsigned char> (ch)));
+    }
+  const std::size_t pos = lower.find ("float[");
+  if (pos == std::string::npos)
+    {
+      return std::nullopt;
+    }
+  const std::size_t start = pos + 6;
+  const std::size_t close = lower.find (']', start);
+  if (close == std::string::npos || close == start)
+    {
+      return std::nullopt;
+    }
+  for (std::size_t i = start; i < close; ++i)
+    {
+      if (lower[i] < '0' || lower[i] > '9')
+        {
+          return std::nullopt;
+        }
+    }
+  try
+    {
+      return std::stoi (lower.substr (start, close - start));
+    }
+  catch (const std::exception &)
+    {
+      return std::nullopt;
+    }
+}
+
+void
+VerifyVec0TableDimensionsInTransaction (Store &store, int embedding_dim)
+{
+  const auto rows = store.Execute (
+      "SELECT name, sql FROM sqlite_schema "
+      "WHERE type = 'table' AND name IN ('embeddings', "
+      "'current_memory_embeddings')");
+  for (const auto &row : rows)
+    {
+      const auto name_it = row.find ("name");
+      const auto sql_it = row.find ("sql");
+      if (name_it == row.end () || sql_it == row.end ()
+          || !name_it->second.has_value () || !sql_it->second.has_value ()
+          || name_it->second.type () != typeid (std::string)
+          || sql_it->second.type () != typeid (std::string))
+        {
+          continue;
+        }
+      const auto table_name = std::any_cast<std::string> (name_it->second);
+      const auto ddl = std::any_cast<std::string> (sql_it->second);
+      const auto existing_dim = ExtractVec0FloatDim (ddl);
+      if (existing_dim && *existing_dim != embedding_dim)
+        {
+          throw std::runtime_error (
+              "ApplyMigrations: existing vec0 table '" + table_name
+              + "' has float[" + std::to_string (*existing_dim)
+              + "] but requested embedding_dim is "
+              + std::to_string (embedding_dim));
+        }
+    }
+}
+
 void
 ApplyMigrationsThrough (Store &store, int64_t maximum_id, SchemaPath path,
                         int embedding_dim = 512)
@@ -592,6 +662,7 @@ ApplyMigrationsThrough (Store &store, int64_t maximum_id, SchemaPath path,
           ")");
 
       std::set<int64_t> applied_ids = GetAppliedMigrations (store);
+      VerifyVec0TableDimensionsInTransaction (store, embedding_dim);
       auto migrations = schema_internal::LegacyMigrations ();
       std::sort (migrations.begin (), migrations.end (),
                  [] (const Migration &a, const Migration &b) {
@@ -618,6 +689,8 @@ ApplyMigrationsThrough (Store &store, int64_t maximum_id, SchemaPath path,
             }
           ApplySingleMigrationInTransaction (store, m);
         }
+
+      VerifyVec0TableDimensionsInTransaction (store, embedding_dim);
 
       store.Execute ("COMMIT");
       committed = true;
@@ -650,14 +723,16 @@ DebugGetAppliedMigrationIdsForTest (Store &store)
 void
 DebugApplyCoreMigrationsThroughForTest (Store &store, int64_t maximum_id)
 {
-  ApplyMigrationsThrough (store, maximum_id, SchemaPath::kBaselineWhenEmpty);
+  const int dim = maximum_id < kBaselineVersion ? 256 : 512;
+  ApplyMigrationsThrough (store, maximum_id, SchemaPath::kBaselineWhenEmpty,
+                          dim);
 }
 
 void
 DebugApplyLegacyMigrationChainThroughForTest (Store &store,
                                               int64_t maximum_id)
 {
-  ApplyMigrationsThrough (store, maximum_id, SchemaPath::kLegacyChain);
+  ApplyMigrationsThrough (store, maximum_id, SchemaPath::kLegacyChain, 256);
 }
 
 std::vector<std::string>

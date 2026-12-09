@@ -181,6 +181,17 @@ public:
   {
     return retrieved_memory_candidates_;
   }
+  void
+  SetQueryAnisotropyProjection (
+      SignalProcessor::Output::AnisotropyProjection proj)
+  {
+    query_anisotropy_projection_ = std::move (proj);
+  }
+  const SignalProcessor::Output::AnisotropyProjection &
+  GetQueryAnisotropyProjection () const
+  {
+    return query_anisotropy_projection_;
+  }
 
   // Track the candidate selected by the interrupt gate (if any).
   void
@@ -918,6 +929,7 @@ private:
   // Retrieved memory embeddings attached to this signal
   std::unordered_map<long long, Eigen::VectorXf> retrieved_memory_embeddings_;
   std::vector<RetrievedMemoryCandidate> retrieved_memory_candidates_;
+  SignalProcessor::Output::AnisotropyProjection query_anisotropy_projection_;
   // Selected candidate ID from interrupt gate (if any)
   std::optional<long long> selected_candidate_id_;
 

@@ -833,7 +833,7 @@ TEST_CASE ("Disarmed consolidation range loads with zero processed signals",
   auto unique_store = SQLiteStore::Create (":memory:");
   auto store = std::shared_ptr<Store> (std::move (unique_store));
   SignalProcessor::Config cfg = MakeConfig ();
-  cortext::store::ApplyMigrations (*store);
+  cortext::store::ApplyMigrations (*store, cfg.encoder->EmbeddingDim ());
   store->Execute ("INSERT INTO state (id) VALUES (1) ON CONFLICT(id) DO NOTHING");
   store->Execute (
       "UPDATE state SET signals_processed = 0, "

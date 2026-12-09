@@ -97,6 +97,11 @@ AddCounter (std::string_view, std::uint64_t)
 }
 
 void
+AddCounter (std::string_view, std::uint64_t, std::initializer_list<Attribute>)
+{
+}
+
+void
 RecordHistogram (std::string_view, double)
 {
 }
@@ -456,6 +461,30 @@ AddCounter (std::string_view name, std::uint64_t delta)
       it = state.counters_u64.emplace (std::string (name), std::move (c)).first;
     }
   it->second->Add (delta, opentelemetry::context::RuntimeContext::GetCurrent ());
+}
+
+void
+AddCounter (std::string_view name, std::uint64_t delta,
+            std::initializer_list<Attribute> attrs)
+{
+  TelemetryState &state = GetState ();
+  std::lock_guard<std::mutex> lock (state.mu);
+  const opentelemetry::nostd::shared_ptr<metrics_api::Meter> meter
+      = GetOrCreateMeterLocked (state);
+  if (!meter)
+    {
+      return;
+    }
+  auto it = state.counters_u64.find (std::string (name));
+  if (it == state.counters_u64.end ())
+    {
+      opentelemetry::nostd::shared_ptr<metrics_api::Counter<std::uint64_t> > c
+          = meter->CreateUInt64Counter (std::string (name));
+      it = state.counters_u64.emplace (std::string (name), std::move (c)).first;
+    }
+  const auto kvs = BuildAttributes (attrs);
+  it->second->Add (delta, kvs,
+                   opentelemetry::context::RuntimeContext::GetCurrent ());
 }
 
 void

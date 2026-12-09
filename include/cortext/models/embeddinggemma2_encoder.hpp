@@ -62,12 +62,16 @@ struct EmbeddingGemma2Config
   /// - CORTEXT_GEMMA2_MODEL_PATH
   /// - CORTEXT_GEMMA2_MMPROJ_PATH
   /// - CORTEXT_EMBEDDING_DIM (128|256|512|768)
-  /// - CORTEXT_GEMMA2_GPU_LAYERS
-  /// - CORTEXT_GEMMA2_THREADS
-  /// - CORTEXT_GEMMA2_CTX
-  /// - CORTEXT_GEMMA2_IMAGE_MAX_TOKENS
+  /// - CORTEXT_GEMMA2_GPU_LAYERS (>= 0)
+  /// - CORTEXT_GEMMA2_THREADS (>= 1, clamped to [1, max(64, 2*hw)])
+  /// - CORTEXT_GEMMA2_CTX (> 0, clamped to [512, 8192])
+  /// - CORTEXT_GEMMA2_IMAGE_MAX_TOKENS ([0, 8192])
   /// - CORTEXT_GEMMA2_LAZY_MMPROJ (0|1|false|true)
   /// - CORTEXT_GEMMA2_PROMPT_MODE (asymmetric|doc|raw)
+  /// - CORTEXT_GGML_LOG_LEVEL (none|error|warn|info|debug)
+  ///
+  /// Throws std::invalid_argument on malformed or out-of-range env values,
+  /// and std::runtime_error if an explicit model/mmproj env path is missing.
   static EmbeddingGemma2Config FromEnvironment ();
 };
 
@@ -94,11 +98,33 @@ FormatEmbeddingGemma2TextPrompt (const std::string &text, EncodeRole role,
 ///
 /// Maps text, images, audio, and interleaved multimodal inputs into a single
 /// shared L2-normalized embedding space with optional MRL truncation
-/// (128, 256, 512, or 768 dimensions). Thread-safe via internal mutex.
+/// (128, 256, 512, or 768 dimensions).
+///
+/// Thread safety:
+/// - All public methods are thread-safe. Inference calls serialize on an
+///   internal mutex; lazy mmproj disk loading uses a dedicated initialization
+///   mutex so concurrent text encodes do not block on mmproj I/O.
+///
+/// Lifetimes and units:
+/// - Input pointers (`pcm`, `data`, `ModalityPart::image_data`,
+///   `ModalityPart::audio_pcm`) are borrowed only for the duration of the call
+///   and never retained.
+/// - Audio inputs are expected as 16 kHz mono float32 PCM (`num_samples` > 0);
+///   inputs exceeding the 8K-token audio budget are safely truncated.
+/// - Image inputs are row-major uint8 pixels (`channels` in {1, 3, 4},
+///   dimensions <= 16384x16384 and <= 64M pixels).
+///
+/// Exception contract:
+/// - Throws std::invalid_argument for invalid configuration or caller inputs
+///   (unsupported output_dim, null pointers, bad dimensions/channels, unknown
+///   ModalityPart::Kind, empty parts, oversized text).
+/// - Throws std::runtime_error for initialization/runtime failures (missing
+///   model/mmproj files, unsupported runtime build, backend inference errors,
+///   or degenerate non-finite/zero embeddings).
 class EmbeddingGemma2Encoder : public Encoder
 {
 public:
-  /// @brief Returns true when Cortext was built with CORTEXT_ENABLE_EMBEDDINGGEMMA2=ON.
+  /// @brief Returns true when Cortext was built as a native (non-Emscripten) build.
   static bool IsRuntimeCompiled ();
 
   explicit EmbeddingGemma2Encoder (

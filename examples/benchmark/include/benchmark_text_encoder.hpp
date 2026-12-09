@@ -107,12 +107,13 @@ private:
       }
 
     // Benchmarks that drive SignalProcessor directly must operate in the
-    // runtime similarity space: the 256-d Matryoshka slice, renormalized
-    // (mirrors RetrievalEmbeddingView in src/cortext.cpp; the vec0 schema
-    // stores 256-d vectors).
-    if (embedding.size () > 256)
+    // runtime similarity space: the active Matryoshka slice (512-d default),
+    // renormalized (mirrors RetrievalEmbeddingView in src/cortext.cpp).
+    const std::size_t target_dim = static_cast<std::size_t> (
+        std::max (1, encoder_->EmbeddingDim ()));
+    if (embedding.size () > target_dim)
       {
-        embedding.resize (256);
+        embedding.resize (target_dim);
         double sum = 0.0;
         for (const float value : embedding)
           {

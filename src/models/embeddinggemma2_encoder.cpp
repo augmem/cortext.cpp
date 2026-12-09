@@ -3,9 +3,9 @@
 #include "cortext/telemetry/telemetry.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <cctype>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -44,11 +44,13 @@ namespace
 {
 
 constexpr int kDefaultNativeDim = 768;
-#if defined(CORTEXT_ENABLE_EMBEDDINGGEMMA2)
 constexpr int kMinContextTokens = 512;
 constexpr int kMaxContextTokens = 8192;
+#if defined(CORTEXT_ENABLE_EMBEDDINGGEMMA2)
 constexpr int kAudioSamplesPerSecond = 16000;
 constexpr int kAudioTokensPerSecond = 25;
+constexpr int kMaxImageDim = 16384;
+constexpr std::size_t kMaxImagePixels = 64u * 1024u * 1024u;
 #endif
 
 std::string
@@ -119,13 +121,26 @@ ReadEnvBool (const char *name)
       std::string ("Invalid boolean value for ") + name + ": '" + *value + "'");
 }
 
-#if defined(CORTEXT_ENABLE_EMBEDDINGGEMMA2)
 bool
 IsSupportedMrlDim (int dim)
 {
   return dim == 128 || dim == 256 || dim == 512 || dim == 768;
 }
-#endif
+
+void
+ValidateGgmlLogLevelString (const std::string &raw)
+{
+  const std::string lower = ToLowerCopy (raw);
+  if (lower == "none" || lower == "silent" || lower == "quiet"
+      || lower == "error" || lower == "warn" || lower == "warning"
+      || lower == "info" || lower == "debug" || lower == "trace")
+    {
+      return;
+    }
+  throw std::invalid_argument (
+      "Invalid value for CORTEXT_GGML_LOG_LEVEL: '" + raw
+      + "' (expected none, error, warn, info, or debug)");
+}
 
 const char *
 RoleAttributeValue (EncodeRole role)
@@ -137,8 +152,7 @@ bool
 FileExistsRegular (const std::filesystem::path &path)
 {
   std::error_code ec;
-  return !path.empty () && std::filesystem::exists (path, ec)
-         && !std::filesystem::is_directory (path, ec);
+  return !path.empty () && std::filesystem::is_regular_file (path, ec);
 }
 
 std::optional<std::filesystem::path>
@@ -221,25 +235,34 @@ SliceAndNormalize (const float *raw, int native_dim, int output_dim,
       norm_sq += static_cast<double> (v) * static_cast<double> (v);
     }
   const double norm = std::sqrt (norm_sq);
-  if (norm > 1e-12 && std::isfinite (norm))
+  if (!std::isfinite (norm) || norm <= 1e-12)
     {
-      const float inv_norm = static_cast<float> (1.0 / norm);
-      for (float &v : out)
-        {
-          v *= inv_norm;
-        }
+      throw std::runtime_error (
+          "EmbeddingGemma2Encoder: model produced zero or non-finite "
+          "embedding");
+    }
+  const float inv_norm = static_cast<float> (1.0 / norm);
+  for (float &v : out)
+    {
+      v *= inv_norm;
     }
 }
 
 void
-ConvertToRgb (const std::uint8_t *data, int width, int height, int channels,
-              std::vector<unsigned char> &rgb)
+ValidateImageArgs (const std::uint8_t *data, int width, int height,
+                   int channels)
 {
   if (data == nullptr || width <= 0 || height <= 0)
     {
       throw std::invalid_argument (
           "EmbeddingGemma2Encoder::EncodeImage: invalid image pointer or "
           "dimensions");
+    }
+  if (width > kMaxImageDim || height > kMaxImageDim)
+    {
+      throw std::invalid_argument (
+          "EmbeddingGemma2Encoder::EncodeImage: image dimensions exceed "
+          "maximum (16384x16384)");
     }
   if (channels != 1 && channels != 3 && channels != 4)
     {
@@ -248,19 +271,35 @@ ConvertToRgb (const std::uint8_t *data, int width, int height, int channels,
     }
   const std::size_t pixels
       = static_cast<std::size_t> (width) * static_cast<std::size_t> (height);
-  rgb.resize (pixels * 3);
+  if (pixels > kMaxImagePixels
+      || pixels > std::numeric_limits<std::size_t>::max () / 3u)
+    {
+      throw std::invalid_argument (
+          "EmbeddingGemma2Encoder::EncodeImage: image pixel count exceeds "
+          "maximum (64M pixels)");
+    }
+}
+
+void
+ConvertToRgb (const std::uint8_t *data, int width, int height, int channels,
+              std::vector<unsigned char> &rgb)
+{
+  ValidateImageArgs (data, width, height, channels);
+  const std::size_t pixels
+      = static_cast<std::size_t> (width) * static_cast<std::size_t> (height);
+  rgb.resize (pixels * 3u);
   if (channels == 3)
     {
-      std::memcpy (rgb.data (), data, pixels * 3);
+      std::memcpy (rgb.data (), data, pixels * 3u);
       return;
     }
   if (channels == 4)
     {
       for (std::size_t i = 0; i < pixels; ++i)
         {
-          rgb[i * 3 + 0] = data[i * 4 + 0];
-          rgb[i * 3 + 1] = data[i * 4 + 1];
-          rgb[i * 3 + 2] = data[i * 4 + 2];
+          rgb[i * 3u + 0] = data[i * 4u + 0];
+          rgb[i * 3u + 1] = data[i * 4u + 1];
+          rgb[i * 3u + 2] = data[i * 4u + 2];
         }
       return;
     }
@@ -268,16 +307,15 @@ ConvertToRgb (const std::uint8_t *data, int width, int height, int channels,
   for (std::size_t i = 0; i < pixels; ++i)
     {
       const unsigned char v = data[i];
-      rgb[i * 3 + 0] = v;
-      rgb[i * 3 + 1] = v;
-      rgb[i * 3 + 2] = v;
+      rgb[i * 3u + 0] = v;
+      rgb[i * 3u + 1] = v;
+      rgb[i * 3u + 2] = v;
     }
 }
 
 struct LlamaLogState
 {
   ggml_log_level threshold = GGML_LOG_LEVEL_ERROR;
-  std::atomic<bool> emit_continuation{ false };
 };
 
 void
@@ -289,9 +327,10 @@ CortextLlamaLogCallback (ggml_log_level level, const char *text,
     {
       return;
     }
+  thread_local bool emit_continuation = false;
   if (level == GGML_LOG_LEVEL_CONT)
     {
-      if (state->emit_continuation.load ())
+      if (emit_continuation)
         {
           std::fputs (text, stderr);
           std::fflush (stderr);
@@ -300,7 +339,7 @@ CortextLlamaLogCallback (ggml_log_level level, const char *text,
     }
   const bool emit = state->threshold != GGML_LOG_LEVEL_NONE
                     && level >= state->threshold;
-  state->emit_continuation.store (emit);
+  emit_continuation = emit;
   if (emit)
     {
       std::fputs (text, stderr);
@@ -316,6 +355,7 @@ ResolveGgmlLogLevel ()
     {
       return GGML_LOG_LEVEL_ERROR;
     }
+  ValidateGgmlLogLevelString (*value);
   const std::string lower = ToLowerCopy (*value);
   if (lower == "none" || lower == "silent" || lower == "quiet")
     {
@@ -333,11 +373,100 @@ ResolveGgmlLogLevel ()
     {
       return GGML_LOG_LEVEL_INFO;
     }
-  if (lower == "debug" || lower == "trace")
+  return GGML_LOG_LEVEL_DEBUG;
+}
+
+struct LlamaModelDeleter
+{
+  void
+  operator() (llama_model *m) const noexcept
+  {
+    if (m != nullptr)
+      {
+        llama_model_free (m);
+      }
+  }
+};
+
+struct LlamaContextDeleter
+{
+  void
+  operator() (llama_context *c) const noexcept
+  {
+    if (c != nullptr)
+      {
+        llama_free (c);
+      }
+  }
+};
+
+struct MtmdContextDeleter
+{
+  void
+  operator() (mtmd_context *m) const noexcept
+  {
+    if (m != nullptr)
+      {
+        mtmd_free (m);
+      }
+  }
+};
+
+using LlamaModelPtr = std::unique_ptr<llama_model, LlamaModelDeleter>;
+using LlamaContextPtr = std::unique_ptr<llama_context, LlamaContextDeleter>;
+using MtmdContextPtr = std::unique_ptr<mtmd_context, MtmdContextDeleter>;
+
+struct CtxExpansionEvent
+{
+  bool expanded = false;
+  int prev_n_ctx = 0;
+  int new_n_ctx = 0;
+};
+
+void
+EmitCtxExpansionTelemetry (const CtxExpansionEvent &event)
+{
+  if (!event.expanded)
     {
-      return GGML_LOG_LEVEL_DEBUG;
+      return;
     }
-  return GGML_LOG_LEVEL_ERROR;
+  telemetry::AddCounter ("cortext.encoder.gemma2.ctx_expansions_total", 1);
+  telemetry::LogInfo (
+      "cortext.encoder.gemma2.ctx_expanded",
+      { telemetry::Attribute::String ("cortext.encoder.backend", "gemma2"),
+        telemetry::Attribute::Int64 ("cortext.encoder.prev_n_ctx",
+                                     event.prev_n_ctx),
+        telemetry::Attribute::Int64 ("cortext.encoder.n_ctx",
+                                     event.new_n_ctx) });
+}
+
+std::size_t
+ClampAudioSamples (const mtmd_context *mctx, std::size_t num_samples)
+{
+  const int sample_rate = mtmd_get_audio_sample_rate (mctx);
+  const std::size_t effective_rate
+      = sample_rate > 0 ? static_cast<std::size_t> (sample_rate)
+                        : static_cast<std::size_t> (kAudioSamplesPerSecond);
+  const std::size_t max_audio_tokens
+      = static_cast<std::size_t> (std::max (1, kMaxContextTokens - 64));
+  const std::size_t max_samples
+      = (max_audio_tokens / static_cast<std::size_t> (kAudioTokensPerSecond))
+        * effective_rate;
+  return std::min (num_samples, max_samples);
+}
+
+const char *
+ImageTokenBudgetBucket (int image_max_tokens)
+{
+  if (image_max_tokens == 70)
+    {
+      return "default";
+    }
+  if (image_max_tokens == 0)
+    {
+      return "model_default";
+    }
+  return "custom";
 }
 
 void
@@ -458,15 +587,6 @@ ResolveEmbeddingGemma2ModelPath (
           roots.push_back (dir / "embeddinggemma-2");
           roots.push_back (dir);
         }
-      roots.push_back ("models/embeddinggemma-2-GGUF");
-      roots.push_back ("models/embeddinggemma-2");
-      roots.push_back ("models");
-      roots.push_back ("../models/embeddinggemma-2-GGUF");
-      roots.push_back ("../models/embeddinggemma-2");
-      roots.push_back ("../models");
-      roots.push_back ("../../models/embeddinggemma-2-GGUF");
-      roots.push_back ("../../models/embeddinggemma-2");
-      roots.push_back ("../../models");
       if (auto xdg_cache = ReadEnvString ("XDG_CACHE_HOME"))
         {
           const std::filesystem::path cache_dir (*xdg_cache);
@@ -490,6 +610,15 @@ ResolveEmbeddingGemma2ModelPath (
           roots.push_back (app_dir / "cortext" / "models");
         }
 #endif
+      roots.push_back ("models/embeddinggemma-2-GGUF");
+      roots.push_back ("models/embeddinggemma-2");
+      roots.push_back ("models");
+      roots.push_back ("../models/embeddinggemma-2-GGUF");
+      roots.push_back ("../models/embeddinggemma-2");
+      roots.push_back ("../models");
+      roots.push_back ("../../models/embeddinggemma-2-GGUF");
+      roots.push_back ("../../models/embeddinggemma-2");
+      roots.push_back ("../../models");
     }
 
   for (const auto &root : roots)
@@ -537,22 +666,53 @@ EmbeddingGemma2Config::FromEnvironment ()
     }
   if (auto dim = ReadEnvInt ("CORTEXT_EMBEDDING_DIM"))
     {
+      if (!IsSupportedMrlDim (*dim))
+        {
+          throw std::invalid_argument (
+              "Invalid CORTEXT_EMBEDDING_DIM: " + std::to_string (*dim)
+              + " (expected one of 128, 256, 512, 768)");
+        }
       cfg.output_dim = *dim;
     }
   if (auto ngl = ReadEnvInt ("CORTEXT_GEMMA2_GPU_LAYERS"))
     {
+      if (*ngl < 0)
+        {
+          throw std::invalid_argument (
+              "Invalid CORTEXT_GEMMA2_GPU_LAYERS: must be >= 0");
+        }
       cfg.n_gpu_layers = *ngl;
     }
   if (auto threads = ReadEnvInt ("CORTEXT_GEMMA2_THREADS"))
     {
-      cfg.n_threads = *threads;
+      if (*threads < 1)
+        {
+          throw std::invalid_argument (
+              "Invalid CORTEXT_GEMMA2_THREADS: must be >= 1");
+        }
+      const unsigned int hw = std::thread::hardware_concurrency ();
+      const int max_threads
+          = std::max<int> (64, static_cast<int> (std::min<unsigned int> (
+                                   hw * 2u, 1024u)));
+      cfg.n_threads = std::clamp (*threads, 1, max_threads);
     }
   if (auto n_ctx = ReadEnvInt ("CORTEXT_GEMMA2_CTX"))
     {
-      cfg.n_ctx = *n_ctx;
+      if (*n_ctx <= 0)
+        {
+          throw std::invalid_argument (
+              "Invalid CORTEXT_GEMMA2_CTX: must be > 0");
+        }
+      cfg.n_ctx = std::clamp (*n_ctx, kMinContextTokens, kMaxContextTokens);
     }
   if (auto img_max = ReadEnvInt ("CORTEXT_GEMMA2_IMAGE_MAX_TOKENS"))
     {
+      if (*img_max < 0 || *img_max > kMaxContextTokens)
+        {
+          throw std::invalid_argument (
+              "Invalid CORTEXT_GEMMA2_IMAGE_MAX_TOKENS: must be in [0, "
+              + std::to_string (kMaxContextTokens) + "]");
+        }
       cfg.image_max_tokens = *img_max;
     }
   if (auto lazy = ReadEnvBool ("CORTEXT_GEMMA2_LAZY_MMPROJ"))
@@ -562,6 +722,10 @@ EmbeddingGemma2Config::FromEnvironment ()
   if (auto mode = ReadEnvString ("CORTEXT_GEMMA2_PROMPT_MODE"))
     {
       cfg.prompt_mode = ParseEmbeddingGemma2PromptMode (*mode);
+    }
+  if (auto log_level = ReadEnvString ("CORTEXT_GGML_LOG_LEVEL"))
+    {
+      ValidateGgmlLogLevelString (*log_level);
     }
   return cfg;
 }
@@ -578,18 +742,34 @@ EmbeddingGemma2Encoder::IsRuntimeCompiled ()
 
 struct EmbeddingGemma2Encoder::Impl
 {
+  // Immutable after construction (safe to read without holding locks).
   EmbeddingGemma2Config config;
   int native_dim = kDefaultNativeDim;
 
 #if defined(CORTEXT_ENABLE_EMBEDDINGGEMMA2)
+  // Immutable after construction (safe to read without holding locks).
+  int threads = 4;
+
+  // Synchronization contract:
+  // - `model` and `vocab` are initialized once in Impl() and never mutated
+  //   until ~Impl(), so read-only access (including mtmd_init_from_file) is
+  //   safe without holding `mutex`.
+  // - `mmproj_init_mutex` serializes lazy on-disk initialization of `mctx`
+  //   so concurrent text encodes do not block on disk I/O. Lock ordering:
+  //   never acquire `mmproj_init_mutex` while holding `mutex`.
+  // - `mutex` guards all mutable inference state: `lctx`, `mctx`,
+  //   `current_n_ctx`, and `current_n_batch`.
+  mutable std::mutex mmproj_init_mutex;
   mutable std::mutex mutex;
-  llama_model *model = nullptr;
+
+  // Destruction order is the reverse of declaration order:
+  //   mctx -> lctx -> model (vocab is non-owning into model).
+  LlamaModelPtr model;
   const llama_vocab *vocab = nullptr;
-  llama_context *lctx = nullptr;
-  mtmd_context *mctx = nullptr;
+  LlamaContextPtr lctx;
+  MtmdContextPtr mctx;
   int current_n_ctx = 0;
   int current_n_batch = 0;
-  int threads = 4;
 
   explicit Impl (EmbeddingGemma2Config cfg) : config (std::move (cfg))
   {
@@ -632,24 +812,27 @@ struct EmbeddingGemma2Encoder::Impl
 
     llama_model_params mparams = llama_model_default_params ();
     mparams.n_gpu_layers = config.n_gpu_layers;
-    model = llama_model_load_from_file (config.model_path.c_str (), mparams);
-    if (model == nullptr)
+    model.reset (llama_model_load_from_file (config.model_path.c_str (), mparams));
+    if (!model)
       {
         throw std::runtime_error (
             "EmbeddingGemma2Encoder: failed to load llama model from '"
             + config.model_path + "'");
       }
 
-    vocab = llama_model_get_vocab (model);
-    native_dim = llama_model_n_embd_out (model);
+    vocab = llama_model_get_vocab (model.get ());
+    if (vocab == nullptr)
+      {
+        throw std::runtime_error (
+            "EmbeddingGemma2Encoder: llama_model_get_vocab returned null");
+      }
+    native_dim = llama_model_n_embd_out (model.get ());
     if (native_dim <= 0)
       {
-        native_dim = llama_model_n_embd (model);
+        native_dim = llama_model_n_embd (model.get ());
       }
     if (config.output_dim > native_dim)
       {
-        llama_model_free (model);
-        model = nullptr;
         throw std::invalid_argument (
             "EmbeddingGemma2Encoder: requested output_dim ("
             + std::to_string (config.output_dim)
@@ -657,18 +840,10 @@ struct EmbeddingGemma2Encoder::Impl
             + std::to_string (native_dim) + ")");
       }
 
-    try
+    CreateContextLocked (config.n_ctx);
+    if (!config.lazy_mmproj && !config.mmproj_path.empty ())
       {
-        CreateContextLocked (config.n_ctx);
-        if (!config.lazy_mmproj && !config.mmproj_path.empty ())
-          {
-            EnsureMmprojLoadedLocked ();
-          }
-      }
-    catch (...)
-      {
-        Cleanup ();
-        throw;
+        EnsureMmprojLoaded ();
       }
 
     telemetry::LogInfo (
@@ -683,44 +858,24 @@ struct EmbeddingGemma2Encoder::Impl
                                       mctx != nullptr) });
   }
 
-  ~Impl ()
-  {
-    Cleanup ();
-  }
-
-  void
-  Cleanup () noexcept
-  {
-    if (mctx != nullptr)
-      {
-        mtmd_free (mctx);
-        mctx = nullptr;
-      }
-    if (lctx != nullptr)
-      {
-        llama_free (lctx);
-        lctx = nullptr;
-      }
-    if (model != nullptr)
-      {
-        llama_model_free (model);
-        model = nullptr;
-      }
-  }
+  ~Impl () = default;
 
   void
   CreateContextLocked (int target_n_ctx, bool force_full_batch = false)
   {
     const int ctx_size
         = std::clamp (target_n_ctx, kMinContextTokens, kMaxContextTokens);
+    const int requested_batch
+        = (!force_full_batch && config.n_batch > 0) ? config.n_batch : ctx_size;
     const int batch_size
-        = (!force_full_batch && config.n_batch > 0)
-              ? std::clamp (config.n_batch, 64, ctx_size)
-              : ctx_size;
+        = std::clamp (std::max (requested_batch, ctx_size), ctx_size,
+                      kMaxContextTokens);
+    const int requested_ubatch
+        = (!force_full_batch && config.n_ubatch > 0) ? config.n_ubatch
+                                                     : batch_size;
     const int ubatch_size
-        = (!force_full_batch && config.n_ubatch > 0)
-              ? std::clamp (config.n_ubatch, 64, batch_size)
-              : batch_size;
+        = std::clamp (std::max (requested_ubatch, batch_size), batch_size,
+                      kMaxContextTokens);
 
     llama_context_params cparams = llama_context_default_params ();
     cparams.n_ctx = static_cast<uint32_t> (ctx_size);
@@ -734,111 +889,134 @@ struct EmbeddingGemma2Encoder::Impl
     cparams.n_threads_batch = threads;
     cparams.no_perf = true;
 
-    llama_context *next_ctx = llama_init_from_model (model, cparams);
-    if (next_ctx == nullptr)
+    LlamaContextPtr next_ctx (llama_init_from_model (model.get (), cparams));
+    if (!next_ctx)
       {
         throw std::runtime_error (
             "EmbeddingGemma2Encoder: llama_init_from_model failed for n_ctx="
             + std::to_string (ctx_size));
       }
-    if (lctx != nullptr)
-      {
-        llama_free (lctx);
-      }
-    lctx = next_ctx;
+    lctx = std::move (next_ctx);
     current_n_ctx = ctx_size;
     current_n_batch = batch_size;
   }
 
   void
-  ExpandContextLocked (int needed_tokens)
+  ExpandContextLocked (int needed_tokens, CtxExpansionEvent *event)
   {
     const int target = NextContextBucket (needed_tokens);
-    if (target <= current_n_ctx)
+    if (target <= current_n_ctx && target <= current_n_batch)
       {
         return;
       }
     const int prev = current_n_ctx;
-    CreateContextLocked (target, /*force_full_batch=*/true);
-    telemetry::AddCounter ("cortext.encoder.gemma2.ctx_expansions_total", 1);
-    telemetry::LogInfo (
-        "cortext.encoder.gemma2.ctx_expanded",
-        { telemetry::Attribute::String ("cortext.encoder.backend", "gemma2"),
-          telemetry::Attribute::Int64 ("cortext.encoder.prev_n_ctx", prev),
-          telemetry::Attribute::Int64 ("cortext.encoder.n_ctx",
-                                       current_n_ctx) });
+    CreateContextLocked (std::max (target, current_n_ctx),
+                         /*force_full_batch=*/true);
+    if (event != nullptr)
+      {
+        event->expanded = true;
+        event->prev_n_ctx = prev;
+        event->new_n_ctx = current_n_ctx;
+      }
   }
 
+  // Loads mmproj without holding `mutex` during disk I/O.
+  // Lock ordering: acquires `mmproj_init_mutex` outside `mutex`.
   void
-  EnsureMmprojLoadedLocked ()
+  EnsureMmprojLoaded ()
   {
-    if (mctx != nullptr)
-      {
-        return;
-      }
-    if (config.mmproj_path.empty () || !FileExistsRegular (config.mmproj_path))
-      {
-        throw std::runtime_error (
-            "EmbeddingGemma2Encoder: mmproj file not found ('"
-            + config.mmproj_path
-            + "'). Set CORTEXT_GEMMA2_MMPROJ_PATH or place mmproj-*.gguf "
-              "beside the model file.");
-      }
+    {
+      std::lock_guard<std::mutex> lock (mutex);
+      if (mctx != nullptr)
+        {
+          return;
+        }
+    }
 
-    mtmd_context_params mparams = mtmd_context_params_default ();
-    mparams.use_gpu = (config.n_gpu_layers != 0);
-    mparams.print_timings = false;
-    mparams.n_threads = threads;
-    mparams.warmup = false;
-    if (config.image_max_tokens > 0)
+    bool supports_vision = false;
+    bool supports_audio = false;
+    {
+      std::lock_guard<std::mutex> init_lock (mmproj_init_mutex);
       {
-        mparams.image_max_tokens = config.image_max_tokens;
-        if (config.image_min_tokens > 0)
+        std::lock_guard<std::mutex> lock (mutex);
+        if (mctx != nullptr)
           {
-            mparams.image_min_tokens
-                = std::min (config.image_min_tokens, config.image_max_tokens);
-          }
-        else if (mparams.image_min_tokens > config.image_max_tokens)
-          {
-            mparams.image_min_tokens = config.image_max_tokens;
+            return;
           }
       }
-    else if (config.image_min_tokens > 0)
-      {
-        mparams.image_min_tokens = config.image_min_tokens;
-      }
+      if (config.mmproj_path.empty () || !FileExistsRegular (config.mmproj_path))
+        {
+          throw std::runtime_error (
+              "EmbeddingGemma2Encoder: mmproj file not found ('"
+              + config.mmproj_path
+              + "'). Set CORTEXT_GEMMA2_MMPROJ_PATH or place mmproj-*.gguf "
+                "beside the model file.");
+        }
 
-    mctx = mtmd_init_from_file (config.mmproj_path.c_str (), model, mparams);
-    if (mctx == nullptr)
+      mtmd_context_params mparams = mtmd_context_params_default ();
+      mparams.use_gpu = (config.n_gpu_layers != 0);
+      mparams.print_timings = false;
+      mparams.n_threads = threads;
+      mparams.warmup = false;
+      if (config.image_max_tokens > 0)
+        {
+          mparams.image_max_tokens = config.image_max_tokens;
+          if (config.image_min_tokens > 0)
+            {
+              mparams.image_min_tokens
+                  = std::min (config.image_min_tokens, config.image_max_tokens);
+            }
+          else if (mparams.image_min_tokens > config.image_max_tokens)
+            {
+              mparams.image_min_tokens = config.image_max_tokens;
+            }
+        }
+      else if (config.image_min_tokens > 0)
+        {
+          mparams.image_min_tokens = config.image_min_tokens;
+        }
+
+      MtmdContextPtr loaded (
+          mtmd_init_from_file (config.mmproj_path.c_str (), model.get (),
+                               mparams));
+      if (!loaded)
+        {
+          throw std::runtime_error (
+              "EmbeddingGemma2Encoder: failed to load mmproj from '"
+              + config.mmproj_path + "'");
+        }
+      supports_vision = mtmd_support_vision (loaded.get ());
+      supports_audio = mtmd_support_audio (loaded.get ());
       {
-        throw std::runtime_error (
-            "EmbeddingGemma2Encoder: failed to load mmproj from '"
-            + config.mmproj_path + "'");
+        std::lock_guard<std::mutex> lock (mutex);
+        mctx = std::move (loaded);
       }
+    }
 
     telemetry::LogInfo (
         "cortext.encoder.gemma2.mmproj_loaded",
         { telemetry::Attribute::String ("cortext.encoder.backend", "gemma2"),
           telemetry::Attribute::Bool ("cortext.encoder.supports_vision",
-                                      mtmd_support_vision (mctx)),
+                                      supports_vision),
           telemetry::Attribute::Bool ("cortext.encoder.supports_audio",
-                                      mtmd_support_audio (mctx)),
-          telemetry::Attribute::Int64 ("cortext.encoder.image_max_tokens",
-                                       config.image_max_tokens) });
+                                      supports_audio),
+          telemetry::Attribute::String (
+              "cortext.encoder.image_token_budget",
+              ImageTokenBudgetBucket (config.image_max_tokens)) });
   }
 
   void
   ExtractPooledEmbeddingLocked (std::vector<float> &out_embedding)
   {
-    const enum llama_pooling_type pooling = llama_pooling_type (lctx);
+    const enum llama_pooling_type pooling = llama_pooling_type (lctx.get ());
     const float *raw = nullptr;
     if (pooling == LLAMA_POOLING_TYPE_NONE)
       {
-        raw = llama_get_embeddings_ith (lctx, -1);
+        raw = llama_get_embeddings_ith (lctx.get (), -1);
       }
     else
       {
-        raw = llama_get_embeddings_seq (lctx, 0);
+        raw = llama_get_embeddings_seq (lctx.get (), 0);
       }
     if (raw == nullptr)
       {
@@ -850,15 +1028,36 @@ struct EmbeddingGemma2Encoder::Impl
 
   void
   EncodeTextLocked (const std::string &text, EncodeRole role,
-                    std::vector<float> &out_embedding)
+                    std::vector<float> &out_embedding,
+                    CtxExpansionEvent *expansion_event)
   {
     const std::string prompt
         = FormatEmbeddingGemma2TextPrompt (text, role, config.prompt_mode);
+    if (prompt.size ()
+        > static_cast<std::size_t> (std::numeric_limits<int32_t>::max ()))
+      {
+        throw std::invalid_argument (
+            "EmbeddingGemma2Encoder::EncodeText: text exceeds maximum "
+            "supported byte length");
+      }
 
     const int32_t probe = llama_tokenize (
         vocab, prompt.c_str (), static_cast<int32_t> (prompt.size ()), nullptr,
         0, /*add_special=*/true, /*parse_special=*/false);
-    int32_t needed = probe < 0 ? -probe : probe;
+    if (probe == std::numeric_limits<int32_t>::min ())
+      {
+        throw std::runtime_error (
+            "EmbeddingGemma2Encoder: llama_tokenize token count overflow");
+      }
+    const std::int64_t needed64
+        = probe < 0 ? -static_cast<std::int64_t> (probe)
+                    : static_cast<std::int64_t> (probe);
+    if (needed64 < 0 || needed64 > std::numeric_limits<int32_t>::max ())
+      {
+        throw std::runtime_error (
+            "EmbeddingGemma2Encoder: llama_tokenize token count overflow");
+      }
+    const int32_t needed = static_cast<int32_t> (needed64);
     std::vector<llama_token> tokens;
     if (needed > 0)
       {
@@ -889,25 +1088,32 @@ struct EmbeddingGemma2Encoder::Impl
           }
       }
 
-    // Auto-expand context in power-of-2 buckets up to kMaxContextTokens so
-    // short inputs keep minimal Metal/CPU compute buffers while long inputs
+    // Auto-expand context/batch in power-of-2 buckets up to kMaxContextTokens
+    // so short inputs keep minimal Metal/CPU compute buffers while long inputs
     // still run in a single bidirectional batch matching llama-server.
-    if (static_cast<int> (tokens.size ()) > current_n_ctx
-        && current_n_ctx < kMaxContextTokens)
+    const std::size_t token_count = tokens.size ();
+    const std::size_t active_limit
+        = static_cast<std::size_t> (std::min (current_n_ctx, current_n_batch));
+    if (token_count > active_limit
+        && (current_n_ctx < kMaxContextTokens
+            || current_n_batch < kMaxContextTokens))
       {
-        const int needed = std::min (static_cast<int> (tokens.size ()),
-                                     kMaxContextTokens);
-        ExpandContextLocked (needed);
+        const int target_tokens = static_cast<int> (
+            std::min<std::size_t> (token_count,
+                                   static_cast<std::size_t> (kMaxContextTokens)));
+        ExpandContextLocked (target_tokens, expansion_event);
       }
 
-    // Safely truncate over-length text to current_n_ctx, preserving trailing EOS.
-    if (static_cast<int> (tokens.size ()) > current_n_ctx)
+    // Safely truncate over-length text to active_limit, preserving trailing EOS.
+    const std::size_t final_limit
+        = static_cast<std::size_t> (std::min (current_n_ctx, current_n_batch));
+    if (tokens.size () > final_limit)
       {
         const llama_token eos = llama_vocab_eos (vocab);
         const bool had_eos = llama_vocab_get_add_eos (vocab)
                              && eos != LLAMA_TOKEN_NULL
                              && tokens.back () == eos;
-        tokens.resize (static_cast<std::size_t> (current_n_ctx));
+        tokens.resize (final_limit);
         if (had_eos && !tokens.empty ())
           {
             tokens.back () = eos;
@@ -915,7 +1121,7 @@ struct EmbeddingGemma2Encoder::Impl
       }
 
     const int32_t n_tokens = static_cast<int32_t> (tokens.size ());
-    llama_memory_clear (llama_get_memory (lctx), true);
+    llama_memory_clear (llama_get_memory (lctx.get ()), true);
 
     struct BatchExtDeleter
     {
@@ -929,7 +1135,7 @@ struct EmbeddingGemma2Encoder::Impl
       }
     };
     std::unique_ptr<llama_batch_ext, BatchExtDeleter> batch (
-        llama_batch_ext_init (lctx));
+        llama_batch_ext_init (lctx.get ()));
     if (!batch)
       {
         throw std::runtime_error (
@@ -952,10 +1158,11 @@ struct EmbeddingGemma2Encoder::Impl
       }
 
     const enum llama_process_type ptype
-        = (llama_model_has_encoder (model) && !llama_model_has_decoder (model))
+        = (llama_model_has_encoder (model.get ())
+           && !llama_model_has_decoder (model.get ()))
               ? LLAMA_PROCESS_TYPE_ENCODE
               : LLAMA_PROCESS_TYPE_DECODE;
-    const int32_t rc = llama_process (lctx, ptype, batch.get ());
+    const int32_t rc = llama_process (lctx.get (), ptype, batch.get ());
     if (rc != 0)
       {
         throw std::runtime_error (
@@ -967,11 +1174,15 @@ struct EmbeddingGemma2Encoder::Impl
   }
 
   void
-  EncodeChunksLocked (const std::string &prompt_with_markers,
-                      std::vector<const mtmd_bitmap *> &bitmaps,
-                      std::vector<float> &out_embedding)
+  EncodeChunksLocked (const std::vector<mtmd_input_part> &mtmd_parts,
+                      std::vector<float> &out_embedding,
+                      CtxExpansionEvent *expansion_event)
   {
-    EnsureMmprojLoadedLocked ();
+    if (!mctx)
+      {
+        throw std::runtime_error (
+            "EmbeddingGemma2Encoder: mmproj context is not initialized");
+      }
 
     mtmd::input_chunks chunks (mtmd_input_chunks_init ());
     if (!chunks.ptr)
@@ -980,18 +1191,23 @@ struct EmbeddingGemma2Encoder::Impl
             "EmbeddingGemma2Encoder: mtmd_input_chunks_init failed");
       }
 
-    mtmd_input_text input_text{};
-    input_text.text = prompt_with_markers.c_str ();
-    input_text.text_len = prompt_with_markers.size ();
-    input_text.add_special = true;
-    input_text.parse_special = true;
+    std::vector<const mtmd_input_part *> part_ptrs;
+    part_ptrs.reserve (mtmd_parts.size ());
+    for (const auto &part : mtmd_parts)
+      {
+        part_ptrs.push_back (&part);
+      }
 
-    const int32_t tok_rc = mtmd_tokenize (
-        mctx, chunks.ptr.get (), &input_text, bitmaps.data (), bitmaps.size ());
+    // Use mtmd_tokenize_from_parts so user text parts are tokenized with
+    // parse_special=false and literal `<__media__>` markers in text are never
+    // interpreted as media slots or special tokens.
+    const int32_t tok_rc = mtmd_tokenize_from_parts (
+        mctx.get (), chunks.ptr.get (), part_ptrs.data (), part_ptrs.size (),
+        /*add_special=*/true);
     if (tok_rc != 0)
       {
         throw std::runtime_error (
-            "EmbeddingGemma2Encoder: mtmd_tokenize failed with rc="
+            "EmbeddingGemma2Encoder: mtmd_tokenize_from_parts failed with rc="
             + std::to_string (tok_rc));
       }
 
@@ -999,7 +1215,8 @@ struct EmbeddingGemma2Encoder::Impl
     if (total_tokens == 0)
       {
         throw std::runtime_error (
-            "EmbeddingGemma2Encoder: mtmd_tokenize produced 0 tokens");
+            "EmbeddingGemma2Encoder: mtmd_tokenize_from_parts produced 0 "
+            "tokens");
       }
     if (total_tokens > static_cast<std::size_t> (kMaxContextTokens))
       {
@@ -1009,22 +1226,23 @@ struct EmbeddingGemma2Encoder::Impl
             + " tokens, exceeding max context "
             + std::to_string (kMaxContextTokens));
       }
-    if (static_cast<int> (total_tokens) > current_n_ctx)
+    const int total_tokens_i = static_cast<int> (total_tokens);
+    if (total_tokens_i > current_n_ctx || total_tokens_i > current_n_batch)
       {
-        ExpandContextLocked (static_cast<int> (total_tokens));
+        ExpandContextLocked (total_tokens_i, expansion_event);
       }
 
     // Build ONE unified llama_batch_ext combining text tokens and encoded
     // media embeddings so non-causal bidirectional attention and mean pooling
     // operate over the entire sequence in a single forward pass (matching
     // llama-server's add_mtmd_chunk behavior).
-    const int32_t n_embd_inp = llama_model_n_embd_inp (model);
+    const int32_t n_embd_inp = llama_model_n_embd_inp (model.get ());
     if (n_embd_inp <= 0)
       {
         throw std::runtime_error (
             "EmbeddingGemma2Encoder: invalid llama_model_n_embd_inp");
       }
-    const bool is_mrope = mtmd_decode_use_mrope (mctx);
+    const bool is_mrope = mtmd_decode_use_mrope (mctx.get ());
 
     struct BatchExtDeleter
     {
@@ -1038,7 +1256,7 @@ struct EmbeddingGemma2Encoder::Impl
       }
     };
     std::unique_ptr<llama_batch_ext, BatchExtDeleter> batch (
-        llama_batch_ext_init (lctx));
+        llama_batch_ext_init (lctx.get ()));
     if (!batch)
       {
         throw std::runtime_error (
@@ -1083,14 +1301,14 @@ struct EmbeddingGemma2Encoder::Impl
         else if (ctype == MTMD_INPUT_CHUNK_TYPE_IMAGE
                  || ctype == MTMD_INPUT_CHUNK_TYPE_AUDIO)
           {
-            const int32_t enc_rc = mtmd_encode_chunk (mctx, chunk);
+            const int32_t enc_rc = mtmd_encode_chunk (mctx.get (), chunk);
             if (enc_rc != 0)
               {
                 throw std::runtime_error (
                     "EmbeddingGemma2Encoder: mtmd_encode_chunk failed with rc="
                     + std::to_string (enc_rc));
               }
-            const float *embd_ptr = mtmd_get_output_embd (mctx);
+            const float *embd_ptr = mtmd_get_output_embd (mctx.get ());
             const std::size_t n_media_tokens
                 = mtmd_input_chunk_get_n_tokens (chunk);
             if (embd_ptr == nullptr || n_media_tokens == 0)
@@ -1152,9 +1370,9 @@ struct EmbeddingGemma2Encoder::Impl
           }
       }
 
-    llama_memory_clear (llama_get_memory (lctx), true);
+    llama_memory_clear (llama_get_memory (lctx.get ()), true);
     const int32_t proc_rc
-        = llama_process (lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get ());
+        = llama_process (lctx.get (), LLAMA_PROCESS_TYPE_DECODE, batch.get ());
     if (proc_rc != 0)
       {
         throw std::runtime_error (
@@ -1167,10 +1385,15 @@ struct EmbeddingGemma2Encoder::Impl
 
   void
   EncodeImageLocked (const std::uint8_t *data, int width, int height,
-                     int channels, std::vector<float> &out_embedding)
+                     int channels, std::vector<float> &out_embedding,
+                     CtxExpansionEvent *expansion_event)
   {
-    EnsureMmprojLoadedLocked ();
-    if (!mtmd_support_vision (mctx))
+    if (!mctx)
+      {
+        throw std::runtime_error (
+            "EmbeddingGemma2Encoder: mmproj context is not initialized");
+      }
+    if (!mtmd_support_vision (mctx.get ()))
       {
         throw std::runtime_error (
             "EmbeddingGemma2Encoder: loaded mmproj does not support vision");
@@ -1187,14 +1410,16 @@ struct EmbeddingGemma2Encoder::Impl
             "EmbeddingGemma2Encoder: mtmd_bitmap_init failed");
       }
     // Official EmbeddingGemma-2 contract: NO text prefix on media inputs.
-    const std::string marker = mtmd_default_marker ();
-    std::vector<const mtmd_bitmap *> bitmaps = { bmp.get () };
-    EncodeChunksLocked (marker, bitmaps, out_embedding);
+    std::vector<mtmd_input_part> mtmd_parts (1);
+    mtmd_parts[0].text = nullptr;
+    mtmd_parts[0].bitmap = bmp.get ();
+    EncodeChunksLocked (mtmd_parts, out_embedding, expansion_event);
   }
 
   void
   EncodeAudioLocked (const float *pcm, std::size_t num_samples,
-                     std::vector<float> &out_embedding)
+                     std::vector<float> &out_embedding,
+                     CtxExpansionEvent *expansion_event)
   {
     if (pcm == nullptr || num_samples == 0)
       {
@@ -1202,24 +1427,20 @@ struct EmbeddingGemma2Encoder::Impl
             "EmbeddingGemma2Encoder::EncodeAudio: pcm must be non-null and "
             "num_samples > 0");
       }
-    EnsureMmprojLoadedLocked ();
-    if (!mtmd_support_audio (mctx))
+    if (!mctx)
+      {
+        throw std::runtime_error (
+            "EmbeddingGemma2Encoder: mmproj context is not initialized");
+      }
+    if (!mtmd_support_audio (mctx.get ()))
       {
         throw std::runtime_error (
             "EmbeddingGemma2Encoder: loaded mmproj does not support audio");
       }
 
     // Clamp overly long audio safely to the 8K token budget (~320 seconds at 16 kHz).
-    const int sample_rate = mtmd_get_audio_sample_rate (mctx);
-    const std::size_t effective_rate
-        = sample_rate > 0 ? static_cast<std::size_t> (sample_rate)
-                          : static_cast<std::size_t> (kAudioSamplesPerSecond);
-    const std::size_t max_audio_tokens
-        = static_cast<std::size_t> (std::max (1, kMaxContextTokens - 64));
-    const std::size_t max_samples
-        = (max_audio_tokens / static_cast<std::size_t> (kAudioTokensPerSecond))
-          * effective_rate;
-    const std::size_t clamped_samples = std::min (num_samples, max_samples);
+    const std::size_t clamped_samples
+        = ClampAudioSamples (mctx.get (), num_samples);
 
     mtmd::bitmap_ptr bmp (mtmd_bitmap_init_from_audio (clamped_samples, pcm));
     if (!bmp)
@@ -1228,31 +1449,54 @@ struct EmbeddingGemma2Encoder::Impl
             "EmbeddingGemma2Encoder: mtmd_bitmap_init_from_audio failed");
       }
     // Official EmbeddingGemma-2 contract: NO text prefix on media inputs.
-    const std::string marker = mtmd_default_marker ();
-    std::vector<const mtmd_bitmap *> bitmaps = { bmp.get () };
-    EncodeChunksLocked (marker, bitmaps, out_embedding);
+    std::vector<mtmd_input_part> mtmd_parts (1);
+    mtmd_parts[0].text = nullptr;
+    mtmd_parts[0].bitmap = bmp.get ();
+    EncodeChunksLocked (mtmd_parts, out_embedding, expansion_event);
   }
 
-  void
-  EncodePartsLocked (const std::vector<ModalityPart> &parts, EncodeRole role,
-                     std::vector<float> &out_embedding)
+  static bool
+  ValidatePartsAndDetectMedia (const std::vector<ModalityPart> &parts)
   {
     if (parts.empty ())
       {
         throw std::invalid_argument (
             "EmbeddingGemma2Encoder::EncodeParts: parts must not be empty");
       }
-
     bool has_media = false;
     for (const auto &part : parts)
       {
-        if (part.kind != ModalityPart::Kind::Text)
+        switch (part.kind)
           {
+          case ModalityPart::Kind::Text:
+            break;
+          case ModalityPart::Kind::Image:
+            ValidateImageArgs (part.image_data, part.width, part.height,
+                               part.channels);
             has_media = true;
             break;
+          case ModalityPart::Kind::Audio:
+            if (part.audio_pcm == nullptr || part.audio_samples == 0)
+              {
+                throw std::invalid_argument (
+                    "EmbeddingGemma2Encoder::EncodeParts: invalid audio part");
+              }
+            has_media = true;
+            break;
+          default:
+            throw std::invalid_argument (
+                "EmbeddingGemma2Encoder::EncodeParts: unknown "
+                "ModalityPart::Kind");
           }
       }
+    return has_media;
+  }
 
+  void
+  EncodePartsLocked (const std::vector<ModalityPart> &parts, EncodeRole role,
+                     bool has_media, std::vector<float> &out_embedding,
+                     CtxExpansionEvent *expansion_event)
+  {
     if (!has_media)
       {
         std::string combined;
@@ -1260,26 +1504,48 @@ struct EmbeddingGemma2Encoder::Impl
           {
             combined += part.text;
           }
-        EncodeTextLocked (combined, role, out_embedding);
+        EncodeTextLocked (combined, role, out_embedding, expansion_event);
         return;
       }
 
-    EnsureMmprojLoadedLocked ();
-    const std::string marker = mtmd_default_marker ();
-    std::string prompt;
+    if (!mctx)
+      {
+        throw std::runtime_error (
+            "EmbeddingGemma2Encoder: mmproj context is not initialized");
+      }
+
+    std::vector<mtmd_input_text> owned_texts;
+    owned_texts.reserve (parts.size ());
     std::vector<mtmd::bitmap_ptr> owned_bitmaps;
-    std::vector<const mtmd_bitmap *> bitmap_ptrs;
+    owned_bitmaps.reserve (parts.size ());
+    std::vector<mtmd_input_part> mtmd_parts;
+    mtmd_parts.reserve (parts.size ());
 
     for (const auto &part : parts)
       {
         switch (part.kind)
           {
           case ModalityPart::Kind::Text:
-            prompt += part.text;
-            break;
+            {
+              if (part.text.empty ())
+                {
+                  break;
+                }
+              mtmd_input_text txt{};
+              txt.text = part.text.c_str ();
+              txt.text_len = part.text.size ();
+              txt.add_special = false;
+              txt.parse_special = false;
+              owned_texts.push_back (txt);
+              mtmd_input_part mp{};
+              mp.text = &owned_texts.back ();
+              mp.bitmap = nullptr;
+              mtmd_parts.push_back (mp);
+              break;
+            }
           case ModalityPart::Kind::Image:
             {
-              if (!mtmd_support_vision (mctx))
+              if (!mtmd_support_vision (mctx.get ()))
                 {
                   throw std::runtime_error (
                       "EmbeddingGemma2Encoder: mmproj does not support vision");
@@ -1295,9 +1561,11 @@ struct EmbeddingGemma2Encoder::Impl
                   throw std::runtime_error (
                       "EmbeddingGemma2Encoder: mtmd_bitmap_init failed");
                 }
-              bitmap_ptrs.push_back (bmp.get ());
+              mtmd_input_part mp{};
+              mp.text = nullptr;
+              mp.bitmap = bmp.get ();
+              mtmd_parts.push_back (mp);
               owned_bitmaps.push_back (std::move (bmp));
-              prompt += marker;
               break;
             }
           case ModalityPart::Kind::Audio:
@@ -1307,35 +1575,42 @@ struct EmbeddingGemma2Encoder::Impl
                   throw std::invalid_argument (
                       "EmbeddingGemma2Encoder::EncodeParts: invalid audio part");
                 }
-              if (!mtmd_support_audio (mctx))
+              if (!mtmd_support_audio (mctx.get ()))
                 {
                   throw std::runtime_error (
                       "EmbeddingGemma2Encoder: mmproj does not support audio");
                 }
+              const std::size_t clamped_samples
+                  = ClampAudioSamples (mctx.get (), part.audio_samples);
               mtmd::bitmap_ptr bmp (mtmd_bitmap_init_from_audio (
-                  part.audio_samples, part.audio_pcm));
+                  clamped_samples, part.audio_pcm));
               if (!bmp)
                 {
                   throw std::runtime_error (
                       "EmbeddingGemma2Encoder: mtmd_bitmap_init_from_audio "
                       "failed");
                 }
-              bitmap_ptrs.push_back (bmp.get ());
+              mtmd_input_part mp{};
+              mp.text = nullptr;
+              mp.bitmap = bmp.get ();
+              mtmd_parts.push_back (mp);
               owned_bitmaps.push_back (std::move (bmp));
-              prompt += marker;
               break;
             }
+          default:
+            throw std::invalid_argument (
+                "EmbeddingGemma2Encoder::EncodeParts: unknown "
+                "ModalityPart::Kind");
           }
       }
 
-    EncodeChunksLocked (prompt, bitmap_ptrs, out_embedding);
+    EncodeChunksLocked (mtmd_parts, out_embedding, expansion_event);
   }
 #else
   explicit Impl (EmbeddingGemma2Config cfg) : config (std::move (cfg))
   {
     throw std::runtime_error (
-        "EmbeddingGemma2Encoder requires building Cortext with "
-        "-DCORTEXT_ENABLE_EMBEDDINGGEMMA2=ON");
+        "EmbeddingGemma2Encoder requires a native (non-Emscripten) build");
   }
 #endif
 };
@@ -1414,15 +1689,32 @@ EmbeddingGemma2Encoder::EncodeText (const std::string &text,
         telemetry::Attribute::Int64 ("cortext.encoder.dim",
                                      impl_->config.output_dim) });
 #if defined(CORTEXT_ENABLE_EMBEDDINGGEMMA2)
-  std::lock_guard<std::mutex> lock (impl_->mutex);
-  impl_->EncodeTextLocked (text, role, out_embedding);
-  span.SetStatusOk ();
+  try
+    {
+      CtxExpansionEvent expansion;
+      {
+        std::lock_guard<std::mutex> lock (impl_->mutex);
+        impl_->EncodeTextLocked (text, role, out_embedding, &expansion);
+      }
+      EmitCtxExpansionTelemetry (expansion);
+      span.SetStatusOk ();
+    }
+  catch (const std::exception &)
+    {
+      span.SetStatusError ("encode_failed");
+      throw;
+    }
+  catch (...)
+    {
+      span.SetStatusError ("encode_failed");
+      throw;
+    }
 #else
   (void)text;
   (void)out_embedding;
-  span.SetStatusError ("EmbeddingGemma-2 runtime disabled");
+  span.SetStatusError ("runtime_disabled");
   throw std::runtime_error (
-      "EmbeddingGemma2Encoder requires -DCORTEXT_ENABLE_EMBEDDINGGEMMA2=ON");
+      "EmbeddingGemma2Encoder requires a native (non-Emscripten) build");
 #endif
 }
 
@@ -1447,16 +1739,40 @@ EmbeddingGemma2Encoder::EncodeAudio (const float *pcm, std::size_t num_samples,
         telemetry::Attribute::Int64 ("cortext.encoder.dim",
                                      impl_->config.output_dim) });
 #if defined(CORTEXT_ENABLE_EMBEDDINGGEMMA2)
-  std::lock_guard<std::mutex> lock (impl_->mutex);
-  impl_->EncodeAudioLocked (pcm, num_samples, out_embedding);
-  span.SetStatusOk ();
+  try
+    {
+      if (pcm == nullptr || num_samples == 0)
+        {
+          throw std::invalid_argument (
+              "EmbeddingGemma2Encoder::EncodeAudio: pcm must be non-null and "
+              "num_samples > 0");
+        }
+      impl_->EnsureMmprojLoaded ();
+      CtxExpansionEvent expansion;
+      {
+        std::lock_guard<std::mutex> lock (impl_->mutex);
+        impl_->EncodeAudioLocked (pcm, num_samples, out_embedding, &expansion);
+      }
+      EmitCtxExpansionTelemetry (expansion);
+      span.SetStatusOk ();
+    }
+  catch (const std::exception &)
+    {
+      span.SetStatusError ("encode_failed");
+      throw;
+    }
+  catch (...)
+    {
+      span.SetStatusError ("encode_failed");
+      throw;
+    }
 #else
   (void)pcm;
   (void)num_samples;
   (void)out_embedding;
-  span.SetStatusError ("EmbeddingGemma-2 runtime disabled");
+  span.SetStatusError ("runtime_disabled");
   throw std::runtime_error (
-      "EmbeddingGemma2Encoder requires -DCORTEXT_ENABLE_EMBEDDINGGEMMA2=ON");
+      "EmbeddingGemma2Encoder requires a native (non-Emscripten) build");
 #endif
 }
 
@@ -1484,18 +1800,38 @@ EmbeddingGemma2Encoder::EncodeImage (const std::uint8_t *data, int width,
         telemetry::Attribute::Int64 ("cortext.encoder.dim",
                                      impl_->config.output_dim) });
 #if defined(CORTEXT_ENABLE_EMBEDDINGGEMMA2)
-  std::lock_guard<std::mutex> lock (impl_->mutex);
-  impl_->EncodeImageLocked (data, width, height, channels, out_embedding);
-  span.SetStatusOk ();
+  try
+    {
+      ValidateImageArgs (data, width, height, channels);
+      impl_->EnsureMmprojLoaded ();
+      CtxExpansionEvent expansion;
+      {
+        std::lock_guard<std::mutex> lock (impl_->mutex);
+        impl_->EncodeImageLocked (data, width, height, channels, out_embedding,
+                                  &expansion);
+      }
+      EmitCtxExpansionTelemetry (expansion);
+      span.SetStatusOk ();
+    }
+  catch (const std::exception &)
+    {
+      span.SetStatusError ("encode_failed");
+      throw;
+    }
+  catch (...)
+    {
+      span.SetStatusError ("encode_failed");
+      throw;
+    }
 #else
   (void)data;
   (void)width;
   (void)height;
   (void)channels;
   (void)out_embedding;
-  span.SetStatusError ("EmbeddingGemma-2 runtime disabled");
+  span.SetStatusError ("runtime_disabled");
   throw std::runtime_error (
-      "EmbeddingGemma2Encoder requires -DCORTEXT_ENABLE_EMBEDDINGGEMMA2=ON");
+      "EmbeddingGemma2Encoder requires a native (non-Emscripten) build");
 #endif
 }
 
@@ -1513,15 +1849,38 @@ EmbeddingGemma2Encoder::EncodeParts (const std::vector<ModalityPart> &parts,
         telemetry::Attribute::Int64 ("cortext.encoder.dim",
                                      impl_->config.output_dim) });
 #if defined(CORTEXT_ENABLE_EMBEDDINGGEMMA2)
-  std::lock_guard<std::mutex> lock (impl_->mutex);
-  impl_->EncodePartsLocked (parts, role, out_embedding);
-  span.SetStatusOk ();
+  try
+    {
+      const bool has_media = Impl::ValidatePartsAndDetectMedia (parts);
+      if (has_media)
+        {
+          impl_->EnsureMmprojLoaded ();
+        }
+      CtxExpansionEvent expansion;
+      {
+        std::lock_guard<std::mutex> lock (impl_->mutex);
+        impl_->EncodePartsLocked (parts, role, has_media, out_embedding,
+                                  &expansion);
+      }
+      EmitCtxExpansionTelemetry (expansion);
+      span.SetStatusOk ();
+    }
+  catch (const std::exception &)
+    {
+      span.SetStatusError ("encode_failed");
+      throw;
+    }
+  catch (...)
+    {
+      span.SetStatusError ("encode_failed");
+      throw;
+    }
 #else
   (void)parts;
   (void)out_embedding;
-  span.SetStatusError ("EmbeddingGemma-2 runtime disabled");
+  span.SetStatusError ("runtime_disabled");
   throw std::runtime_error (
-      "EmbeddingGemma2Encoder requires -DCORTEXT_ENABLE_EMBEDDINGGEMMA2=ON");
+      "EmbeddingGemma2Encoder requires a native (non-Emscripten) build");
 #endif
 }
 

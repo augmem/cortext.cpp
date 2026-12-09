@@ -25,7 +25,9 @@
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -1077,5 +1079,164 @@ TEST_CASE ("ZCA whitening separates correlated background subspace where raw and
       {
         REQUIRE (emb_zca_on[i] == Catch::Approx (emb_zca_off[i]).margin (1e-6f));
       }
+  }
+}
+
+TEST_CASE ("Modality-agnostic env parsers reject malformed values fail-fast",
+           "[modality_agnostic][config][unit]")
+{
+  {
+    cortext::testing::ScopedEnvVar v ("CORTEXT_ANISOTROPY_BETA", "not_a_number");
+    REQUIRE_THROWS_AS (agnostic::AnisotropyProjectionBeta (),
+                       std::invalid_argument);
+  }
+  {
+    cortext::testing::ScopedEnvVar v ("CORTEXT_ANISOTROPY_BETA", "0.5abc");
+    REQUIRE_THROWS_AS (agnostic::AnisotropyProjectionBeta (),
+                       std::invalid_argument);
+  }
+  {
+    cortext::testing::ScopedEnvVar v ("CORTEXT_ANISOTROPY_BETA", "nan");
+    REQUIRE_THROWS_AS (agnostic::AnisotropyProjectionBeta (),
+                       std::invalid_argument);
+  }
+  {
+    cortext::testing::ScopedEnvVar v ("CORTEXT_ZCA_ENABLED", "maybe");
+    REQUIRE_THROWS_AS (agnostic::ZcaWhiteningEnabled (), std::invalid_argument);
+  }
+  {
+    cortext::testing::ScopedEnvVar v ("CORTEXT_ZCA_EPS", "inf");
+    REQUIRE_THROWS_AS (agnostic::ZcaEps0 (), std::invalid_argument);
+  }
+  {
+    cortext::testing::ScopedEnvVar v ("CORTEXT_ZCA_ADAPT_C", "bad");
+    REQUIRE_THROWS_AS (agnostic::ZcaAdaptC (), std::invalid_argument);
+  }
+  {
+    cortext::testing::ScopedEnvVar v ("CORTEXT_ZCA_POWER", "0.5xyz");
+    REQUIRE_THROWS_AS (agnostic::ZcaPower (), std::invalid_argument);
+  }
+}
+
+TEST_CASE ("ZCA whitening rejects invalid or degenerate inputs and clears stale state",
+           "[zca][modality_agnostic][unit]")
+{
+  namespace cache = cortext::operations::historical_surface_search_cache_internal;
+  namespace zca = cortext::operations::zca_whitening_internal;
+  constexpr int kDim = 16;
+
+  ProcessorContext p_ctx;
+  auto make_entry = [&] (long long id, const Eigen::VectorXf &vec) {
+    ProcessorContext::RetrievalSurfaceEntry entry;
+    entry.memory_id = id;
+    entry.embedding_id = id * 10;
+    entry.start_ts = id * 1000;
+    entry.kind = "LONG_TERM";
+    entry.source_id = "s";
+    entry.modality = "text";
+    entry.embedding = internal::SharedEmbedding (vec);
+    return entry;
+  };
+  for (int i = 1; i <= 24; ++i)
+    {
+      Eigen::VectorXf v = Eigen::VectorXf::Zero (kDim);
+      v[0] = 0.8f;
+      v[1 + (i % (kDim - 1))] = (i % 2 == 0 ? 0.45f : -0.45f);
+      v.normalize ();
+      p_ctx.UpsertRetrievalSurface (make_entry (i, v));
+    }
+
+  Eigen::VectorXf mu_hat;
+  REQUIRE (cache::TryUnitMean (p_ctx, kDim, mu_hat));
+  zca::Params valid_params;
+
+  // Build valid state first, verify strict symmetry (no Eigen aliasing UB).
+  auto st = zca::EnsureOperator (p_ctx, mu_hat, 0.70, valid_params);
+  REQUIRE (st != nullptr);
+  REQUIRE (st->valid);
+  REQUIRE ((st->W - st->W.transpose ()).norm () < 1e-5f);
+  REQUIRE (st->W.allFinite ());
+  REQUIRE (st->mu_r1.allFinite ());
+
+  auto rebuild_valid = [&] () {
+    auto ok = zca::EnsureOperator (p_ctx, mu_hat, 0.70, valid_params);
+    REQUIRE (ok != nullptr);
+    REQUIRE (p_ctx.zca_whitening_state != nullptr);
+  };
+
+  // NaN beta must fail and clear stale state.
+  REQUIRE (zca::EnsureOperator (p_ctx, mu_hat,
+                                std::numeric_limits<double>::quiet_NaN (),
+                                valid_params)
+           == nullptr);
+  REQUIRE (p_ctx.zca_whitening_state == nullptr);
+
+  // Invalid Params (eps0 <= 0, adapt_c < 0, power < 0, NaN) clear stale state.
+  rebuild_valid ();
+  {
+    zca::Params bad = valid_params;
+    bad.eps0 = 0.0;
+    REQUIRE (zca::EnsureOperator (p_ctx, mu_hat, 0.70, bad) == nullptr);
+    REQUIRE (p_ctx.zca_whitening_state == nullptr);
+  }
+  rebuild_valid ();
+  {
+    zca::Params bad = valid_params;
+    bad.adapt_c = -1.0;
+    REQUIRE (zca::EnsureOperator (p_ctx, mu_hat, 0.70, bad) == nullptr);
+    REQUIRE (p_ctx.zca_whitening_state == nullptr);
+  }
+  rebuild_valid ();
+  {
+    zca::Params bad = valid_params;
+    bad.power = -0.5;
+    REQUIRE (zca::EnsureOperator (p_ctx, mu_hat, 0.70, bad) == nullptr);
+    REQUIRE (p_ctx.zca_whitening_state == nullptr);
+  }
+  rebuild_valid ();
+  {
+    zca::Params bad = valid_params;
+    bad.eps0 = std::numeric_limits<double>::quiet_NaN ();
+    REQUIRE (zca::EnsureOperator (p_ctx, mu_hat, 0.70, bad) == nullptr);
+    REQUIRE (p_ctx.zca_whitening_state == nullptr);
+  }
+
+  // Non-unit mu_hat and non-finite mu_hat clear stale state.
+  rebuild_valid ();
+  {
+    Eigen::VectorXf scaled_mu = mu_hat * 2.5f;
+    REQUIRE (zca::EnsureOperator (p_ctx, scaled_mu, 0.70, valid_params)
+             == nullptr);
+    REQUIRE (p_ctx.zca_whitening_state == nullptr);
+  }
+  rebuild_valid ();
+  {
+    Eigen::VectorXf nan_mu = mu_hat;
+    nan_mu[0] = std::numeric_limits<float>::quiet_NaN ();
+    REQUIRE (zca::EnsureOperator (p_ctx, nan_mu, 0.70, valid_params)
+             == nullptr);
+    REQUIRE (p_ctx.zca_whitening_state == nullptr);
+  }
+
+  // Dimension mismatch clears stale state.
+  rebuild_valid ();
+  {
+    Eigen::VectorXf wrong_dim = Eigen::VectorXf::Zero (kDim + 4);
+    wrong_dim[0] = 1.0f;
+    REQUIRE (zca::EnsureOperator (p_ctx, wrong_dim, 0.70, valid_params)
+             == nullptr);
+    REQUIRE (p_ctx.zca_whitening_state == nullptr);
+  }
+
+  // Zero vectors and NaN vectors are rejected by UpsertRetrievalSurface.
+  {
+    ProcessorContext nan_ctx;
+    Eigen::VectorXf zero_v = Eigen::VectorXf::Zero (kDim);
+    nan_ctx.UpsertRetrievalSurface (make_entry (1, zero_v));
+    Eigen::VectorXf nan_v = Eigen::VectorXf::Zero (kDim);
+    nan_v[0] = std::numeric_limits<float>::quiet_NaN ();
+    nan_ctx.UpsertRetrievalSurface (make_entry (2, nan_v));
+    REQUIRE (nan_ctx.retrieval_surface_cache.empty ());
+    REQUIRE (nan_ctx.ltm_embedding_count == 0);
   }
 }

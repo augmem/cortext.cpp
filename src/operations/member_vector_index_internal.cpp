@@ -301,7 +301,13 @@ SearchCentered (const internal::MemberVectorIndex &index,
 
   // Over-fetch once via the quantized int8 scan so candidate rescoring covers
   // at least 128 candidates (or 2x requested limit) with O(1) cost in store size.
-  const std::size_t pool_limit = std::max<std::size_t> (limit * 2, 128);
+  const std::size_t doubled_limit
+      = (limit > std::numeric_limits<std::size_t>::max () / 2u)
+            ? std::numeric_limits<std::size_t>::max ()
+            : (limit * 2u);
+  const std::size_t pool_limit
+      = std::min (index.signal_ids.size (),
+                  std::max<std::size_t> (doubled_limit, 128u));
   const auto rows = SearchTopRows (index, q_unit, pool_limit);
   if (rows.empty ())
     return {};
@@ -329,9 +335,13 @@ SearchCentered (const internal::MemberVectorIndex &index,
       const double num = dot_qv - beta_d * dot_muv * q_dot_mu;
       const double denom_sq = norm_sq - beta_quad * dot_muv * dot_muv;
       const double centered
-          = (denom_sq > 1e-12) ? (num / std::sqrt (denom_sq)) : 0.0;
+          = (std::isfinite (denom_sq) && denom_sq > 1e-12
+             && std::isfinite (num))
+                ? (num / std::sqrt (denom_sq))
+                : 0.0;
       rescored.emplace_back (index.signal_ids[row],
-                             static_cast<float> (centered));
+                             static_cast<float> (
+                                 std::isfinite (centered) ? centered : 0.0));
     }
   std::stable_sort (rescored.begin (), rescored.end (),
                     [] (const auto &a, const auto &b) {
@@ -355,8 +365,9 @@ SearchZca (const internal::MemberVectorIndex &index,
 
   // Stage 1: fast quantized int8 scan with exact adjoint q_ann (at least 64
   // candidates, strictly bounded O(1) in store size for Stage-2 GEMM).
-  const std::size_t pool_limit
-      = std::max<std::size_t> (limit, zca_whitening_internal::kStage1MinCandidates);
+  const std::size_t pool_limit = std::min (
+      index.signal_ids.size (),
+      std::max<std::size_t> (limit, zca_whitening_internal::kStage1MinCandidates));
   const auto rows = SearchTopRows (index, zca.q_ann, pool_limit);
   if (rows.empty ())
     return {};

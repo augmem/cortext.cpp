@@ -22,6 +22,9 @@ enum class EncodeRole
 };
 
 /// @brief One segment of an interleaved multimodal input sequence.
+///
+/// Pointer fields (`image_data`, `audio_pcm`) are non-owning views borrowed
+/// only for the duration of the EncodeParts() call.
 struct ModalityPart
 {
   enum class Kind
@@ -33,12 +36,12 @@ struct ModalityPart
 
   Kind kind = Kind::Text;
   std::string text;                         ///< UTF-8 text when kind == Text
-  const std::uint8_t *image_data = nullptr; ///< Raw row-major pixels when kind == Image
-  int width = 0;                            ///< Image width in pixels
-  int height = 0;                           ///< Image height in pixels
+  const std::uint8_t *image_data = nullptr; ///< Borrowed row-major pixels when kind == Image (must outlive EncodeParts call)
+  int width = 0;                            ///< Image width in pixels (> 0)
+  int height = 0;                           ///< Image height in pixels (> 0)
   int channels = 0;                         ///< Image channel count (1, 3, or 4)
-  const float *audio_pcm = nullptr;         ///< 16 kHz mono float32 PCM when kind == Audio
-  std::size_t audio_samples = 0;            ///< Number of PCM samples
+  const float *audio_pcm = nullptr;         ///< Borrowed 16 kHz mono float32 PCM when kind == Audio (must outlive EncodeParts call)
+  std::size_t audio_samples = 0;            ///< Number of PCM samples (> 0)
 };
 
 /// @brief Interface for tri-modal encoding generation.
@@ -81,13 +84,12 @@ public:
   }
 
   /// @brief Encodes audio PCM samples into an embedding vector.
-  /// @param pcm Pointer to PCM float32 samples (must be non-null).
-  /// @param num_samples Number of PCM samples.
+  /// @param pcm Borrowed pointer to 16 kHz mono float32 PCM samples (must be non-null).
+  /// @param num_samples Number of PCM samples (must be > 0).
   /// @param out_embedding Output embedding vector (cleared and resized by implementation).
   ///
-  /// Throws std::runtime_error on encoding failure (e.g., unsupported sample rate).
-  /// Expected format is encoder-specific; audio-capable encoders generally use
-  /// mono float32 PCM.
+  /// Throws std::invalid_argument on invalid caller inputs (null pointer or
+  /// zero samples) and std::runtime_error on backend encoding failures.
   virtual void EncodeAudio (const float *pcm, std::size_t num_samples,
                             std::vector<float> &out_embedding)
       = 0;
@@ -102,13 +104,14 @@ public:
   }
 
   /// @brief Encodes image data into an embedding vector.
-  /// @param data Pointer to raw image pixels (must be non-null).
+  /// @param data Borrowed pointer to raw image pixels (must be non-null).
   /// @param width Image width in pixels (must be > 0).
   /// @param height Image height in pixels (must be > 0).
-  /// @param channels Number of color channels (3 for RGB, 4 for RGBA).
+  /// @param channels Number of color channels (1 for grayscale, 3 for RGB, 4 for RGBA).
   /// @param out_embedding Output embedding vector (cleared and resized by implementation).
   ///
-  /// Throws std::runtime_error on encoding failure (e.g., invalid dimensions).
+  /// Throws std::invalid_argument on invalid caller inputs (null pointer, bad
+  /// dimensions or channels) and std::runtime_error on backend encoding failures.
   /// Image data is expected in row-major order: height × width × channels.
   virtual void EncodeImage (const std::uint8_t *data, int width, int height,
                             int channels, std::vector<float> &out_embedding)
@@ -153,6 +156,8 @@ public:
             EncodeAudio (part.audio_pcm, part.audio_samples, out_embedding,
                          role);
             return;
+          default:
+            throw std::invalid_argument ("EncodeParts: unknown ModalityPart::Kind");
           }
       }
     throw std::runtime_error (

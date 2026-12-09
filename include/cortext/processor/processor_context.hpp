@@ -442,7 +442,8 @@ struct ProcessorContext
         return;
       }
     entry.embedding_norm = entry.embedding.Norm ();
-    if (entry.embedding_norm <= 1e-9f)
+    if (!std::isfinite (entry.embedding_norm) || entry.embedding_norm <= 1e-9f
+        || !entry.embedding.View ().allFinite ())
       {
         return;
       }
@@ -648,12 +649,17 @@ struct ProcessorContext
   AddLtmEmbeddingToMean (const RetrievalSurfaceEntry &entry)
   {
     if (entry.kind != "LONG_TERM" || entry.embedding.size () <= 0
-        || entry.embedding_norm <= 1e-9f)
+        || !std::isfinite (entry.embedding_norm) || entry.embedding_norm <= 1e-9f
+        || !entry.embedding.View ().allFinite ())
       {
         return;
       }
     const Eigen::VectorXf unit
         = entry.embedding.View () / entry.embedding_norm;
+    if (!unit.allFinite ())
+      {
+        return;
+      }
     if (ltm_embedding_count == 0
         || ltm_embedding_sum.size () != unit.size ())
       {
@@ -669,7 +675,8 @@ struct ProcessorContext
   RemoveLtmEmbeddingFromMean (const RetrievalSurfaceEntry &entry)
   {
     if (entry.kind != "LONG_TERM" || entry.embedding.size () <= 0
-        || entry.embedding_norm <= 1e-9f || ltm_embedding_count == 0)
+        || !std::isfinite (entry.embedding_norm) || entry.embedding_norm <= 1e-9f
+        || !entry.embedding.View ().allFinite () || ltm_embedding_count == 0)
       {
         return;
       }

@@ -25,22 +25,22 @@ struct AffectCentroids
   Eigen::VectorXf violation_low;     ///< Low violation centroid
 
   /// @brief Compute valence score in [-1, 1].
-  /// @param emb Input embedding (256-dim, L2-normalized)
+  /// @param emb Input embedding (active MRL dimensionality, L2-normalized)
   /// @return Valence score: 1 = positive, -1 = negative, 0 = neutral
   float ComputeValence (const Eigen::VectorXf &emb) const;
 
   /// @brief Compute arousal score in [0, 1].
-  /// @param emb Input embedding (256-dim, L2-normalized)
+  /// @param emb Input embedding (active MRL dimensionality, L2-normalized)
   /// @return Arousal score: 1 = high arousal, 0 = low arousal
   float ComputeArousal (const Eigen::VectorXf &emb) const;
 
   /// @brief Compute goal alignment score in [0, 1].
-  /// @param emb Input embedding (256-dim, L2-normalized)
+  /// @param emb Input embedding (active MRL dimensionality, L2-normalized)
   /// @return Goal alignment: 1 = aligned, 0 = unaligned
   float ComputeGoalAlignment (const Eigen::VectorXf &emb) const;
 
   /// @brief Compute violation score in [0, 1].
-  /// @param emb Input embedding (256-dim, L2-normalized)
+  /// @param emb Input embedding (active MRL dimensionality, L2-normalized)
   /// @return Violation score: 1 = high violation, 0 = low violation
   float ComputeViolation (const Eigen::VectorXf &emb) const;
 };
@@ -48,26 +48,26 @@ struct AffectCentroids
 /// @brief Emotion centroids for classification and scoring.
 ///
 /// Supports multiple emotion labels (anger, joy, fear, sadness, etc.) with
-/// 256-dimensional L2-normalized centroids.
+/// L2-normalized centroids in the active MRL embedding dimensionality.
 struct EmotionCentroids
 {
   /// Map from emotion label to centroid vector
   std::unordered_map<std::string, Eigen::VectorXf> centroids;
 
   /// @brief Classify emotion by finding nearest centroid.
-  /// @param emb Input embedding (256-dim, L2-normalized)
+  /// @param emb Input embedding (active MRL dimensionality, L2-normalized)
   /// @return Emotion label with highest cosine similarity
   std::string ClassifyEmotion (const Eigen::VectorXf &emb) const;
 
   /// @brief Get similarity score for a specific emotion.
-  /// @param emb Input embedding (256-dim, L2-normalized)
+  /// @param emb Input embedding (active MRL dimensionality, L2-normalized)
   /// @param emotion Emotion label (e.g., "anger", "joy")
   /// @return Cosine similarity in [0, 1], or 0.0 if emotion not found
   float GetEmotionScore (const Eigen::VectorXf &emb,
                          const std::string &emotion) const;
 
   /// @brief Get all emotion scores sorted by similarity.
-  /// @param emb Input embedding (256-dim, L2-normalized)
+  /// @param emb Input embedding (active MRL dimensionality, L2-normalized)
   /// @return Vector of (emotion, score) pairs, sorted descending by score
   std::vector<std::pair<std::string, float> >
   GetTopEmotions (const Eigen::VectorXf &emb, std::size_t top_k = 5) const;

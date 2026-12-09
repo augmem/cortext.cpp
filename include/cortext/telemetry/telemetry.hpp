@@ -107,6 +107,10 @@ private:
 /// @brief Adds delta to a named counter with no attributes.
 void AddCounter (std::string_view name, std::uint64_t delta);
 
+/// @brief Adds delta to a named counter with low-cardinality attributes.
+void AddCounter (std::string_view name, std::uint64_t delta,
+                 std::initializer_list<Attribute> attrs);
+
 /// @brief Records a value into a named histogram with no attributes.
 void RecordHistogram (std::string_view name, double value);
 

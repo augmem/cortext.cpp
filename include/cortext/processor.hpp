@@ -116,6 +116,17 @@ public:
 
     // Per-operation timings (ms) for this signal
     std::unordered_map<std::string, double> operation_ms;
+
+    // Active query-time anisotropy projection (Rank-1 / ZCA) used during
+    // retrieval, passed explicitly to downstream hydration/evidence fitting
+    // without relying on thread-local diagnostic trace state.
+    struct AnisotropyProjection
+    {
+      std::vector<float> mu_hat;
+      float beta = 0.0f;
+      std::shared_ptr<const internal::ZcaWhiteningState> zca_state;
+    };
+    AnisotropyProjection anisotropy_projection;
   };
 
   /// @brief Processes a single signal by executing the instruction set.

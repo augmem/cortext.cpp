@@ -1450,6 +1450,7 @@ AssembleOutputFields (const OperationContext &op_context,
   out.stored_embedding_id = op_context.GetStoredEmbeddingId ();
   out.stored_memory_id = op_context.GetStoredMemoryId ();
   out.stored_signal_id = op_context.GetStoredSignalId ();
+  out.anisotropy_projection = op_context.GetQueryAnisotropyProjection ();
 }
 
 void

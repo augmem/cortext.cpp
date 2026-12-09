@@ -77,7 +77,7 @@ CountActiveMembers (const internal::MemberVectorIndex *members, int dim)
   std::size_t active = 0;
   for (std::size_t r = 0; r < rows; ++r)
     {
-      if (members->scales[r] > 0.0f)
+      if (std::isfinite (members->scales[r]) && members->scales[r] > 0.0f)
         {
           ++active;
         }
@@ -145,8 +145,17 @@ EnsureOperator (ProcessorContext &p_ctx, const Eigen::VectorXf &mu_hat,
       *rebuilt = false;
     }
   const int dim = static_cast<int> (mu_hat.size ());
-  if (dim <= 0 || beta <= 0.0 || p_ctx.retrieval_surface_cache.empty ())
+  const bool valid_params
+      = std::isfinite (params.eps0) && params.eps0 > 0.0
+        && std::isfinite (params.adapt_c) && params.adapt_c >= 0.0
+        && std::isfinite (params.power) && params.power >= 0.0;
+  const bool valid_mu
+      = dim > 0 && mu_hat.allFinite ()
+        && std::fabs (mu_hat.norm () - 1.0f) <= 1e-3f;
+  if (!valid_mu || !std::isfinite (beta) || beta <= 0.0 || !valid_params
+      || p_ctx.retrieval_surface_cache.empty ())
     {
+      p_ctx.ClearZcaWhiteningState ();
       return nullptr;
     }
   const double clamped_beta = std::clamp (beta, 0.0, 1.0);
@@ -180,6 +189,7 @@ EnsureOperator (ProcessorContext &p_ctx, const Eigen::VectorXf &mu_hat,
     {
       const auto &entry = p_ctx.retrieval_surface_cache[i];
       if (entry.kind == "LONG_TERM" && entry.embedding.size () == dim
+          && std::isfinite (entry.embedding_norm)
           && entry.embedding_norm > 1e-9f)
         {
           ltm_indices.push_back (i);
@@ -196,7 +206,7 @@ EnsureOperator (ProcessorContext &p_ctx, const Eigen::VectorXf &mu_hat,
       member_rows.reserve (rows);
       for (std::size_t r = 0; r < rows; ++r)
         {
-          if (members->scales[r] > 0.0f)
+          if (std::isfinite (members->scales[r]) && members->scales[r] > 0.0f)
             {
               member_rows.push_back (r);
             }
@@ -218,7 +228,12 @@ EnsureOperator (ProcessorContext &p_ctx, const Eigen::VectorXf &mu_hat,
   auto load_sample_r1 = [&] (std::size_t k, Eigen::VectorXd &raw_buf,
                              Eigen::VectorXd &y_out) -> bool {
     const std::size_t pos
-        = (n_total <= kMaxSamples) ? k : ((k * n_total) / n_select);
+        = (n_total <= kMaxSamples)
+              ? k
+              : static_cast<std::size_t> (
+                    (static_cast<std::uint64_t> (k)
+                     * static_cast<std::uint64_t> (n_total))
+                    / static_cast<std::uint64_t> (n_select));
     if (pos < m_count)
       {
         const auto &entry = p_ctx.retrieval_surface_cache[ltm_indices[pos]];
@@ -284,7 +299,16 @@ EnsureOperator (ProcessorContext &p_ctx, const Eigen::VectorXf &mu_hat,
     }
   cov /= static_cast<double> (n_used);
   cov = cov.selfadjointView<Eigen::Lower> ();
-  cov = 0.5 * (cov + cov.transpose ());
+  cov = (0.5 * (cov + cov.transpose ())).eval ();
+
+  if (!cov.allFinite ())
+    {
+      p_ctx.ClearZcaWhiteningState ();
+      telemetry::AddCounter (
+          "cortext.retrieval.zca.rebuild_failed", 1,
+          { telemetry::Attribute::String ("reason", "non_finite_matrix") });
+      return nullptr;
+    }
 
   const double trace_c = std::max (cov.trace (), 1e-9);
   const double eps_eff
@@ -292,12 +316,20 @@ EnsureOperator (ProcessorContext &p_ctx, const Eigen::VectorXf &mu_hat,
         * (params.eps0 + params.adapt_c / static_cast<double> (n_total));
   if (!std::isfinite (eps_eff) || eps_eff <= 0.0)
     {
+      p_ctx.ClearZcaWhiteningState ();
+      telemetry::AddCounter (
+          "cortext.retrieval.zca.rebuild_failed", 1,
+          { telemetry::Attribute::String ("reason", "non_finite_eps") });
       return nullptr;
     }
 
   Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> solver (cov);
   if (solver.info () != Eigen::Success)
     {
+      p_ctx.ClearZcaWhiteningState ();
+      telemetry::AddCounter (
+          "cortext.retrieval.zca.rebuild_failed", 1,
+          { telemetry::Attribute::String ("reason", "eigensolver_failed") });
       return nullptr;
     }
   const Eigen::VectorXd evals = solver.eigenvalues ().cwiseMax (0.0);
@@ -306,7 +338,7 @@ EnsureOperator (ProcessorContext &p_ctx, const Eigen::VectorXf &mu_hat,
   const Eigen::MatrixXd &evecs = solver.eigenvectors ();
   Eigen::MatrixXd w_d (dim, dim);
   w_d.noalias () = (evecs * inv_p.asDiagonal ()) * evecs.transpose ();
-  w_d = 0.5 * (w_d + w_d.transpose ());
+  w_d = (0.5 * (w_d + w_d.transpose ())).eval ();
 
   auto next = std::make_shared<internal::ZcaWhiteningState> ();
   next->dim = dim;
@@ -321,6 +353,14 @@ EnsureOperator (ProcessorContext &p_ctx, const Eigen::VectorXf &mu_hat,
   next->mu_hat_at_build = mu_hat;
   next->mu_r1 = mu_r1_d.cast<float> ();
   next->W = w_d.cast<float> ();
+  if (!next->W.allFinite () || !next->mu_r1.allFinite ())
+    {
+      p_ctx.ClearZcaWhiteningState ();
+      telemetry::AddCounter (
+          "cortext.retrieval.zca.rebuild_failed", 1,
+          { telemetry::Attribute::String ("reason", "non_finite_matrix") });
+      return nullptr;
+    }
   next->valid = true;
 
   p_ctx.zca_whitening_state = next;
@@ -446,8 +486,12 @@ ScoreColumns (const QueryProjection &query, Eigen::MatrixXf &raw_cols,
         {
           continue;
         }
-      out_scores[static_cast<std::size_t> (j)]
+      const double score
           = static_cast<double> (query.q_w.dot (u.col (j)) / u_norm);
+      if (std::isfinite (score))
+        {
+          out_scores[static_cast<std::size_t> (j)] = score;
+        }
     }
 }
 
@@ -472,7 +516,8 @@ ScoreSingle (const QueryProjection &query, const Eigen::VectorXf &target)
     {
       return 0.0;
     }
-  return static_cast<double> (query.q_w.dot (u) / u_norm);
+  const double score = static_cast<double> (query.q_w.dot (u) / u_norm);
+  return std::isfinite (score) ? score : 0.0;
 }
 
 } // namespace cortext::operations::zca_whitening_internal

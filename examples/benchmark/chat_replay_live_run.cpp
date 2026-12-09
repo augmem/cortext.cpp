@@ -1541,9 +1541,9 @@ std::vector<float>
 RetrievalEmbeddingViewForBenchmark (const std::vector<float> &encoded)
 {
   std::vector<float> out = encoded;
-  if (out.size () > 256)
+  if (out.size () > 512)
     {
-      out.resize (256);
+      out.resize (512);
       NormalizeFloatVector (out);
     }
   return out;
@@ -1567,11 +1567,13 @@ BuildVectorRagPacket (cortext::Store &store,
   if (query_embedding.empty ())
     return packet;
 
+  const std::size_t vec_dim = query_embedding.size ();
   store.Execute ("DROP TABLE IF EXISTS temp.rag_signal_embeddings");
   store.Execute (
       "CREATE VIRTUAL TABLE temp.rag_signal_embeddings USING vec0("
-      "signal_id INTEGER PRIMARY KEY, embedding float[256], "
-      "+source_id TEXT, +timestamp INTEGER)");
+      "signal_id INTEGER PRIMARY KEY, embedding float["
+      + std::to_string (vec_dim)
+      + "], +source_id TEXT, +timestamp INTEGER)");
   auto prior_rows = store.Execute (
       "SELECT s.signal_id, s.source_id, s.timestamp, e.embedding "
       "FROM signals s "
@@ -1588,7 +1590,7 @@ BuildVectorRagPacket (cortext::Store &store,
       if (it_embedding == row.end () || !it_embedding->second.has_value ())
         continue;
       const auto embedding = cortext::store::BlobFromAny (it_embedding->second);
-      if (embedding.empty ())
+      if (embedding.size () != vec_dim * sizeof (float))
         continue;
       store.Execute (
           "INSERT INTO temp.rag_signal_embeddings("

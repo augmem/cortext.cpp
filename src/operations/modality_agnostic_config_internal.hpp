@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <optional>
+#include <stdexcept>
 #include <string>
 
 namespace cortext::operations::modality_agnostic_internal
@@ -55,7 +56,8 @@ ParseEnvBool (const char *name)
     {
       return false;
     }
-  return std::nullopt;
+  throw std::invalid_argument (
+      std::string ("Invalid boolean value for ") + name + ": '" + *val + "'");
 }
 
 inline std::optional<double>
@@ -70,7 +72,9 @@ ParseEnvDouble (const char *name)
   const double parsed = std::strtod (val, &end);
   if (end == val || !std::isfinite (parsed))
     {
-      return std::nullopt;
+      throw std::invalid_argument (
+          std::string ("Invalid numeric value for ") + name + ": '" + val
+          + "'");
     }
   while (*end != '\0' && std::isspace (static_cast<unsigned char> (*end)))
     {
@@ -78,7 +82,9 @@ ParseEnvDouble (const char *name)
     }
   if (*end != '\0')
     {
-      return std::nullopt;
+      throw std::invalid_argument (
+          std::string ("Invalid numeric value for ") + name + ": '" + val
+          + "'");
     }
   return parsed;
 }

@@ -4,12 +4,15 @@
 #include <catch2/catch_test_macros.hpp>
 #include <cortext/cortext.hpp>
 #include <cortext/data/centroids.hpp>
+#include <cortext/models/embedding_model_pin.hpp>
 #include <cortext/models/embeddinggemma2_encoder.hpp>
 #include <cortext/store/schema.hpp>
 #include <cortext/store/sqlite_store.hpp>
 #include <cortext/store/utils.hpp>
 #include "../src/operations/standing_memory_internal.hpp"
 
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstdint>
@@ -22,6 +25,35 @@ using namespace cortext;
 
 namespace
 {
+
+std::filesystem::path
+MakeUniqueTempDir (const std::string &prefix)
+{
+  static std::atomic<std::uint64_t> counter{ 0 };
+  const auto ticks = std::chrono::steady_clock::now ().time_since_epoch ().count ();
+  const auto id = counter.fetch_add (1, std::memory_order_relaxed);
+  const auto dir = std::filesystem::temp_directory_path ()
+                   / (prefix + "_" + std::to_string (ticks) + "_"
+                      + std::to_string (id));
+  std::filesystem::create_directories (dir);
+  return dir;
+}
+
+struct ScopedTempDir
+{
+  std::filesystem::path path;
+  explicit ScopedTempDir (const std::string &prefix)
+      : path (MakeUniqueTempDir (prefix))
+  {
+  }
+  ~ScopedTempDir ()
+  {
+    std::error_code ec;
+    std::filesystem::remove_all (path, ec);
+  }
+  ScopedTempDir (const ScopedTempDir &) = delete;
+  ScopedTempDir &operator= (const ScopedTempDir &) = delete;
+};
 
 #if defined(CORTEXT_ENABLE_EMBEDDINGGEMMA2)
 float
@@ -83,10 +115,8 @@ TEST_CASE ("EmbeddingGemma2 prompt formatting enforces official asymmetric contr
 TEST_CASE ("EmbeddingGemma2Config parses env vars and auto-detects sibling mmproj",
            "[gemma2][unit]")
 {
-  const auto tmp_dir = std::filesystem::temp_directory_path ()
-                       / "cortext_gemma2_cfg_test";
-  std::filesystem::remove_all (tmp_dir);
-  std::filesystem::create_directories (tmp_dir);
+  ScopedTempDir tmp ("cortext_gemma2_cfg_test");
+  const auto &tmp_dir = tmp.path;
 
   const auto fake_model = tmp_dir / "embeddinggemma-2-Q8_0.gguf";
   const auto fake_mmproj = tmp_dir / "mmproj-embeddinggemma-2-Q8_0.gguf";
@@ -152,8 +182,91 @@ TEST_CASE ("EmbeddingGemma2Config parses env vars and auto-detects sibling mmpro
     REQUIRE (cfg.output_dim == 256);
     REQUIRE (cfg.image_max_tokens == 0);
   }
+}
 
-  std::filesystem::remove_all (tmp_dir);
+TEST_CASE ("EmbeddingGemma2Config::FromEnvironment rejects invalid dims, bounds, and log levels",
+           "[config][unit]")
+{
+  ScopedTempDir tmp ("cortext_gemma2_env_neg");
+  const auto fake_model = tmp.path / "embeddinggemma-2-Q8_0.gguf";
+  {
+    std::ofstream (fake_model) << "stub";
+  }
+
+  cortext::testing::ScopedEnvVar m ("CORTEXT_GEMMA2_MODEL_PATH",
+                                    fake_model.string ());
+  cortext::testing::ScopedEnvVar mp ("CORTEXT_GEMMA2_MMPROJ_PATH");
+
+  {
+    cortext::testing::ScopedEnvVar dim ("CORTEXT_EMBEDDING_DIM", "300");
+    REQUIRE_THROWS_AS (EmbeddingGemma2Config::FromEnvironment (),
+                       std::invalid_argument);
+  }
+  {
+    cortext::testing::ScopedEnvVar dim ("CORTEXT_EMBEDDING_DIM", "0");
+    REQUIRE_THROWS_AS (EmbeddingGemma2Config::FromEnvironment (),
+                       std::invalid_argument);
+  }
+  {
+    cortext::testing::ScopedEnvVar ngl ("CORTEXT_GEMMA2_GPU_LAYERS", "-1");
+    REQUIRE_THROWS_AS (EmbeddingGemma2Config::FromEnvironment (),
+                       std::invalid_argument);
+  }
+  {
+    cortext::testing::ScopedEnvVar thr ("CORTEXT_GEMMA2_THREADS", "0");
+    REQUIRE_THROWS_AS (EmbeddingGemma2Config::FromEnvironment (),
+                       std::invalid_argument);
+  }
+  {
+    cortext::testing::ScopedEnvVar imax ("CORTEXT_GEMMA2_IMAGE_MAX_TOKENS",
+                                         "-1");
+    REQUIRE_THROWS_AS (EmbeddingGemma2Config::FromEnvironment (),
+                       std::invalid_argument);
+  }
+  {
+    cortext::testing::ScopedEnvVar imax ("CORTEXT_GEMMA2_IMAGE_MAX_TOKENS",
+                                         "99999");
+    REQUIRE_THROWS_AS (EmbeddingGemma2Config::FromEnvironment (),
+                       std::invalid_argument);
+  }
+  {
+    cortext::testing::ScopedEnvVar ll ("CORTEXT_GGML_LOG_LEVEL", "verbose");
+    REQUIRE_THROWS_AS (EmbeddingGemma2Config::FromEnvironment (),
+                       std::invalid_argument);
+  }
+  {
+    cortext::testing::ScopedEnvVar ll ("CORTEXT_GGML_LOG_LEVEL", "warn");
+    REQUIRE_NOTHROW (EmbeddingGemma2Config::FromEnvironment ());
+  }
+}
+
+TEST_CASE ("ComputeEmbeddingModelPin distinguishes prompt mode and mmproj fingerprint",
+           "[schema][unit]")
+{
+  ScopedTempDir tmp ("cortext_pin_test");
+  const auto model_file = tmp.path / "model.gguf";
+  const auto mmproj_a = tmp.path / "mmproj_a.gguf";
+  const auto mmproj_b = tmp.path / "mmproj_b.gguf";
+  {
+    std::ofstream (model_file) << "model-bytes";
+    std::ofstream (mmproj_a) << "mmproj-a";
+    std::ofstream (mmproj_b) << "mmproj-b";
+  }
+
+  const auto pin_asym_none = cortext::models::ComputeEmbeddingModelPin (
+      "EmbeddingGemma-2", model_file, 512, "asymmetric", {});
+  const auto pin_raw_none = cortext::models::ComputeEmbeddingModelPin (
+      "EmbeddingGemma-2", model_file, 512, "raw", {});
+  const auto pin_asym_a = cortext::models::ComputeEmbeddingModelPin (
+      "EmbeddingGemma-2", model_file, 512, "asymmetric", mmproj_a);
+  const auto pin_asym_b = cortext::models::ComputeEmbeddingModelPin (
+      "EmbeddingGemma-2", model_file, 512, "asymmetric", mmproj_b);
+
+  REQUIRE (pin_asym_none.find (":pm=asymmetric:mmproj=none") != std::string::npos);
+  REQUIRE (pin_raw_none.find (":pm=raw:mmproj=none") != std::string::npos);
+  REQUIRE (pin_asym_none != pin_raw_none);
+  REQUIRE (pin_asym_none != pin_asym_a);
+  REQUIRE (pin_asym_a != pin_asym_b);
 }
 
 TEST_CASE ("ApplyMigrations creates dynamic vec0 tables for arbitrary dimensions",
@@ -199,6 +312,18 @@ TEST_CASE ("ApplyMigrations creates dynamic vec0 tables for arbitrary dimensions
     }
 }
 
+TEST_CASE ("ApplyMigrations rejects embedding_dim mismatch on existing vec0 store even when empty",
+           "[schema][unit]")
+{
+  auto store = SQLiteStore::Create (":memory:");
+  cortext::store::ApplyMigrations (*store, 256);
+  // Table has 0 rows; re-opening with 512d must still throw std::runtime_error.
+  REQUIRE_THROWS_AS (cortext::store::ApplyMigrations (*store, 512),
+                     std::runtime_error);
+  // Re-opening with matching 256d succeeds idempotently.
+  REQUIRE_NOTHROW (cortext::store::ApplyMigrations (*store, 256));
+}
+
 TEST_CASE ("Centroids safely handle embeddings whose dimension differs from 512",
            "[centroids][gemma2][unit]")
 {
@@ -225,13 +350,9 @@ TEST_CASE ("EmbeddingGemma2Encoder native inference, MRL, lazy mmproj, and "
            "end-to-end 768d Cortext roundtrip",
            "[.][gemma2][integration]")
 {
-  const char *env_model = std::getenv ("CORTEXT_GEMMA2_MODEL_PATH");
-  const std::filesystem::path model_path
-      = (env_model != nullptr && *env_model != '\0')
-            ? std::filesystem::path (env_model)
-            : std::filesystem::path (
-                  "/Volumes/Build/cortext/gemma2-ab/models/"
-                  "embeddinggemma-2-Q8_0.gguf");
+  const auto resolved_model = ResolveEmbeddingGemma2ModelPath ();
+  REQUIRE (resolved_model.has_value ());
+  const std::filesystem::path model_path = *resolved_model;
   REQUIRE (std::filesystem::exists (model_path));
 
   EmbeddingGemma2Config cfg;
@@ -319,6 +440,43 @@ TEST_CASE ("EmbeddingGemma2Encoder native inference, MRL, lazy mmproj, and "
   enc768.EncodeParts (parts, mm_emb, EncodeRole::Document);
   REQUIRE (mm_emb.size () == 768);
   REQUIRE (L2Norm (mm_emb) == Catch::Approx (1.0f).margin (1e-4f));
+
+  // Literal `<__media__>` in user text must NEVER be treated as a media marker.
+  {
+    std::vector<ModalityPart> adversarial_parts;
+    ModalityPart p_adv_txt;
+    p_adv_txt.kind = ModalityPart::Kind::Text;
+    p_adv_txt.text = "User literal marker <__media__> and <start_of_image> text ";
+    adversarial_parts.push_back (p_adv_txt);
+    adversarial_parts.push_back (p_img);
+    std::vector<float> adv_emb;
+    REQUIRE_NOTHROW (
+        enc768.EncodeParts (adversarial_parts, adv_emb, EncodeRole::Document));
+    REQUIRE (adv_emb.size () == 768);
+    REQUIRE (L2Norm (adv_emb) == Catch::Approx (1.0f).margin (1e-4f));
+  }
+
+  // Hostile image dimensions/channels and unknown ModalityPart::Kind must fail fast.
+  {
+    std::vector<float> bad_out;
+    std::vector<std::uint8_t> dummy (64, 0);
+    REQUIRE_THROWS_AS (
+        enc768.EncodeImage (dummy.data (), 4, 4, 2, bad_out),
+        std::invalid_argument);
+    REQUIRE_THROWS_AS (
+        enc768.EncodeImage (dummy.data (), 4, 4, 5, bad_out),
+        std::invalid_argument);
+    REQUIRE_THROWS_AS (
+        enc768.EncodeImage (dummy.data (), 20000, 20000, 3, bad_out),
+        std::invalid_argument);
+    REQUIRE_THROWS_AS (
+        enc768.EncodeImage (dummy.data (), 100000, 100000, 3, bad_out),
+        std::invalid_argument);
+    ModalityPart bad_part;
+    bad_part.kind = static_cast<ModalityPart::Kind> (99);
+    REQUIRE_THROWS_AS (enc768.EncodeParts ({ bad_part }, bad_out),
+                       std::invalid_argument);
+  }
 
   // MRL 256d truncation matches normalized first 256 dims of 768d.
   EmbeddingGemma2Config cfg256 = cfg;
@@ -444,6 +602,34 @@ TEST_CASE ("EmbeddingGemma2Encoder native inference, MRL, lazy mmproj, and "
     const auto pin
         = std::any_cast<std::string> (pin_rows[0].at ("fingerprint"));
     REQUIRE (pin.find (":dim512") != std::string::npos);
+    REQUIRE (pin.find (":pm=asymmetric:") != std::string::npos);
+
+    // Hostile image inputs are rejected cleanly at the Cortext facade boundary.
+    std::vector<std::uint8_t> dummy_img (64, 0);
+    REQUIRE_THROWS_AS (
+        engine->ProcessImage (dummy_img.data (), 4, 4, 2, "src/bad"),
+        std::invalid_argument);
+    REQUIRE_THROWS_AS (
+        engine->ProcessImage (dummy_img.data (), 4, 4, 5, "src/bad"),
+        std::invalid_argument);
+    REQUIRE_THROWS_AS (
+        engine->ProcessImage (dummy_img.data (), 20000, 20000, 3, "src/bad"),
+        std::invalid_argument);
+
+    // Swapping CORTEXT_GEMMA2_PROMPT_MODE against an existing pinned store fails loudly.
+    {
+      cortext::testing::ScopedEnvVar pm_var ("CORTEXT_GEMMA2_PROMPT_MODE",
+                                             "raw");
+      REQUIRE_THROWS_AS (Cortext::Create (ctx_cfg, store), std::runtime_error);
+    }
+
+    // Negative/malformed CORTEXT_BLOB_CACHE_BYTES is rejected fail-fast.
+    {
+      cortext::testing::ScopedEnvVar bc_var ("CORTEXT_BLOB_CACHE_BYTES", "-1");
+      auto fresh_store = std::shared_ptr<Store> (SQLiteStore::Create (":memory:"));
+      REQUIRE_THROWS_AS (Cortext::Create (ctx_cfg, fresh_store),
+                         std::invalid_argument);
+    }
   }
 
   // End-to-end Cortext explicit 768d override ingest + ephemeral retrieval.
@@ -488,13 +674,9 @@ TEST_CASE ("EmbeddingGemma2 modality-agnostic end-to-end: unified centroids, "
            "FTS5 bypass, and embedding standing directives on text & audio",
            "[.][gemma2][modality_agnostic][integration]")
 {
-  const char *env_model = std::getenv ("CORTEXT_GEMMA2_MODEL_PATH");
-  const std::filesystem::path model_path
-      = (env_model != nullptr && *env_model != '\0')
-            ? std::filesystem::path (env_model)
-            : std::filesystem::path (
-                  "/Volumes/Build/cortext/gemma2-ab/models/"
-                  "embeddinggemma-2-Q8_0.gguf");
+  const auto resolved_model = ResolveEmbeddingGemma2ModelPath ();
+  REQUIRE (resolved_model.has_value ());
+  const std::filesystem::path model_path = *resolved_model;
   REQUIRE (std::filesystem::exists (model_path));
 
   // 1. Unified Gemma-2 affect & emotion centroids work across 256d, 512d, 768d.
@@ -569,9 +751,8 @@ TEST_CASE ("EmbeddingGemma2 modality-agnostic end-to-end: unified centroids, "
     REQUIRE (fts_tables.empty ());
 
     // Real spoken audio directive vs non-directive test when macOS say + ffmpeg exist.
-    const auto tmp_dir = std::filesystem::temp_directory_path ()
-                         / "cortext_gemma2_audio_standing_test";
-    std::filesystem::create_directories (tmp_dir);
+    ScopedTempDir tmp_audio ("cortext_gemma2_audio_standing_test");
+    const auto &tmp_dir = tmp_audio.path;
     auto synth_pcm = [&] (const std::string &name,
                           const std::string &utterance) -> std::vector<float> {
       const auto aiff_path = tmp_dir / (name + ".aiff");
@@ -635,7 +816,6 @@ TEST_CASE ("EmbeddingGemma2 modality-agnostic end-to-end: unified centroids, "
         REQUIRE (aud_ang.output.valence < 0.3);
         REQUIRE (aud_joy.output.valence > aud_ang.output.valence);
       }
-    std::filesystem::remove_all (tmp_dir);
 
     // Ephemeral query retrieves standing directive via pure dense/ZCA cosine.
     const auto q = engine->ProcessText (
