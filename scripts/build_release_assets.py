@@ -38,6 +38,7 @@ Examples:
       --import-native macos-aarch64=/path/to/libcortext.dylib \
       --model-dir models/embeddinggemma-2-GGUF
 """
+
 from __future__ import annotations
 
 import argparse
@@ -64,7 +65,7 @@ MAX_MANIFEST_BYTES = 4 * 1024 * 1024
 SCHEMA_NATIVE = "augmem.cortext.native.v2"
 SCHEMA_RELEASE = "augmem.cortext.release_assets.v2"
 BUILD_SYSTEM = "cmake"
-VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$")
+VERSION_RE = re.compile(r"\A[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?\Z")
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,22 +79,34 @@ class PlatformSpec:
 
 PLATFORMS: dict[str, PlatformSpec] = {
     "linux-x86_64": PlatformSpec(
-        "linux-x86_64", "libcortext.so", ("libcortext.so",)
+        package_tag="linux-x86_64",
+        artifact_name="libcortext.so",
+        search_names=("libcortext.so",),
     ),
     "linux-aarch64": PlatformSpec(
-        "linux-aarch64", "libcortext.so", ("libcortext.so",)
+        package_tag="linux-aarch64",
+        artifact_name="libcortext.so",
+        search_names=("libcortext.so",),
     ),
     "macos-aarch64": PlatformSpec(
-        "macos-aarch64", "libcortext.dylib", ("libcortext.dylib",)
+        package_tag="macos-aarch64",
+        artifact_name="libcortext.dylib",
+        search_names=("libcortext.dylib",),
     ),
     "macos-x86_64": PlatformSpec(
-        "macos-x86_64", "libcortext.dylib", ("libcortext.dylib",)
+        package_tag="macos-x86_64",
+        artifact_name="libcortext.dylib",
+        search_names=("libcortext.dylib",),
     ),
     "windows-x86_64": PlatformSpec(
-        "windows-x86_64", "cortext.dll", ("cortext.dll", "libcortext.dll")
+        package_tag="windows-x86_64",
+        artifact_name="cortext.dll",
+        search_names=("cortext.dll", "libcortext.dll"),
     ),
     "windows-aarch64": PlatformSpec(
-        "windows-aarch64", "cortext.dll", ("cortext.dll", "libcortext.dll")
+        package_tag="windows-aarch64",
+        artifact_name="cortext.dll",
+        search_names=("cortext.dll", "libcortext.dll"),
     ),
 }
 
@@ -192,9 +205,7 @@ def detect_version(explicit: str | None) -> str:
     cmake = REPO_ROOT / "CMakeLists.txt"
     if cmake.is_file():
         text = cmake.read_text(encoding="utf-8")
-        match = re.search(
-            r"project\s*\(\s*cortext[^)]*VERSION\s+([0-9.]+)", text, re.I | re.S
-        )
+        match = re.search(r"project\s*\(\s*cortext[^)]*VERSION\s+([0-9.]+)", text, re.I | re.S)
         if match:
             return validate_version(match.group(1))
     try:
@@ -261,9 +272,7 @@ def find_built_shared_library(
             if path.is_file():
                 candidates.append(path.resolve())
     if not candidates:
-        raise FileNotFoundError(
-            f"could not locate built {spec.artifact_name} under {build_dir}"
-        )
+        raise FileNotFoundError(f"could not locate built {spec.artifact_name} under {build_dir}")
     return candidates[0]
 
 
@@ -324,9 +333,7 @@ def build_host_native(
 def parse_import_spec(raw: str) -> tuple[str, Path]:
     """Parse and validate a `--import-native TAG=PATH` CLI argument."""
     if "=" not in raw:
-        raise ValueError(
-            f"invalid --import-native value {raw!r}; expected <platform-tag>=<path>"
-        )
+        raise ValueError(f"invalid --import-native value {raw!r}; expected <platform-tag>=<path>")
     tag, path_str = raw.split("=", 1)
     tag = tag.strip()
     if tag not in PLATFORMS:
@@ -537,12 +544,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--version",
         default=None,
-        help="Version string recorded in manifests and tarball name (default: detect from CMakeLists.txt).",
+        help=(
+            "Version string recorded in manifests and tarball name "
+            "(default: detect from CMakeLists.txt)."
+        ),
     )
     parser.add_argument(
         "--build-host",
         action="store_true",
-        help="Build the current host platform's shared library via CMake (default when no --import-native is given).",
+        help=(
+            "Build the current host platform's shared library via CMake "
+            "(default when no --import-native is given)."
+        ),
     )
     parser.add_argument(
         "--import-native",
@@ -576,7 +589,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--model-dir",
         type=Path,
         default=None,
-        help="Directory containing EmbeddingGemma-2 GGUFs (forwarded to scripts/shard_model.py --source-dir).",
+        help=(
+            "Directory containing EmbeddingGemma-2 GGUFs "
+            "(forwarded to scripts/shard_model.py --source-dir)."
+        ),
     )
     parser.add_argument(
         "--chunk-size",
@@ -619,9 +635,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"output={output}", file=sys.stderr, flush=True)
 
         if args.chunk_size <= 0:
-            raise ValueError(
-                f"--chunk-size must be a positive integer (got {args.chunk_size})"
-            )
+            raise ValueError(f"--chunk-size must be a positive integer (got {args.chunk_size})")
 
         if not args.skip_natives:
             native_map: dict[str, Path] = {}
@@ -661,9 +675,7 @@ def main(argv: list[str] | None = None) -> int:
                 model_dir=args.model_dir,
             )
         elif not (output / "models" / "manifest.json").is_file():
-            raise FileNotFoundError(
-                "--skip-models requires an existing models tree under --output"
-            )
+            raise FileNotFoundError("--skip-models requires an existing models tree under --output")
 
         write_top_manifest(output=output, version=version)
 
@@ -682,7 +694,13 @@ def main(argv: list[str] | None = None) -> int:
             print(f"wrote {sums}", file=sys.stderr, flush=True)
 
         print("release assets ready", file=sys.stderr, flush=True)
-    except (ValueError, FileNotFoundError, RuntimeError, OSError, subprocess.CalledProcessError) as exc:
+    except (
+        ValueError,
+        FileNotFoundError,
+        RuntimeError,
+        OSError,
+        subprocess.CalledProcessError,
+    ) as exc:
         print(f"error: {exc}", file=sys.stderr, flush=True)
         return 1
     return 0

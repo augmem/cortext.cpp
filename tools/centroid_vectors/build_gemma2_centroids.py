@@ -29,10 +29,14 @@ import os
 import subprocess
 import sys
 import tempfile
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+import numpy.typing as npt
+
+FloatArray = npt.NDArray[np.float32]
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_MODEL_PATH = REPO_ROOT / "models" / "embeddinggemma-2-GGUF" / "embeddinggemma-2-Q8_0.gguf"
@@ -408,15 +412,17 @@ EVAL_AFFECT: dict[str, list[str]] = {
 }
 
 
-def l2_normalize(v: np.ndarray) -> np.ndarray:
+def l2_normalize(v: FloatArray) -> FloatArray:
+    """Return an L2-normalized float32 copy of `v`, leaving degenerate vectors unscaled."""
     n = float(np.linalg.norm(v))
     if n <= 1e-12 or not math.isfinite(n):
-        return v.astype(np.float32)
-    return (v / n).astype(np.float32)
+        return np.asarray(v, dtype=np.float32)
+    return np.asarray(v / n, dtype=np.float32)
 
 
-def slice_norm(v: np.ndarray, dim: int) -> np.ndarray:
-    return l2_normalize(v[:dim].astype(np.float32))
+def slice_norm(*, v: FloatArray, dim: int) -> FloatArray:
+    """Slice the leading `dim` components of `v` and L2-normalize as float32."""
+    return l2_normalize(np.asarray(v[:dim], dtype=np.float32))
 
 
 def embed_texts(
@@ -426,7 +432,8 @@ def embed_texts(
     texts: list[str],
     prompt_mode: str,
     prefix: str = "",
-) -> np.ndarray:
+    base_env: Mapping[str, str] | None = None,
+) -> FloatArray:
     """Invoke `cortext_text_embedder` to encode `texts` into 768-d EmbeddingGemma-2 vectors."""
     with tempfile.TemporaryDirectory(prefix="gemma2_centroids_") as tmp:
         tmp_dir = Path(tmp)
@@ -436,7 +443,7 @@ def embed_texts(
             for t in texts:
                 line = (prefix + t).replace("\n", " ").strip()
                 f.write(line + "\n")
-        env = os.environ.copy()
+        env: dict[str, str] = dict(base_env) if base_env is not None else {}
         env["CORTEXT_ENCODER"] = "gemma2"
         env["CORTEXT_GEMMA2_MODEL_PATH"] = str(model_path)
         env["CORTEXT_EMBEDDING_DIM"] = "768"
@@ -452,7 +459,7 @@ def embed_texts(
             raise RuntimeError(
                 f"embedder exited with code {result.returncode}: {result.stderr.strip()}"
             )
-        rows = []
+        rows: list[FloatArray] = []
         with out_path.open("r", encoding="utf-8") as f:
             for line in f:
                 if not line.strip():
@@ -464,22 +471,22 @@ def embed_texts(
 
 
 def build_centroids(
-    train_emo_embs: dict[str, np.ndarray],
-    train_aff_embs: dict[str, np.ndarray],
+    train_emo_embs: dict[str, FloatArray],
+    train_aff_embs: dict[str, FloatArray],
     contrastive_emotions: bool,
-) -> dict[str, np.ndarray]:
+) -> dict[str, FloatArray]:
     """Compute centered/contrastive emotion and affect centroids from training embeddings."""
     # Global mean centering across the 6 emotions removes shared text template bias.
     all_emo = np.concatenate([train_emo_embs[e] for e in EMOTIONS], axis=0)
-    emo_global_mean = all_emo.mean(axis=0, dtype=np.float64).astype(np.float32)
+    emo_global_mean = np.asarray(all_emo.mean(axis=0, dtype=np.float64), dtype=np.float32)
 
-    centroids: dict[str, np.ndarray] = {}
+    centroids: dict[str, FloatArray] = {}
     centered = {e: train_emo_embs[e] - emo_global_mean for e in EMOTIONS}
     for e in EMOTIONS:
-        own = centered[e].mean(axis=0, dtype=np.float64).astype(np.float32)
+        own = np.asarray(centered[e].mean(axis=0, dtype=np.float64), dtype=np.float32)
         if contrastive_emotions:
             others = np.concatenate([centered[o] for o in EMOTIONS if o != e], axis=0)
-            other_mean = others.mean(axis=0, dtype=np.float64).astype(np.float32)
+            other_mean = np.asarray(others.mean(axis=0, dtype=np.float64), dtype=np.float32)
             centroids[e] = l2_normalize(own - other_mean)
         else:
             centroids[e] = l2_normalize(own)
@@ -523,10 +530,8 @@ def build_centroids(
         ),
     ]
     for pos_key, neg_key, pos_arr, neg_arr in pairs:
-        diff = pos_arr.mean(axis=0, dtype=np.float64) - neg_arr.mean(
-            axis=0, dtype=np.float64
-        )
-        pos_c = l2_normalize(diff.astype(np.float32))
+        diff = pos_arr.mean(axis=0, dtype=np.float64) - neg_arr.mean(axis=0, dtype=np.float64)
+        pos_c = l2_normalize(np.asarray(diff, dtype=np.float32))
         centroids[pos_key] = pos_c
         centroids[neg_key] = -pos_c
 
@@ -534,22 +539,22 @@ def build_centroids(
 
 
 def evaluate_centroids(
-    centroids: dict[str, np.ndarray],
-    eval_emo_embs: dict[str, np.ndarray],
-    eval_aff_embs: dict[str, np.ndarray],
+    centroids: dict[str, FloatArray],
+    eval_emo_embs: dict[str, FloatArray],
+    eval_aff_embs: dict[str, FloatArray],
     dims: tuple[int, ...] = (768, 512, 256, 128),
 ) -> dict[int, dict[str, float]]:
     """Evaluate centroid emotion accuracy and affect pole separation across MRL dims."""
     report: dict[int, dict[str, float]] = {}
     for d in dims:
-        c = {k: slice_norm(v, d) for k, v in centroids.items()}
+        c = {k: slice_norm(v=v, dim=d) for k, v in centroids.items()}
         # 6-way emotion classification accuracy + mean margin
         correct = 0
         total = 0
         margins: list[float] = []
         for label in EMOTIONS:
             for row in eval_emo_embs[label]:
-                emb = slice_norm(row, d)
+                emb = slice_norm(v=row, dim=d)
                 scores = {e: float(np.dot(emb, c[e])) for e in EMOTIONS}
                 pred = max(scores, key=scores.__getitem__)
                 if pred == label:
@@ -559,25 +564,65 @@ def evaluate_centroids(
                 margins.append(scores[label] - best_other)
 
         def pair_sep(
-            pos_k: str, neg_k: str, eval_pos: str, eval_neg: str
+            *,
+            dim: int,
+            sliced: dict[str, FloatArray],
+            pos_k: str,
+            neg_k: str,
+            eval_pos: str,
+            eval_neg: str,
         ) -> tuple[float, float, float]:
             pos_vals = [
-                float(np.dot(slice_norm(r, d), c[pos_k]) - np.dot(slice_norm(r, d), c[neg_k]))
+                float(
+                    np.dot(slice_norm(v=r, dim=dim), sliced[pos_k])
+                    - np.dot(slice_norm(v=r, dim=dim), sliced[neg_k])
+                )
                 for r in eval_aff_embs[eval_pos]
             ]
             neg_vals = [
-                float(np.dot(slice_norm(r, d), c[pos_k]) - np.dot(slice_norm(r, d), c[neg_k]))
+                float(
+                    np.dot(slice_norm(v=r, dim=dim), sliced[pos_k])
+                    - np.dot(slice_norm(v=r, dim=dim), sliced[neg_k])
+                )
                 for r in eval_aff_embs[eval_neg]
             ]
-            acc = (
-                sum(1 for x in pos_vals if x > 0) + sum(1 for x in neg_vals if x < 0)
-            ) / (len(pos_vals) + len(neg_vals))
+            acc = (sum(1 for x in pos_vals if x > 0) + sum(1 for x in neg_vals if x < 0)) / (
+                len(pos_vals) + len(neg_vals)
+            )
             return float(np.mean(pos_vals)), float(np.mean(neg_vals)), acc
 
-        val_p, val_n, val_acc = pair_sep("valence_positive", "valence_negative", "val_pos", "val_neg")
-        aro_p, aro_n, aro_acc = pair_sep("arousal_high", "arousal_low", "aro_high", "aro_low")
-        goal_p, goal_n, goal_acc = pair_sep("goal_aligned", "goal_unaligned", "goal_aligned", "goal_unaligned")
-        viol_p, viol_n, viol_acc = pair_sep("violation_high", "violation_low", "violation_high", "violation_low")
+        val_p, val_n, val_acc = pair_sep(
+            dim=d,
+            sliced=c,
+            pos_k="valence_positive",
+            neg_k="valence_negative",
+            eval_pos="val_pos",
+            eval_neg="val_neg",
+        )
+        aro_p, aro_n, aro_acc = pair_sep(
+            dim=d,
+            sliced=c,
+            pos_k="arousal_high",
+            neg_k="arousal_low",
+            eval_pos="aro_high",
+            eval_neg="aro_low",
+        )
+        goal_p, goal_n, goal_acc = pair_sep(
+            dim=d,
+            sliced=c,
+            pos_k="goal_aligned",
+            neg_k="goal_unaligned",
+            eval_pos="goal_aligned",
+            eval_neg="goal_unaligned",
+        )
+        viol_p, viol_n, viol_acc = pair_sep(
+            dim=d,
+            sliced=c,
+            pos_k="violation_high",
+            neg_k="violation_low",
+            eval_pos="violation_high",
+            eval_neg="violation_low",
+        )
 
         report[d] = {
             "emotion_acc": correct / max(1, total),
@@ -594,7 +639,8 @@ def evaluate_centroids(
     return report
 
 
-def format_floats(values: np.ndarray, per_line: int = 8) -> str:
+def format_floats(values: FloatArray, *, per_line: int = 8) -> str:
+    """Format a 1D float vector as indented C++ float literals wrapped at `per_line`."""
     flat = [float(x) for x in values.tolist()]
     chunks = []
     for i in range(0, len(flat), per_line):
@@ -603,7 +649,8 @@ def format_floats(values: np.ndarray, per_line: int = 8) -> str:
     return "\n".join(chunks)
 
 
-def render_cpp(centroids: dict[str, np.ndarray], prompt_desc: str) -> str:
+def render_cpp(*, centroids: dict[str, FloatArray], prompt_desc: str) -> str:
+    """Render baked C++ source containing the 768-d affect and emotion centroid arrays."""
     order = [
         ("kGemma2ValencePositive", "valence_positive"),
         ("kGemma2ValenceNegative", "valence_negative"),
@@ -680,10 +727,8 @@ def render_cpp(centroids: dict[str, np.ndarray], prompt_desc: str) -> str:
         "",
     ]
     for cname, key in order:
-        lines.append(
-            f"alignas(16) static const std::array<float, kGemma2CentroidDim> {cname} = {{"
-        )
-        lines.append(format_floats(centroids[key]))
+        lines.append(f"alignas(16) static const std::array<float, kGemma2CentroidDim> {cname} = {{")
+        lines.append(format_floats(values=centroids[key]))
         lines.append("};")
         lines.append("")
     lines.extend(
@@ -731,7 +776,7 @@ class CandidateResult:
 
     name: str
     score: float
-    centroids: dict[str, np.ndarray]
+    centroids: dict[str, FloatArray]
     report: dict[int, dict[str, float]]
 
 
@@ -775,13 +820,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--model",
         type=Path,
         default=DEFAULT_MODEL_PATH,
-        help="Path to `embeddinggemma-2-Q8_0.gguf` (default: models/embeddinggemma-2-GGUF/embeddinggemma-2-Q8_0.gguf).",
+        help=(
+            "Path to `embeddinggemma-2-Q8_0.gguf` "
+            "(default: models/embeddinggemma-2-GGUF/embeddinggemma-2-Q8_0.gguf)."
+        ),
     )
     parser.add_argument(
         "--out-cpp",
         type=Path,
         default=DEFAULT_OUT_CPP,
-        help="Destination C++ source file for baked centroids (default: src/data/gemma2_centroid_vectors.cpp).",
+        help=(
+            "Destination C++ source file for baked centroids "
+            "(default: src/data/gemma2_centroid_vectors.cpp)."
+        ),
     )
     return parser.parse_args(argv)
 
@@ -796,12 +847,14 @@ def main(argv: list[str] | None = None) -> int:
         file=sys.stderr,
         flush=True,
     )
+    base_env = os.environ
     eval_emo_embs = {
         e: embed_texts(
             embedder=args.embedder,
             model_path=args.model,
             texts=texts,
             prompt_mode="doc",
+            base_env=base_env,
         )
         for e, texts in EVAL_EMOTIONS.items()
     }
@@ -811,6 +864,7 @@ def main(argv: list[str] | None = None) -> int:
             model_path=args.model,
             texts=texts,
             prompt_mode="doc",
+            base_env=base_env,
         )
         for k, texts in EVAL_AFFECT.items()
     }
@@ -830,6 +884,7 @@ def main(argv: list[str] | None = None) -> int:
                 texts=texts,
                 prompt_mode=mode,
                 prefix=prefix,
+                base_env=base_env,
             )
             for e, texts in TRAIN_EMOTIONS.items()
         }
@@ -840,6 +895,7 @@ def main(argv: list[str] | None = None) -> int:
                 texts=texts,
                 prompt_mode=mode,
                 prefix=prefix,
+                base_env=base_env,
             )
             for k, texts in TRAIN_AFFECT_POLES.items()
         }
@@ -857,7 +913,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"\n=== Candidate: {name} (agg={agg:.4f}) ===", file=sys.stderr, flush=True)
         for d, m in report.items():
             print(
-                f"  dim={d:3d}: emo_acc={m['emotion_acc']:.3f} (margin={m['emotion_margin']:+.3f}) | "
+                f"  dim={d:3d}: emo_acc={m['emotion_acc']:.3f} "
+                f"(margin={m['emotion_margin']:+.3f}) | "
                 f"val={m['valence_acc']:.2f} (sep={m['valence_sep']:+.3f}) | "
                 f"aro={m['arousal_acc']:.2f} (sep={m['arousal_sep']:+.3f}) | "
                 f"goal={m['goal_acc']:.2f} (sep={m['goal_sep']:+.3f}) | "
@@ -865,9 +922,7 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
                 flush=True,
             )
-        evaluated.append(
-            CandidateResult(name=name, score=agg, centroids=centroids, report=report)
-        )
+        evaluated.append(CandidateResult(name=name, score=agg, centroids=centroids, report=report))
 
     best = select_best_candidate(evaluated)
     print(
@@ -875,7 +930,7 @@ def main(argv: list[str] | None = None) -> int:
         file=sys.stderr,
         flush=True,
     )
-    cpp = render_cpp(best.centroids, f"selected={best.name}")
+    cpp = render_cpp(centroids=best.centroids, prompt_desc=f"selected={best.name}")
     args.out_cpp.parent.mkdir(parents=True, exist_ok=True)
     args.out_cpp.write_text(cpp, encoding="utf-8")
     print(f"Wrote {args.out_cpp}", file=sys.stderr, flush=True)

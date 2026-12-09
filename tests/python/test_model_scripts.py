@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""Deterministic, hermetic unit tests for Cortext model and release scripts."""
+"""Deterministic, hermetic unit tests for Cortext model and release scripts.
+
+Run with `PYTHONPATH=scripts:tools/centroid_vectors python3 -m unittest discover -s tests/python`.
+"""
+
 from __future__ import annotations
 
 import hashlib
 import io
 import json
 import os
-import sys
 import tarfile
 import tempfile
 import unittest
@@ -14,14 +17,11 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-SCRIPTS_DIR = REPO_ROOT / "scripts"
-if str(SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPTS_DIR))
+import build_release_assets
+import download_model
+import shard_model
 
-import build_release_assets  # noqa: E402
-import download_model  # noqa: E402
-import shard_model  # noqa: E402
+REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def _deterministic_bytes(length: int, *, step: int, bias: int) -> bytes:
@@ -56,9 +56,14 @@ class _FakeOpener:
         self._response = response
         self.requests: list[urllib.request.Request] = []
 
-    def open(self, req: urllib.request.Request, timeout: int = 120) -> _ChunkedResponse:
+    def open(
+        self,
+        fullurl: urllib.request.Request,
+        *,
+        timeout: float | None = 120,
+    ) -> _ChunkedResponse:
         del timeout
-        self.requests.append(req)
+        self.requests.append(fullurl)
         return self._response
 
 
@@ -176,7 +181,7 @@ class DownloadModelTests(unittest.TestCase):
             role="text_backbone",
             required_for=("text",),
         )
-        # Stream delivers 60 + 60 = 120 bytes (> 100), followed by a 3rd chunk that must never be read.
+        # Stream delivers 60 + 60 = 120 bytes (> 100); 3rd chunk must never be read.
         response = _ChunkedResponse([b"a" * 60, b"b" * 60, b"c" * 60])
         opener = _FakeOpener(response)
 
@@ -190,11 +195,47 @@ class DownloadModelTests(unittest.TestCase):
                     force=True,
                     skip_verify=False,
                     token="tok_test",
-                    opener=opener,  # type: ignore[arg-type]
+                    opener=opener,
                 )
             # Aborted on chunk 2 before reading chunk 3 (EOF).
             self.assertEqual(response.reads, 2)
             self.assertEqual(list(dest_dir.iterdir()), [])
+
+    def test_source_repo_relpath_and_token_hardening(self) -> None:
+        for bad_repo in (
+            "./repo",
+            "../repo",
+            "org/.",
+            "org/..",
+            "org/repo\n",
+            "org/repo?x=1",
+            "org/repo#frag",
+        ):
+            with self.subTest(bad_repo=bad_repo):
+                self.assertIsNone(download_model.SOURCE_REPO_RE.fullmatch(bad_repo))
+        self.assertIsNotNone(
+            download_model.SOURCE_REPO_RE.fullmatch("ggml-org/embeddinggemma-2-GGUF")
+        )
+
+        for bad_rel in (
+            "sub/model.gguf?raw=1",
+            "sub/model.gguf#frag",
+            "sub/model.gguf\n",
+            "sub/model.gguf\r",
+            "sub/./model.gguf",
+            "sub/../model.gguf",
+        ):
+            with self.subTest(bad_rel=bad_rel):
+                with self.assertRaises(ValueError):
+                    download_model._validate_manifest_relpath(raw=bad_rel, field_name="filename")
+
+        for bad_token in ("tok\r\nX-Injected: 1", "tok\nnext", "tok\rnext"):
+            with self.subTest(bad_token=bad_token):
+                with self.assertRaises(ValueError):
+                    download_model.build_request(
+                        "https://huggingface.co/org/repo/resolve/main/a.gguf",
+                        token=bad_token,
+                    )
 
     def test_load_tracked_manifest_matches_models_manifest_json(self) -> None:
         manifest = download_model.load_manifest(REPO_ROOT / "models" / "manifest.json")
@@ -239,14 +280,10 @@ class ShardModelTests(unittest.TestCase):
                 dest_dir=reassembled,
             )
             self.assertEqual(len(outputs), 2)
-            self.assertEqual(
-                (reassembled / "embeddinggemma-2-GGUF" / "embeddinggemma-2-Q8_0.gguf").read_bytes(),
-                payload_a,
-            )
-            self.assertEqual(
-                (reassembled / "embeddinggemma-2-GGUF" / "mmproj-embeddinggemma-2-Q8_0.gguf").read_bytes(),
-                payload_b,
-            )
+            backbone_out = reassembled / "embeddinggemma-2-GGUF" / "embeddinggemma-2-Q8_0.gguf"
+            mmproj_out = reassembled / "embeddinggemma-2-GGUF" / "mmproj-embeddinggemma-2-Q8_0.gguf"
+            self.assertEqual(backbone_out.read_bytes(), payload_a)
+            self.assertEqual(mmproj_out.read_bytes(), payload_b)
 
     def test_untrusted_manifest_rejects_traversal_and_unsafe_paths(self) -> None:
         bad_paths = [
@@ -283,7 +320,9 @@ class ShardModelTests(unittest.TestCase):
                                     "sha256": chunk_sha,
                                     "chunks": [
                                         {
-                                            "filename": bad if field == "chunk" else "sub/chunks/part-000",
+                                            "filename": (
+                                                bad if field == "chunk" else "sub/chunks/part-000"
+                                            ),
                                             "size": len(chunk_bytes),
                                             "sha256": chunk_sha,
                                         }
@@ -313,10 +352,7 @@ class ShardModelTests(unittest.TestCase):
                 verify_expected=False,
             )
             chunk0 = (
-                sharded
-                / "embeddinggemma-2-GGUF"
-                / "chunks"
-                / "embeddinggemma-2-Q8_0.gguf.part-000"
+                sharded / "embeddinggemma-2-GGUF" / "chunks" / "embeddinggemma-2-Q8_0.gguf.part-000"
             )
             original = chunk0.read_bytes()
 
@@ -389,6 +425,95 @@ class ShardModelTests(unittest.TestCase):
             self.assertEqual(after, before)
             leftover_stage = [p for p in chunk_dir.iterdir() if ".stage-" in p.name]
             self.assertEqual(leftover_stage, [])
+
+    def test_detect_version_rejects_empty_explicit_version(self) -> None:
+        with self.assertRaises(ValueError):
+            shard_model.detect_version("")
+        with self.assertRaises(ValueError):
+            shard_model.detect_version("not-a-semver")
+        self.assertEqual(shard_model.detect_version("v3.0.0"), "3.0.0")
+
+    def test_load_manifest_rejects_duplicate_assets_and_chunk_size_mismatch(self) -> None:
+        chunk_bytes = b"chunkdata"
+        chunk_sha = hashlib.sha256(chunk_bytes).hexdigest()
+        with tempfile.TemporaryDirectory(prefix="cortext-shard-validate-") as tmp:
+            root = Path(tmp)
+
+            # Duplicate asset basename across different relative paths.
+            dup_payload = {
+                "schema": shard_model.SCHEMA,
+                "cortext_version": "3.0.0",
+                "model_family": "embeddinggemma-2",
+                "source_repo": "ggml-org/embeddinggemma-2-GGUF",
+                "license": "Apache-2.0",
+                "chunk_size_bytes": 1024,
+                "note": "test",
+                "assets": [
+                    {
+                        "filename": "sub/a/model.gguf",
+                        "role": "text_backbone",
+                        "required_for": ["text"],
+                        "size": len(chunk_bytes),
+                        "sha256": chunk_sha,
+                        "chunks": [
+                            {
+                                "filename": "sub/chunks/part-000",
+                                "size": len(chunk_bytes),
+                                "sha256": chunk_sha,
+                            }
+                        ],
+                    },
+                    {
+                        "filename": "sub/b/model.gguf",
+                        "role": "multimodal_projector",
+                        "required_for": ["image"],
+                        "size": len(chunk_bytes),
+                        "sha256": chunk_sha,
+                        "chunks": [
+                            {
+                                "filename": "sub/chunks/part-001",
+                                "size": len(chunk_bytes),
+                                "sha256": chunk_sha,
+                            }
+                        ],
+                    },
+                ],
+            }
+            dup_path = root / "dup.json"
+            dup_path.write_text(json.dumps(dup_payload), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                shard_model.load_manifest(dup_path)
+
+            # Mismatched sum(chunk.size) != asset.size.
+            mismatch_payload = {
+                "schema": shard_model.SCHEMA,
+                "cortext_version": "3.0.0",
+                "model_family": "embeddinggemma-2",
+                "source_repo": "ggml-org/embeddinggemma-2-GGUF",
+                "license": "Apache-2.0",
+                "chunk_size_bytes": 1024,
+                "note": "test",
+                "assets": [
+                    {
+                        "filename": "sub/model.gguf",
+                        "role": "text_backbone",
+                        "required_for": ["text"],
+                        "size": len(chunk_bytes) + 5,
+                        "sha256": chunk_sha,
+                        "chunks": [
+                            {
+                                "filename": "sub/chunks/part-000",
+                                "size": len(chunk_bytes),
+                                "sha256": chunk_sha,
+                            }
+                        ],
+                    }
+                ],
+            }
+            mismatch_path = root / "mismatch.json"
+            mismatch_path.write_text(json.dumps(mismatch_payload), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                shard_model.load_manifest(mismatch_path)
 
 
 class BuildReleaseAssetsTests(unittest.TestCase):

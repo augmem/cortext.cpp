@@ -20,6 +20,7 @@ Examples:
   python3 scripts/download_model.py --text-only
   python3 scripts/download_model.py --output-dir /path/to/models --force
 """
+
 from __future__ import annotations
 
 import argparse
@@ -34,7 +35,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Protocol
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_OUTPUT_DIR = REPO_ROOT / "models"
@@ -42,9 +43,21 @@ DEFAULT_MANIFEST_PATH = REPO_ROOT / "models" / "manifest.json"
 EXPECTED_SCHEMA = "augmem.cortext.models.v2"
 READ_CHUNK_BYTES = 1024 * 1024
 MAX_MANIFEST_BYTES = 4 * 1024 * 1024
-SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
-SOURCE_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+SHA256_HEX_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+SOURCE_REPO_RE = re.compile(r"\A(?!\.\.?/)[A-Za-z0-9._-]+/(?!\.\.?\Z)[A-Za-z0-9._-]+\Z")
+SAFE_SEGMENT_RE = re.compile(r"\A[A-Za-z0-9._-]+\Z")
 SENSITIVE_REDIRECT_HEADERS = frozenset({"authorization", "cookie"})
+
+
+class UrlOpener(Protocol):
+    """Structural protocol for URL openers compatible with `urllib.request.OpenerDirector`."""
+
+    def open(
+        self,
+        fullurl: urllib.request.Request,
+        *,
+        timeout: float | None = ...,
+    ) -> Any: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,7 +151,7 @@ def build_opener() -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(SecureHttpsRedirectHandler())
 
 
-def _require_positive_int(value: Any, *, field_name: str) -> int:
+def _require_positive_int(value: object, *, field_name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise ValueError(f"manifest field {field_name!r} must be a positive integer")
     return value
@@ -147,14 +160,14 @@ def _require_positive_int(value: Any, *, field_name: str) -> int:
 def _validate_manifest_relpath(raw: Any, *, field_name: str) -> PurePosixPath:
     if not isinstance(raw, str) or not raw.strip():
         raise ValueError(f"manifest field {field_name!r} must be a non-empty string")
-    if "\x00" in raw or "\\" in raw:
+    if "\x00" in raw or "\\" in raw or "\r" in raw or "\n" in raw:
         raise ValueError(f"manifest field {field_name!r} contains illegal path characters: {raw!r}")
+    for segment in raw.split("/"):
+        if segment in ("", ".", "..") or not SAFE_SEGMENT_RE.fullmatch(segment):
+            raise ValueError(f"manifest field {field_name!r} contains unsafe path segment: {raw!r}")
     posix = PurePosixPath(raw)
     if posix.is_absolute() or not posix.parts:
         raise ValueError(f"manifest field {field_name!r} must be a relative path: {raw!r}")
-    for part in posix.parts:
-        if part in ("", ".", "..") or ":" in part:
-            raise ValueError(f"manifest field {field_name!r} contains unsafe path segment: {raw!r}")
     return posix
 
 
@@ -167,9 +180,7 @@ def load_manifest(manifest_path: Path = DEFAULT_MANIFEST_PATH) -> DownloadManife
     with resolved.open("rb") as handle:
         raw_bytes = handle.read(MAX_MANIFEST_BYTES + 1)
     if len(raw_bytes) > MAX_MANIFEST_BYTES:
-        raise ValueError(
-            f"manifest exceeds maximum size of {MAX_MANIFEST_BYTES} bytes: {resolved}"
-        )
+        raise ValueError(f"manifest exceeds maximum size of {MAX_MANIFEST_BYTES} bytes: {resolved}")
 
     try:
         payload = json.loads(raw_bytes.decode("utf-8"))
@@ -181,12 +192,14 @@ def load_manifest(manifest_path: Path = DEFAULT_MANIFEST_PATH) -> DownloadManife
 
     schema = payload.get("schema")
     if schema != EXPECTED_SCHEMA:
-        raise ValueError(
-            f"unsupported manifest schema {schema!r} (expected {EXPECTED_SCHEMA!r})"
-        )
+        raise ValueError(f"unsupported manifest schema {schema!r} (expected {EXPECTED_SCHEMA!r})")
 
     source_repo = payload.get("source_repo")
-    if not isinstance(source_repo, str) or not SOURCE_REPO_RE.fullmatch(source_repo):
+    if (
+        not isinstance(source_repo, str)
+        or not SOURCE_REPO_RE.fullmatch(source_repo)
+        or any(segment in (".", "..") for segment in source_repo.split("/"))
+    ):
         raise ValueError(f"invalid manifest source_repo: {source_repo!r}")
 
     raw_assets = payload.get("assets")
@@ -201,7 +214,7 @@ def load_manifest(manifest_path: Path = DEFAULT_MANIFEST_PATH) -> DownloadManife
         if not isinstance(entry, dict):
             raise ValueError(f"manifest assets[{idx}] must be a JSON object")
         rel_posix = _validate_manifest_relpath(
-            entry.get("filename"),
+            raw=entry.get("filename"),
             field_name=f"assets[{idx}].filename",
         )
         if len(rel_posix.parts) != 2:
@@ -214,7 +227,7 @@ def load_manifest(manifest_path: Path = DEFAULT_MANIFEST_PATH) -> DownloadManife
             raise ValueError(f"duplicate asset filename in manifest: {basename!r}")
         seen_filenames.add(basename)
 
-        size = _require_positive_int(entry.get("size"), field_name=f"assets[{idx}].size")
+        size = _require_positive_int(value=entry.get("size"), field_name=f"assets[{idx}].size")
         sha256 = entry.get("sha256")
         if not isinstance(sha256, str) or not SHA256_HEX_RE.fullmatch(sha256):
             raise ValueError(f"invalid sha256 for assets[{idx}]: {sha256!r}")
@@ -290,8 +303,12 @@ def build_request(url: str, *, token: str | None = None) -> urllib.request.Reque
         url,
         headers={"User-Agent": "cortext-model-downloader/3.0"},
     )
-    if token and token.strip():
-        req.add_unredirected_header("Authorization", f"Bearer {token.strip()}")
+    if token is not None:
+        if "\r" in token or "\n" in token:
+            raise ValueError("auth token must not contain CR or LF characters")
+        cleaned = token.strip()
+        if cleaned:
+            req.add_unredirected_header("Authorization", f"Bearer {cleaned}")
     return req
 
 
@@ -303,7 +320,7 @@ def download_asset(
     force: bool,
     skip_verify: bool,
     token: str | None = None,
-    opener: urllib.request.OpenerDirector | None = None,
+    opener: UrlOpener | None = None,
 ) -> Path:
     """Download, verify, and atomically install `asset` under `dest_dir`."""
     dest_dir.mkdir(parents=True, exist_ok=True)
@@ -323,8 +340,8 @@ def download_asset(
         return dest
 
     url = f"{base_url.rstrip('/')}/{asset.filename}"
-    active_opener = opener if opener is not None else build_opener()
-    req = build_request(url, token=token)
+    active_opener: UrlOpener = opener if opener is not None else build_opener()
+    req = build_request(url=url, token=token)
     print(f"downloading {url} -> {dest}", file=sys.stderr, flush=True)
 
     tmp_path: Path | None = None
@@ -418,7 +435,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--output-dir",
         type=Path,
         default=DEFAULT_OUTPUT_DIR,
-        help="Base directory where the manifest model subdirectory will be written (default: models).",
+        help=(
+            "Base directory where the manifest model subdirectory will be written "
+            "(default: models)."
+        ),
     )
     parser.add_argument(
         "--text-only",
@@ -445,11 +465,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         manifest = load_manifest(args.manifest)
         dest_dir = args.output_dir.expanduser().resolve() / manifest.subdir_name
-        selected = [
-            asset
-            for asset in manifest.assets
-            if (asset.text_only or not args.text_only)
-        ]
+        selected = [asset for asset in manifest.assets if (asset.text_only or not args.text_only)]
         opener = build_opener()
         for asset in selected:
             download_asset(

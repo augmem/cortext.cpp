@@ -277,9 +277,9 @@ pub fn build(b: *std.Build) void {
     mod.addIncludePath(b.path("third_party/sqlite/src"));
     mod.addIncludePath(b.path("third_party/sqlite-objstore/include"));
     mod.addIncludePath(b.path("third_party/sqlite-objstore/third_party/blake3"));
-    mod.addIncludePath(eigen.path(""));
-    mod.addIncludePath(patched_hnswlib);
-    mod.addIncludePath(nlohmann_json.path("include"));
+    mod.addSystemIncludePath(eigen.path(""));
+    mod.addSystemIncludePath(patched_hnswlib);
+    mod.addSystemIncludePath(nlohmann_json.path("include"));
 
     const llama_inc = b.fmt("{s}/include", .{llama_cpp_prefix});
     const llama_lib_dir = b.fmt("{s}/lib", .{llama_cpp_prefix});
@@ -397,6 +397,7 @@ pub fn build(b: *std.Build) void {
         "-Wall",
         "-Wextra",
         "-Wpedantic",
+        "-Werror",
     };
     mod.addCSourceFiles(.{ .files = cortext_cpp_sources, .flags = cxx_flags });
     mod.addCSourceFiles(.{ .files = sqlite_c_sources, .flags = &.{"-w"} });

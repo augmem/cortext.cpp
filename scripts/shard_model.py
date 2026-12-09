@@ -18,8 +18,10 @@ Layout written under `--output` (default `dist/release-assets/models`):
 Examples:
   python3 scripts/shard_model.py --source-dir models/embeddinggemma-2-GGUF
   python3 scripts/shard_model.py --source-dir /path/to/models --manifest-only models/manifest.json
-  python3 scripts/shard_model.py --reassemble /tmp/models --manifest dist/release-assets/models/manifest.json
+  python3 scripts/shard_model.py --reassemble /tmp/models \
+    --manifest dist/release-assets/models/manifest.json
 """
+
 from __future__ import annotations
 
 import argparse
@@ -44,8 +46,9 @@ READ_BLOCK_BYTES = 1024 * 1024
 MAX_MANIFEST_BYTES = 4 * 1024 * 1024
 
 SCHEMA = "augmem.cortext.models.v2"
-SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
-VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$")
+SHA256_HEX_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+VERSION_RE = re.compile(r"\A[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?\Z")
+SAFE_SEGMENT_RE = re.compile(r"\A[A-Za-z0-9._-]+\Z")
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,7 +89,7 @@ class ModelManifest:
     assets: tuple[AssetSpec, ...]
 
 
-def _require_positive_int(value: Any, *, field_name: str) -> int:
+def _require_positive_int(value: object, *, field_name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise ValueError(f"manifest field {field_name!r} must be a positive integer")
     return value
@@ -108,16 +111,16 @@ def validate_safe_relpath(raw: Any, *, field_name: str) -> PurePosixPath:
     """Validate that `raw` is a clean relative POSIX path without traversal segments."""
     if not isinstance(raw, str) or not raw.strip():
         raise ValueError(f"unsafe empty path in {field_name!r}")
-    if "\x00" in raw or "\\" in raw:
+    if "\x00" in raw or "\\" in raw or "\r" in raw or "\n" in raw:
         raise ValueError(f"illegal path characters in {field_name!r}: {raw!r}")
     if raw.startswith("/") or Path(raw).is_absolute():
         raise ValueError(f"absolute path not permitted in {field_name!r}: {raw!r}")
+    for segment in raw.split("/"):
+        if segment in ("", ".", "..") or not SAFE_SEGMENT_RE.fullmatch(segment):
+            raise ValueError(f"unsafe path segment in {field_name!r}: {raw!r}")
     posix = PurePosixPath(raw)
     if posix.is_absolute() or not posix.parts:
         raise ValueError(f"invalid relative path in {field_name!r}: {raw!r}")
-    for part in posix.parts:
-        if part in ("", ".", "..") or ":" in part:
-            raise ValueError(f"unsafe path segment in {field_name!r}: {raw!r}")
     return posix
 
 
@@ -142,9 +145,7 @@ def load_manifest(manifest_path: Path) -> ModelManifest:
     with resolved.open("rb") as handle:
         raw_bytes = handle.read(MAX_MANIFEST_BYTES + 1)
     if len(raw_bytes) > MAX_MANIFEST_BYTES:
-        raise ValueError(
-            f"manifest exceeds maximum size of {MAX_MANIFEST_BYTES} bytes: {resolved}"
-        )
+        raise ValueError(f"manifest exceeds maximum size of {MAX_MANIFEST_BYTES} bytes: {resolved}")
 
     try:
         payload = json.loads(raw_bytes.decode("utf-8"))
@@ -156,24 +157,20 @@ def load_manifest(manifest_path: Path) -> ModelManifest:
 
     schema = payload.get("schema")
     if schema != SCHEMA:
-        raise ValueError(
-            f"unsupported manifest schema: {schema!r} (expected {SCHEMA!r})"
-        )
+        raise ValueError(f"unsupported manifest schema: {schema!r} (expected {SCHEMA!r})")
 
     cortext_version = _require_nonempty_str(
-        payload.get("cortext_version"), field_name="cortext_version"
+        value=payload.get("cortext_version"), field_name="cortext_version"
     )
     model_family = _require_nonempty_str(
-        payload.get("model_family"), field_name="model_family"
+        value=payload.get("model_family"), field_name="model_family"
     )
-    source_repo = _require_nonempty_str(
-        payload.get("source_repo"), field_name="source_repo"
-    )
-    license_id = _require_nonempty_str(payload.get("license"), field_name="license")
+    source_repo = _require_nonempty_str(value=payload.get("source_repo"), field_name="source_repo")
+    license_id = _require_nonempty_str(value=payload.get("license"), field_name="license")
     chunk_size_bytes = _require_positive_int(
-        payload.get("chunk_size_bytes"), field_name="chunk_size_bytes"
+        value=payload.get("chunk_size_bytes"), field_name="chunk_size_bytes"
     )
-    note = _require_nonempty_str(payload.get("note"), field_name="note")
+    note = _require_nonempty_str(value=payload.get("note"), field_name="note")
 
     raw_assets = payload.get("assets")
     if not isinstance(raw_assets, list) or not raw_assets:
@@ -181,24 +178,32 @@ def load_manifest(manifest_path: Path) -> ModelManifest:
 
     parsed_assets: list[AssetSpec] = []
     subdirs: set[str] = set()
+    seen_rel_filenames: set[str] = set()
+    seen_basenames: set[str] = set()
     for idx, raw_asset in enumerate(raw_assets):
         if not isinstance(raw_asset, dict):
             raise ValueError(f"manifest assets[{idx}] must be a JSON object")
 
         rel_posix = validate_safe_relpath(
-            raw_asset.get("filename"), field_name=f"assets[{idx}].filename"
+            raw=raw_asset.get("filename"), field_name=f"assets[{idx}].filename"
         )
         if len(rel_posix.parts) < 2:
             raise ValueError(
-                f"manifest assets[{idx}].filename must include subdir and basename: {str(rel_posix)!r}"
+                f"manifest assets[{idx}].filename must include subdir and basename: "
+                f"{str(rel_posix)!r}"
             )
+        rel_str = str(rel_posix)
         subdir = rel_posix.parts[0]
         basename = rel_posix.parts[-1]
+        if rel_str in seen_rel_filenames:
+            raise ValueError(f"duplicate asset filename in manifest: {rel_str!r}")
+        if basename in seen_basenames:
+            raise ValueError(f"duplicate asset basename in manifest: {basename!r}")
+        seen_rel_filenames.add(rel_str)
+        seen_basenames.add(basename)
         subdirs.add(subdir)
 
-        role = _require_nonempty_str(
-            raw_asset.get("role"), field_name=f"assets[{idx}].role"
-        )
+        role = _require_nonempty_str(value=raw_asset.get("role"), field_name=f"assets[{idx}].role")
         raw_required = raw_asset.get("required_for")
         if (
             not isinstance(raw_required, list)
@@ -208,43 +213,48 @@ def load_manifest(manifest_path: Path) -> ModelManifest:
             raise ValueError(f"invalid required_for for assets[{idx}]")
 
         asset_size = _require_positive_int(
-            raw_asset.get("size"), field_name=f"assets[{idx}].size"
+            value=raw_asset.get("size"), field_name=f"assets[{idx}].size"
         )
         asset_sha = _require_sha256(
-            raw_asset.get("sha256"), field_name=f"assets[{idx}].sha256"
+            value=raw_asset.get("sha256"), field_name=f"assets[{idx}].sha256"
         )
 
         raw_chunks = raw_asset.get("chunks")
         if not isinstance(raw_chunks, list) or not raw_chunks:
-            raise ValueError(f"asset {str(rel_posix)!r} has no chunks in {resolved}")
+            raise ValueError(f"asset {rel_str!r} has no chunks in {resolved}")
 
         parsed_chunks: list[ChunkSpec] = []
         for cidx, raw_chunk in enumerate(raw_chunks):
             if not isinstance(raw_chunk, dict):
-                raise ValueError(
-                    f"manifest assets[{idx}].chunks[{cidx}] must be a JSON object"
-                )
+                raise ValueError(f"manifest assets[{idx}].chunks[{cidx}] must be a JSON object")
             chunk_rel = validate_safe_relpath(
-                raw_chunk.get("filename"),
+                raw=raw_chunk.get("filename"),
                 field_name=f"assets[{idx}].chunks[{cidx}].filename",
             )
             chunk_size = _require_positive_int(
-                raw_chunk.get("size"),
+                value=raw_chunk.get("size"),
                 field_name=f"assets[{idx}].chunks[{cidx}].size",
             )
             chunk_sha = _require_sha256(
-                raw_chunk.get("sha256"),
+                value=raw_chunk.get("sha256"),
                 field_name=f"assets[{idx}].chunks[{cidx}].sha256",
             )
             parsed_chunks.append(
                 ChunkSpec(filename=str(chunk_rel), size=chunk_size, sha256=chunk_sha)
             )
 
+        chunk_size_sum = sum(chunk.size for chunk in parsed_chunks)
+        if chunk_size_sum != asset_size:
+            raise ValueError(
+                f"chunk size sum mismatch for {rel_str!r}: "
+                f"sum(chunks)={chunk_size_sum} != asset.size={asset_size}"
+            )
+
         parsed_assets.append(
             AssetSpec(
                 basename=basename,
                 subdir_name=subdir,
-                rel_filename=str(rel_posix),
+                rel_filename=rel_str,
                 role=role,
                 required_for=tuple(raw_required),
                 size=asset_size,
@@ -271,21 +281,26 @@ def load_manifest(manifest_path: Path) -> ModelManifest:
     )
 
 
+def validate_version(raw: str) -> str:
+    """Strip an optional leading `v` and strictly validate semver-like syntax."""
+    if not isinstance(raw, str) or not raw:
+        raise ValueError(f"invalid version string: {raw!r}")
+    version = raw[1:] if raw.startswith("v") else raw
+    if "/" in version or "\\" in version or ".." in version or not VERSION_RE.fullmatch(version):
+        raise ValueError(f"invalid version string: {raw!r}")
+    return version
+
+
 def detect_version(explicit: str | None) -> str:
     """Resolve the cortext version from CLI override, CMakeLists.txt, or git tags."""
-    if explicit:
-        version = explicit[1:] if explicit.startswith("v") else explicit
-        if ".." in version or not VERSION_RE.fullmatch(version):
-            raise ValueError(f"invalid version string: {explicit!r}")
-        return version
+    if explicit is not None:
+        return validate_version(explicit)
     cmake = REPO_ROOT / "CMakeLists.txt"
     if cmake.is_file():
         text = cmake.read_text(encoding="utf-8")
-        match = re.search(
-            r"project\s*\(\s*cortext[^)]*VERSION\s+([0-9.]+)", text, re.I | re.S
-        )
+        match = re.search(r"project\s*\(\s*cortext[^)]*VERSION\s+([0-9.]+)", text, re.I | re.S)
         if match:
-            return match.group(1)
+            return validate_version(match.group(1))
     try:
         out = subprocess.check_output(
             ["git", "describe", "--tags", "--abbrev=0"],
@@ -294,7 +309,7 @@ def detect_version(explicit: str | None) -> str:
             stderr=subprocess.DEVNULL,
         ).strip()
         if out:
-            return out[1:] if out.startswith("v") else out
+            return validate_version(out)
     except (subprocess.CalledProcessError, FileNotFoundError):
         pass
     return "0.0.0-dev"
@@ -350,9 +365,7 @@ def resolve_source_files(
     files = {spec.basename: final_dir / spec.basename for spec in manifest.assets}
     missing = [str(p) for p in files.values() if not p.is_file()]
     if missing:
-        raise FileNotFoundError(
-            f"required GGUF files missing after download: {', '.join(missing)}"
-        )
+        raise FileNotFoundError(f"required GGUF files missing after download: {', '.join(missing)}")
     return files
 
 
@@ -377,9 +390,7 @@ def stream_shard_asset(
     if output_root is not None:
         chunk_dir = output_root / spec.subdir_name / "chunks"
         chunk_dir.mkdir(parents=True, exist_ok=True)
-        stage_dir = Path(
-            tempfile.mkdtemp(prefix=f".{spec.basename}.stage-", dir=chunk_dir)
-        )
+        stage_dir = Path(tempfile.mkdtemp(prefix=f".{spec.basename}.stage-", dir=chunk_dir))
 
     whole_hash = hashlib.sha256()
     whole_size = 0
@@ -428,7 +439,11 @@ def stream_shard_asset(
                     if part_size == 0:
                         break
 
-                    if stage_dir is not None and staged_tmp_path is not None and chunk_dir is not None:
+                    if (
+                        stage_dir is not None
+                        and staged_tmp_path is not None
+                        and chunk_dir is not None
+                    ):
                         staged_final = stage_dir / part_name
                         os.replace(staged_tmp_path, staged_final)
                         keep_staged = True
@@ -568,7 +583,7 @@ def shard_models(
 
     manifest = load_manifest(tracked_manifest)
     source_files = resolve_source_files(
-        source_dir,
+        source_dir=source_dir,
         manifest=manifest,
         tracked_manifest_path=tracked_manifest,
     )
@@ -627,8 +642,8 @@ def reassemble_models(*, manifest_path: Path, dest_dir: Path) -> list[Path]:
 
     outputs: list[Path] = []
     for asset in manifest.assets:
-        rel_posix = validate_safe_relpath(asset.rel_filename, field_name="asset.filename")
-        dest_path = resolve_contained_path(dest_root, rel_posix, label="asset")
+        rel_posix = validate_safe_relpath(raw=asset.rel_filename, field_name="asset.filename")
+        dest_path = resolve_contained_path(root=dest_root, rel=rel_posix, label="asset")
         dest_path.parent.mkdir(parents=True, exist_ok=True)
 
         tmp_path: Path | None = None
@@ -647,10 +662,10 @@ def reassemble_models(*, manifest_path: Path, dest_dir: Path) -> list[Path]:
                 tmp_path = Path(out.name)
                 for chunk in asset.chunks:
                     chunk_rel = validate_safe_relpath(
-                        chunk.filename, field_name="chunk.filename"
+                        raw=chunk.filename, field_name="chunk.filename"
                     )
                     chunk_path = resolve_contained_path(
-                        manifest_root, chunk_rel, label="chunk"
+                        root=manifest_root, rel=chunk_rel, label="chunk"
                     )
                     if not chunk_path.is_file():
                         raise FileNotFoundError(f"missing chunk file: {chunk_path}")
@@ -672,7 +687,8 @@ def reassemble_models(*, manifest_path: Path, dest_dir: Path) -> list[Path]:
                                 )
                             if whole_size > asset.size:
                                 raise ValueError(
-                                    f"reassembled asset exceeds declared size for {asset.rel_filename}: "
+                                    f"reassembled asset exceeds declared size for "
+                                    f"{asset.rel_filename}: "
                                     f"read {whole_size} bytes > expected {asset.size} bytes"
                                 )
                             out.write(block)
@@ -738,19 +754,28 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--output",
         type=Path,
         default=DEFAULT_OUTPUT,
-        help="Destination models/ root for shards + manifest (default: dist/release-assets/models).",
+        help=(
+            "Destination models/ root for shards + manifest "
+            "(default: dist/release-assets/models)."
+        ),
     )
     parser.add_argument(
         "--manifest-only",
         type=Path,
         default=None,
-        help="Compute exact chunk and whole-file hashes and write ONLY this manifest JSON (no .part-* files).",
+        help=(
+            "Compute exact chunk and whole-file hashes and write ONLY this manifest JSON "
+            "(no .part-* files)."
+        ),
     )
     parser.add_argument(
         "--reassemble",
         type=Path,
         default=None,
-        help="Reassemble and verify all assets declared in --manifest into this destination directory.",
+        help=(
+            "Reassemble and verify all assets declared in --manifest into this "
+            "destination directory."
+        ),
     )
     parser.add_argument(
         "--manifest",
@@ -815,7 +840,13 @@ def main(argv: list[str] | None = None) -> int:
             verify_expected=not args.skip_verify,
             tracked_manifest=args.tracked_manifest,
         )
-    except (ValueError, FileNotFoundError, RuntimeError, OSError, subprocess.CalledProcessError) as exc:
+    except (
+        ValueError,
+        FileNotFoundError,
+        RuntimeError,
+        OSError,
+        subprocess.CalledProcessError,
+    ) as exc:
         print(f"error: {exc}", file=sys.stderr, flush=True)
         return 1
     return 0

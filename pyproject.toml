@@ -1,0 +1,41 @@
+[project]
+name = "cortext-tools"
+version = "3.0.0"
+description = "Model packaging, benchmark, and centroid tooling for cortext.cpp"
+requires-python = ">=3.10"
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+
+[tool.ruff.lint.isort]
+known-first-party = [
+    "build_gemma2_centroids",
+    "build_gemma2_standing_prototypes",
+    "build_release_assets",
+    "download_model",
+    "run_ltm_ranking_benchmark",
+    "shard_model",
+]
+
+[tool.mypy]
+python_version = "3.10"
+strict = true
+mypy_path = ["scripts", "tools/centroid_vectors"]
+explicit_package_bases = true
+files = [
+    "scripts/download_model.py",
+    "scripts/shard_model.py",
+    "scripts/build_release_assets.py",
+    "scripts/run_ltm_ranking_benchmark.py",
+    "tools/centroid_vectors/build_gemma2_centroids.py",
+    "tools/centroid_vectors/build_gemma2_standing_prototypes.py",
+    "tests/python",
+]
+
+[[tool.mypy.overrides]]
+module = ["jsonschema"]
+ignore_missing_imports = true

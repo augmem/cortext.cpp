@@ -30,16 +30,83 @@ import random
 import subprocess
 import sys
 import tempfile
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Protocol, TypeVar
 
 import numpy as np
+import numpy.typing as npt
+
+FloatArray = npt.NDArray[np.float32]
+IntArray = npt.NDArray[np.int32]
+_T = TypeVar("_T")
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_MODEL_PATH = REPO_ROOT / "models" / "embeddinggemma-2-GGUF" / "embeddinggemma-2-Q8_0.gguf"
 DEFAULT_OUT_CPP = REPO_ROOT / "src" / "operations" / "gemma2_standing_prototypes.cpp"
 MAX_OASST_LINES = 200_000
 MAX_OASST_BYTES = 128 * 1024 * 1024
+MAX_ROWS_LINES = 500_000
+MAX_ROWS_BYTES = 128 * 1024 * 1024
+MAX_BEAM_LINES = 50_000
+MAX_BEAM_BYTES = 32 * 1024 * 1024
+MAX_BEAM_ITEMS = 50_000
+MAX_STREAM_LINES = 50_000
+MAX_STREAM_BYTES = 128 * 1024 * 1024
+MAX_CHAT_LINES = 400
+MAX_CHAT_BYTES = 32 * 1024 * 1024
+
+
+class _BinaryLineReader(Protocol):
+    """Structural protocol for binary streams supporting bounded `readline(size)`."""
+
+    def readline(self, size: int = ...) -> bytes: ...
+
+
+def _iter_bounded_jsonl_lines(
+    *,
+    stream: _BinaryLineReader,
+    path: Path,
+    max_lines: int,
+    max_bytes: int,
+) -> Iterator[str]:
+    """Yield UTF-8 JSONL lines from `stream` enforcing strict line and byte caps."""
+    if max_lines < 0 or max_bytes < 0:
+        raise ValueError(
+            f"caps must be non-negative (got max_lines={max_lines}, max_bytes={max_bytes})"
+        )
+    bytes_read = 0
+    for _ in range(max_lines):
+        remaining = max_bytes - bytes_read
+        if remaining <= 0:
+            break
+        raw_line = stream.readline(remaining + 1)
+        if not raw_line:
+            break
+        if len(raw_line) > remaining:
+            raise ValueError(f"JSONL input exceeds maximum byte cap of {max_bytes} bytes: {path}")
+        bytes_read += len(raw_line)
+        yield raw_line.decode("utf-8")
+
+
+def _reservoir_insert(
+    *,
+    reservoir: list[_T],
+    item: _T,
+    limit: int,
+    seen: int,
+    rng: random.Random,
+) -> None:
+    """Insert `item` into bounded `reservoir` of capacity `limit` at 1-based `seen`."""
+    if limit <= 0:
+        return
+    if len(reservoir) < limit:
+        reservoir.append(item)
+    else:
+        slot = rng.randrange(seen)
+        if slot < limit:
+            reservoir[slot] = item
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,31 +124,40 @@ class PrototypeCandidateResult:
 
     name: str
     score: float
-    pos_proto: np.ndarray
-    neg_proto: np.ndarray
+    pos_proto: FloatArray
+    neg_proto: FloatArray
     thresholds: dict[int, float]
     dim_stats: dict[int, dict[str, float]]
 
 
-def l2_normalize(v: np.ndarray) -> np.ndarray:
+def l2_normalize(v: FloatArray) -> FloatArray:
+    """Return an L2-normalized float32 copy of `v`, leaving degenerate vectors unscaled."""
     n = float(np.linalg.norm(v))
     if n <= 1e-12 or not math.isfinite(n):
-        return v.astype(np.float32)
-    return (v / n).astype(np.float32)
+        return np.asarray(v, dtype=np.float32)
+    return np.asarray(v / n, dtype=np.float32)
 
 
-def slice_norm_rows(mat: np.ndarray, dim: int) -> np.ndarray:
-    sub = mat[:, :dim].astype(np.float32)
+def slice_norm_rows(*, mat: FloatArray, dim: int) -> FloatArray:
+    """Slice the leading `dim` columns of 2D `mat` and L2-normalize each row as float32."""
+    sub = np.asarray(mat[:, :dim], dtype=np.float32)
     norms = np.linalg.norm(sub, axis=1, keepdims=True)
-    norms = np.where(norms <= 1e-12, 1.0, norms)
-    return sub / norms
+    safe_norms = np.where(norms <= 1e-12, 1.0, norms)
+    return np.asarray(sub / safe_norms, dtype=np.float32)
 
 
-def slice_norm_vec(v: np.ndarray, dim: int) -> np.ndarray:
-    return l2_normalize(v[:dim].astype(np.float32))
+def slice_norm_vec(*, v: FloatArray, dim: int) -> FloatArray:
+    """Slice the leading `dim` entries of 1D `v` and L2-normalize as float32."""
+    return l2_normalize(np.asarray(v[:dim], dtype=np.float32))
 
 
-def embed_texts(*, embedder: Path, model_path: Path, texts: list[str]) -> np.ndarray:
+def embed_texts(
+    *,
+    embedder: Path,
+    model_path: Path,
+    texts: list[str],
+    base_env: Mapping[str, str] | None = None,
+) -> FloatArray:
     """Invoke `cortext_text_embedder` to encode `texts` into 768-d vectors."""
     with tempfile.TemporaryDirectory(prefix="gemma2_standing_") as tmp:
         tmp_dir = Path(tmp)
@@ -93,7 +169,7 @@ def embed_texts(*, embedder: Path, model_path: Path, texts: list[str]) -> np.nda
                 if not clean:
                     clean = " "
                 f.write(clean[:1200] + "\n")
-        env = os.environ.copy()
+        env: dict[str, str] = dict(base_env) if base_env is not None else {}
         env["CORTEXT_ENCODER"] = "gemma2"
         env["CORTEXT_GEMMA2_MODEL_PATH"] = str(model_path)
         env["CORTEXT_EMBEDDING_DIM"] = "768"
@@ -109,7 +185,7 @@ def embed_texts(*, embedder: Path, model_path: Path, texts: list[str]) -> np.nda
             raise RuntimeError(
                 f"embedder exited with code {result.returncode}: {result.stderr.strip()}"
             )
-        rows = []
+        rows: list[FloatArray] = []
         with out_path.open("r", encoding="utf-8") as f:
             for line in f:
                 if not line.strip():
@@ -127,15 +203,25 @@ def load_rows_splits(
     max_train_neg: int,
     max_test: int,
     seed: int,
+    max_lines: int = MAX_ROWS_LINES,
+    max_bytes: int = MAX_ROWS_BYTES,
 ) -> tuple[list[str], list[str], list[TestRow]]:
-    """Load language-balanced train splits and held-out test rows from `rows.jsonl`."""
+    """Load language-balanced train splits and held-out test rows via bounded reservoir sampling."""
     rng = random.Random(seed)
     train_pos_by_lang: dict[str, list[str]] = {}
+    train_pos_seen: dict[str, int] = {}
     train_neg_by_lang: dict[str, list[str]] = {}
+    train_neg_seen: dict[str, int] = {}
     test_rows: list[TestRow] = []
+    test_seen = 0
 
-    with rows_path.open("r", encoding="utf-8") as f:
-        for line in f:
+    with rows_path.open("rb") as f:
+        for line in _iter_bounded_jsonl_lines(
+            stream=f,
+            path=rows_path,
+            max_lines=max_lines,
+            max_bytes=max_bytes,
+        ):
             if not line.strip():
                 continue
             row = json.loads(line)
@@ -147,13 +233,38 @@ def load_rows_splits(
                 continue
             if split == "train":
                 if label == 1:
-                    train_pos_by_lang.setdefault(lang, []).append(text)
+                    seen_count = train_pos_seen.get(lang, 0) + 1
+                    train_pos_seen[lang] = seen_count
+                    _reservoir_insert(
+                        reservoir=train_pos_by_lang.setdefault(lang, []),
+                        item=text,
+                        limit=max_train_pos,
+                        seen=seen_count,
+                        rng=rng,
+                    )
                 else:
-                    train_neg_by_lang.setdefault(lang, []).append(text)
+                    seen_count = train_neg_seen.get(lang, 0) + 1
+                    train_neg_seen[lang] = seen_count
+                    _reservoir_insert(
+                        reservoir=train_neg_by_lang.setdefault(lang, []),
+                        item=text,
+                        limit=max_train_neg,
+                        seen=seen_count,
+                        rng=rng,
+                    )
             elif split == "test":
-                test_rows.append(TestRow(text=text, label=label, lang=lang))
+                test_seen += 1
+                _reservoir_insert(
+                    reservoir=test_rows,
+                    item=TestRow(text=text, label=label, lang=lang),
+                    limit=max_test,
+                    seen=test_seen,
+                    rng=rng,
+                )
 
-    def balanced_sample(by_lang: dict[str, list[str]], total: int) -> list[str]:
+    def balanced_sample(*, by_lang: dict[str, list[str]], total: int) -> list[str]:
+        if total <= 0:
+            return []
         langs = sorted(by_lang.keys())
         per_lang = max(1, total // max(1, len(langs)))
         out: list[str] = []
@@ -163,10 +274,10 @@ def load_rows_splits(
             out.extend(pool[:per_lang])
         return out
 
-    train_pos = balanced_sample(train_pos_by_lang, max_train_pos)
-    train_neg = balanced_sample(train_neg_by_lang, max_train_neg)
+    train_pos = balanced_sample(by_lang=train_pos_by_lang, total=max_train_pos)
+    train_neg = balanced_sample(by_lang=train_neg_by_lang, total=max_train_neg)
     rng.shuffle(test_rows)
-    return train_pos, train_neg, test_rows[:max_test]
+    return train_pos, train_neg, test_rows
 
 
 def load_oasst1_negatives(
@@ -183,14 +294,13 @@ def load_oasst1_negatives(
     rng = random.Random(seed + 17)
     reservoir: list[str] = []
     seen = 0
-    bytes_read = 0
-    with gzip.open(oasst_gz, "rt", encoding="utf-8") as f:
-        for line_idx, line in enumerate(f):
-            if line_idx >= max_lines:
-                break
-            bytes_read += len(line.encode("utf-8"))
-            if bytes_read > max_bytes:
-                break
+    with gzip.open(oasst_gz, "rb") as f:
+        for line in _iter_bounded_jsonl_lines(
+            stream=f,
+            path=oasst_gz,
+            max_lines=max_lines,
+            max_bytes=max_bytes,
+        ):
             if not line.strip():
                 continue
             row = json.loads(line)
@@ -214,29 +324,41 @@ def load_oasst1_negatives(
             ):
                 continue
             seen += 1
-            if len(reservoir) < count:
-                reservoir.append(text)
-            else:
-                slot = rng.randrange(seen)
-                if slot < count:
-                    reservoir[slot] = text
+            _reservoir_insert(
+                reservoir=reservoir,
+                item=text,
+                limit=count,
+                seen=seen,
+                rng=rng,
+            )
     return reservoir
 
 
 def load_chat_corpus_negatives(
-    repo_root: Path, *, count: int, seed: int
+    repo_root: Path,
+    *,
+    count: int,
+    seed: int,
+    max_lines: int = MAX_CHAT_LINES,
+    max_bytes: int = MAX_CHAT_BYTES,
 ) -> list[str]:
-    """Sample real conversational negatives from repo chat datasets."""
+    """Reservoir-sample real conversational negatives from repo chat datasets."""
+    if count <= 0:
+        return []
     rng = random.Random(seed + 29)
-    pool: list[str] = []
+    reservoir: list[str] = []
+    seen = 0
     for rel in ("data/topical_chat/train.jsonl", "data/personachat/train.jsonl"):
         p = repo_root / rel
         if not p.exists():
             continue
-        with p.open("r", encoding="utf-8") as f:
-            for i, line in enumerate(f):
-                if i >= 400:
-                    break
+        with p.open("rb") as f:
+            for line in _iter_bounded_jsonl_lines(
+                stream=f,
+                path=p,
+                max_lines=max_lines,
+                max_bytes=max_bytes,
+            ):
                 if not line.strip():
                     continue
                 item = json.loads(line)
@@ -244,17 +366,39 @@ def load_chat_corpus_negatives(
                 for turn in payload.get("content", []):
                     msg = str(turn.get("message", "")).strip()
                     if 12 <= len(msg) <= 480:
-                        pool.append(msg)
-    rng.shuffle(pool)
-    return pool[:count]
+                        seen += 1
+                        _reservoir_insert(
+                            reservoir=reservoir,
+                            item=msg,
+                            limit=count,
+                            seen=seen,
+                            rng=rng,
+                        )
+    rng.shuffle(reservoir)
+    return reservoir
 
 
-def load_beam_gold(beam_path: Path) -> tuple[list[str], list[str]]:
-    """Load BEAM gold instruction-following and preference-following utterances."""
+def load_beam_gold(
+    beam_path: Path,
+    *,
+    max_lines: int = MAX_BEAM_LINES,
+    max_bytes: int = MAX_BEAM_BYTES,
+    max_items: int = MAX_BEAM_ITEMS,
+    seed: int = 42,
+) -> tuple[list[str], list[str]]:
+    """Load BEAM gold instruction/preference utterances with bounded caps."""
+    rng = random.Random(seed + 23)
     instr: list[str] = []
     pref: list[str] = []
-    with beam_path.open("r", encoding="utf-8") as f:
-        for line in f:
+    instr_seen = 0
+    pref_seen = 0
+    with beam_path.open("rb") as f:
+        for line in _iter_bounded_jsonl_lines(
+            stream=f,
+            path=beam_path,
+            max_lines=max_lines,
+            max_bytes=max_bytes,
+        ):
             if not line.strip():
                 continue
             row = json.loads(line)
@@ -263,19 +407,47 @@ def load_beam_gold(beam_path: Path) -> tuple[list[str], list[str]]:
             if not text:
                 continue
             if cat == "instruction_following":
-                instr.append(text)
+                instr_seen += 1
+                _reservoir_insert(
+                    reservoir=instr,
+                    item=text,
+                    limit=max_items,
+                    seen=instr_seen,
+                    rng=rng,
+                )
             elif cat == "preference_following":
-                pref.append(text)
+                pref_seen += 1
+                _reservoir_insert(
+                    reservoir=pref,
+                    item=text,
+                    limit=max_items,
+                    seen=pref_seen,
+                    rng=rng,
+                )
     return instr, pref
 
 
-def load_stream_sample(texts_path: Path, *, count: int, seed: int) -> list[str]:
-    """Reservoir-sample real replay stream utterances to calibrate the FP cap."""
+def load_stream_sample(
+    texts_path: Path,
+    *,
+    count: int,
+    seed: int,
+    max_lines: int = MAX_STREAM_LINES,
+    max_bytes: int = MAX_STREAM_BYTES,
+) -> list[str]:
+    """Reservoir-sample real replay stream utterances with bounded line and byte caps."""
+    if count <= 0:
+        return []
     rng = random.Random(seed + 31)
     reservoir: list[str] = []
     seen = 0
-    with texts_path.open("r", encoding="utf-8") as f:
-        for line in f:
+    with texts_path.open("rb") as f:
+        for line in _iter_bounded_jsonl_lines(
+            stream=f,
+            path=texts_path,
+            max_lines=max_lines,
+            max_bytes=max_bytes,
+        ):
             if not line.strip():
                 continue
             row = json.loads(line)
@@ -283,32 +455,29 @@ def load_stream_sample(texts_path: Path, *, count: int, seed: int) -> list[str]:
             if not text:
                 continue
             seen += 1
-            if len(reservoir) < count:
-                reservoir.append(text)
-            else:
-                j = rng.randrange(seen)
-                if j < count:
-                    reservoir[j] = text
-            if seen >= 50000:
-                break
+            _reservoir_insert(
+                reservoir=reservoir,
+                item=text,
+                limit=count,
+                seen=seen,
+                rng=rng,
+            )
     return reservoir
 
 
 def fit_ridge_direction(
-    pos_embs: np.ndarray, neg_embs: np.ndarray, reg: float = 5.0
-) -> tuple[np.ndarray, np.ndarray]:
+    pos_embs: FloatArray,
+    neg_embs: FloatArray,
+    reg: float = 5.0,
+) -> tuple[FloatArray, FloatArray]:
     """Fit L2-regularized linear discriminant direction w and represent it as
     antipodal unit prototypes (+w, -w) so score(x) = dot(x, pos) - dot(x, neg) = 2*dot(x, w)."""
     X = np.concatenate([pos_embs, neg_embs], axis=0).astype(np.float64)
-    y = np.concatenate(
-        [np.ones(pos_embs.shape[0]), -np.ones(neg_embs.shape[0])], axis=0
-    )
+    y = np.concatenate([np.ones(pos_embs.shape[0]), -np.ones(neg_embs.shape[0])], axis=0)
     # Balance class weights so positive/negative pools contribute equally.
     w_pos = 0.5 / max(1, pos_embs.shape[0])
     w_neg = 0.5 / max(1, neg_embs.shape[0])
-    sw = np.concatenate(
-        [np.full(pos_embs.shape[0], w_pos), np.full(neg_embs.shape[0], w_neg)]
-    )
+    sw = np.concatenate([np.full(pos_embs.shape[0], w_pos), np.full(neg_embs.shape[0], w_neg)])
     X_mean = (X * sw[:, None]).sum(axis=0)
     Xc = X - X_mean
     # Weighted ridge: (Xc^T diag(sw) Xc + reg/N * I) w = Xc^T (sw * y)
@@ -316,31 +485,31 @@ def fit_ridge_direction(
     A = (Xc * sw[:, None]).T @ Xc + (reg * 1e-2) * np.eye(X.shape[1])
     b = (Xc * sw[:, None]).T @ y
     w = np.linalg.solve(A, b)
-    w_unit = l2_normalize(w.astype(np.float32))
+    w_unit = l2_normalize(np.asarray(w, dtype=np.float32))
     return w_unit, -w_unit
 
 
 def eval_scores(
     *,
-    pos_proto: np.ndarray,
-    neg_proto: np.ndarray,
-    test_embs: np.ndarray,
-    test_labels: np.ndarray,
+    pos_proto: FloatArray,
+    neg_proto: FloatArray,
+    test_embs: FloatArray,
+    test_labels: IntArray,
     test_langs: list[str],
-    beam_instr_embs: np.ndarray,
-    beam_pref_embs: np.ndarray,
-    stream_embs: np.ndarray,
+    beam_instr_embs: FloatArray,
+    beam_pref_embs: FloatArray,
+    stream_embs: FloatArray,
     dim: int,
 ) -> dict[str, float]:
     """Select the calibrated threshold for MRL dimension `dim` under a <=1% stream FP cap."""
-    p = slice_norm_vec(pos_proto, dim)
-    n = slice_norm_vec(neg_proto, dim)
+    p = slice_norm_vec(v=pos_proto, dim=dim)
+    n = slice_norm_vec(v=neg_proto, dim=dim)
     dvec = p - n
 
-    s_test = slice_norm_rows(test_embs, dim) @ dvec
-    s_instr = slice_norm_rows(beam_instr_embs, dim) @ dvec
-    s_pref = slice_norm_rows(beam_pref_embs, dim) @ dvec
-    s_stream = slice_norm_rows(stream_embs, dim) @ dvec
+    s_test = slice_norm_rows(mat=test_embs, dim=dim) @ dvec
+    s_instr = slice_norm_rows(mat=beam_instr_embs, dim=dim) @ dvec
+    s_pref = slice_norm_rows(mat=beam_pref_embs, dim=dim) @ dvec
+    s_stream = slice_norm_rows(mat=stream_embs, dim=dim) @ dvec
 
     # Pick threshold with strict <= 1.0% real-stream FP cap while maximizing BEAM + test F1.
     best_obj = -1e9
@@ -384,7 +553,8 @@ def eval_scores(
     return best_stats
 
 
-def format_floats(values: np.ndarray, per_line: int = 8) -> str:
+def format_floats(values: FloatArray, *, per_line: int = 8) -> str:
+    """Format a 1D float vector as indented C++ float literals wrapped at `per_line`."""
     flat = [float(x) for x in values.tolist()]
     chunks = []
     for i in range(0, len(flat), per_line):
@@ -394,17 +564,20 @@ def format_floats(values: np.ndarray, per_line: int = 8) -> str:
 
 
 def render_cpp(
-    pos_proto: np.ndarray,
-    neg_proto: np.ndarray,
+    *,
+    pos_proto: FloatArray,
+    neg_proto: FloatArray,
     thresholds: dict[int, float],
     summary_comment: str,
 ) -> str:
+    """Render baked C++ source for calibrated standing-directive prototypes."""
     return "\n".join(
         [
             "/// @file",
             "/// @brief Calibrated 768-d EmbeddingGemma-2 standing-directive prototypes.",
             "///",
-            f"/// Generated by tools/centroid_vectors/build_gemma2_standing_prototypes.py ({summary_comment}).",
+            "/// Generated by tools/centroid_vectors/build_gemma2_standing_prototypes.py "
+            f"({summary_comment}).",
             "/// Works identically across all modalities (multilingual text, spoken audio,",
             "/// images) in EmbeddingGemma-2's unified MRL embedding space.",
             "/// Do not edit manually.",
@@ -423,11 +596,11 @@ def render_cpp(
             "constexpr int kGemma2StandingDim = 768;",
             "",
             "alignas(16) static const std::array<float, kGemma2StandingDim> kDirectivePositive = {",
-            format_floats(pos_proto),
+            format_floats(values=pos_proto),
             "};",
             "",
             "alignas(16) static const std::array<float, kGemma2StandingDim> kDirectiveNegative = {",
-            format_floats(neg_proto),
+            format_floats(values=neg_proto),
             "};",
             "",
             "double",
@@ -461,16 +634,21 @@ def render_cpp(
             "  double norm_neg_sq = 0.0;",
             "  for (int i = 0; i < target; ++i)",
             "    {",
-            "      const double x = static_cast<double> (embedding[i]) / static_cast<double> (emb_norm);",
-            "      const double p = static_cast<double> (kDirectivePositive[static_cast<std::size_t> (i)]);",
-            "      const double n = static_cast<double> (kDirectiveNegative[static_cast<std::size_t> (i)]);",
+            "      const double x = "
+            "static_cast<double> (embedding[i]) / static_cast<double> (emb_norm);",
+            "      const double p = "
+            "static_cast<double> (kDirectivePositive[static_cast<std::size_t> (i)]);",
+            "      const double n = "
+            "static_cast<double> (kDirectiveNegative[static_cast<std::size_t> (i)]);",
             "      dot_pos += x * p;",
             "      dot_neg += x * n;",
             "      norm_pos_sq += p * p;",
             "      norm_neg_sq += n * n;",
             "    }",
-            "  const double sim_pos = norm_pos_sq > 1.0e-12 ? dot_pos / std::sqrt (norm_pos_sq) : 0.0;",
-            "  const double sim_neg = norm_neg_sq > 1.0e-12 ? dot_neg / std::sqrt (norm_neg_sq) : 0.0;",
+            "  const double sim_pos = "
+            "norm_pos_sq > 1.0e-12 ? dot_pos / std::sqrt (norm_pos_sq) : 0.0;",
+            "  const double sim_neg = "
+            "norm_neg_sq > 1.0e-12 ? dot_neg / std::sqrt (norm_neg_sq) : 0.0;",
             "  return sim_pos - sim_neg;",
             "}",
             "",
@@ -500,13 +678,13 @@ def render_cpp(
 
 def evaluate_prototype_candidates(
     *,
-    candidates: list[tuple[str, np.ndarray, np.ndarray]],
-    emb_test: np.ndarray,
-    test_labels: np.ndarray,
+    candidates: list[tuple[str, FloatArray, FloatArray]],
+    emb_test: FloatArray,
+    test_labels: IntArray,
     test_langs: list[str],
-    emb_beam_instr: np.ndarray,
-    emb_beam_pref: np.ndarray,
-    emb_stream: np.ndarray,
+    emb_beam_instr: FloatArray,
+    emb_beam_pref: FloatArray,
+    emb_stream: FloatArray,
 ) -> list[PrototypeCandidateResult]:
     """Evaluate all candidate ridge prototype pairs across MRL dimensions."""
     results: list[PrototypeCandidateResult] = []
@@ -569,7 +747,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--model",
         type=Path,
         default=DEFAULT_MODEL_PATH,
-        help="Path to `embeddinggemma-2-Q8_0.gguf` (default: models/embeddinggemma-2-GGUF/embeddinggemma-2-Q8_0.gguf).",
+        help=(
+            "Path to `embeddinggemma-2-Q8_0.gguf` "
+            "(default: models/embeddinggemma-2-GGUF/embeddinggemma-2-Q8_0.gguf)."
+        ),
     )
     parser.add_argument(
         "--directive-root",
@@ -581,7 +762,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--out-cpp",
         type=Path,
         default=DEFAULT_OUT_CPP,
-        help="Destination C++ source file (default: src/operations/gemma2_standing_prototypes.cpp).",
+        help=(
+            "Destination C++ source file "
+            "(default: src/operations/gemma2_standing_prototypes.cpp)."
+        ),
     )
     parser.add_argument(
         "--seed",
@@ -597,25 +781,25 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
 
     train_pos, train_neg_synth, test_rows = load_rows_splits(
-        args.directive_root / "data" / "rows.jsonl",
+        rows_path=args.directive_root / "data" / "rows.jsonl",
         max_train_pos=1000,
         max_train_neg=1000,
         max_test=600,
         seed=args.seed,
     )
+    oasst_gz = args.directive_root / "data" / "oasst1" / "2023-04-12_oasst_ready.messages.jsonl.gz"
     train_neg_oasst = load_oasst1_negatives(
-        args.directive_root / "data" / "oasst1" / "2023-04-12_oasst_ready.messages.jsonl.gz",
+        oasst_gz=oasst_gz,
         count=800,
         seed=args.seed,
     )
-    train_neg_chat = load_chat_corpus_negatives(
-        REPO_ROOT, count=800, seed=args.seed
-    )
+    train_neg_chat = load_chat_corpus_negatives(repo_root=REPO_ROOT, count=800, seed=args.seed)
     beam_instr, beam_pref = load_beam_gold(
-        args.directive_root / "streams" / "beam_gold.jsonl"
+        beam_path=args.directive_root / "streams" / "beam_gold.jsonl",
+        seed=args.seed,
     )
     stream_sample = load_stream_sample(
-        args.directive_root / "streams" / "texts.jsonl",
+        texts_path=args.directive_root / "streams" / "texts.jsonl",
         count=800,
         seed=args.seed,
     )
@@ -647,11 +831,12 @@ def main(argv: list[str] | None = None) -> int:
         embedder=args.embedder,
         model_path=args.model,
         texts=all_texts,
+        base_env=os.environ,
     )
 
     idx = 0
 
-    def take(n: int) -> np.ndarray:
+    def take(n: int) -> FloatArray:
         nonlocal idx
         sl = all_embs[idx : idx + n]
         idx += n
@@ -673,10 +858,22 @@ def main(argv: list[str] | None = None) -> int:
     test_langs = [r.lang for r in test_rows]
 
     candidates = [
-        ("ridge_reg0.2", *fit_ridge_direction(emb_train_pos, emb_train_neg, reg=0.2)),
-        ("ridge_reg0.5", *fit_ridge_direction(emb_train_pos, emb_train_neg, reg=0.5)),
-        ("ridge_reg1.0", *fit_ridge_direction(emb_train_pos, emb_train_neg, reg=1.0)),
-        ("ridge_reg2.0", *fit_ridge_direction(emb_train_pos, emb_train_neg, reg=2.0)),
+        (
+            "ridge_reg0.2",
+            *fit_ridge_direction(pos_embs=emb_train_pos, neg_embs=emb_train_neg, reg=0.2),
+        ),
+        (
+            "ridge_reg0.5",
+            *fit_ridge_direction(pos_embs=emb_train_pos, neg_embs=emb_train_neg, reg=0.5),
+        ),
+        (
+            "ridge_reg1.0",
+            *fit_ridge_direction(pos_embs=emb_train_pos, neg_embs=emb_train_neg, reg=1.0),
+        ),
+        (
+            "ridge_reg2.0",
+            *fit_ridge_direction(pos_embs=emb_train_pos, neg_embs=emb_train_neg, reg=2.0),
+        ),
     ]
 
     evaluated = evaluate_prototype_candidates(
@@ -693,9 +890,12 @@ def main(argv: list[str] | None = None) -> int:
         for d in (768, 512, 256, 128):
             st = result.dim_stats[d]
             print(
-                f"  dim={d:3d}: tau={st['tau']:+.4f} | stream_fp={st['stream_fp_rate']*100:.2f}% | "
-                f"beam_instr={st['beam_instr_recall']:.3f} | beam_pref={st['beam_pref_recall']:.3f} | "
-                f"test_P={st['test_prec']:.3f} R={st['test_rec']:.3f} F1={st['test_f1']:.3f} (en_F1={st['en_f1']:.3f})",
+                f"  dim={d:3d}: tau={st['tau']:+.4f} | "
+                f"stream_fp={st['stream_fp_rate'] * 100:.2f}% | "
+                f"beam_instr={st['beam_instr_recall']:.3f} | "
+                f"beam_pref={st['beam_pref_recall']:.3f} | "
+                f"test_P={st['test_prec']:.3f} R={st['test_rec']:.3f} "
+                f"F1={st['test_f1']:.3f} (en_F1={st['en_f1']:.3f})",
                 file=sys.stderr,
                 flush=True,
             )
@@ -707,7 +907,10 @@ def main(argv: list[str] | None = None) -> int:
         flush=True,
     )
     cpp = render_cpp(
-        best.pos_proto, best.neg_proto, best.thresholds, f"selected={best.name}"
+        pos_proto=best.pos_proto,
+        neg_proto=best.neg_proto,
+        thresholds=best.thresholds,
+        summary_comment=f"selected={best.name}",
     )
     args.out_cpp.parent.mkdir(parents=True, exist_ok=True)
     args.out_cpp.write_text(cpp, encoding="utf-8")

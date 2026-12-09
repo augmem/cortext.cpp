@@ -80,6 +80,11 @@ jobs:
         with:
           ref: ${{ steps.checkout_ref.outputs.ref }}
 
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
       - name: Resolve version and tag
         id: resolve
         shell: bash
@@ -237,6 +242,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.resolve.outputs.ref }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
 
       - name: Download built platform shared libraries
         uses: actions/download-artifact@v4

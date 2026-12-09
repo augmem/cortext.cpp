@@ -8,14 +8,14 @@ import hashlib
 import json
 import math
 import os
-from pathlib import Path
 import platform
 import random
+import re
 import statistics
 import subprocess
 import sys
 import tempfile
-import re
+from pathlib import Path
 from typing import Any
 
 SCHEMA_VERSION = 5
@@ -38,7 +38,7 @@ CANDIDATE_BUILD_KEYS = (
     "CORTEXT_BUILD_NODE_BINDINGS",
 )
 PACKAGE_RUNTIME_FILES = ("index.js", "model-bootstrap.js", "package.json")
-WORKER_SOURCE = r'''"use strict";
+WORKER_SOURCE = r""""use strict";
 
 const crypto = require("node:crypto");
 const fs = require("node:fs");
@@ -166,7 +166,7 @@ const output = {
   },
 };
 process.stdout.write(`${JSON.stringify(output)}\n`);
-'''
+"""
 
 
 def sha256_file(path: Path) -> str:
@@ -270,9 +270,7 @@ def verified_tree_patch_sha256(source_root: Path, base: str, tree: str) -> str:
         ["git", "-C", str(source_root), "cat-file", "-e", f"{tree}^{{tree}}"],
         check=True,
     )
-    patch = subprocess.check_output(
-        ["git", "-C", str(source_root), "diff", "--binary", base, tree]
-    )
+    patch = subprocess.check_output(["git", "-C", str(source_root), "diff", "--binary", base, tree])
     return hashlib.sha256(patch).hexdigest()
 
 
@@ -372,9 +370,7 @@ def verify_candidate_runtime(addon: Path, runtime: Path) -> str:
             None,
         )
         if dependency is None:
-            raise RuntimeError(
-                f"candidate addon does not declare the core runtime {runtime.name}"
-            )
+            raise RuntimeError(f"candidate addon does not declare the core runtime {runtime.name}")
         resolved: list[Path] = []
         if dependency.startswith("@rpath/"):
             suffix = dependency[len("@rpath/") :]
@@ -524,13 +520,11 @@ def metric_records(raw_pairs: list[dict[str, Any]], seed: int) -> list[dict[str,
     for offset, (name, direction) in enumerate(METRIC_DIRECTIONS.items()):
         if direction == "lower-is-better":
             differences = [
-                float(pair["candidate"][name]) - float(pair["baseline"][name])
-                for pair in raw_pairs
+                float(pair["candidate"][name]) - float(pair["baseline"][name]) for pair in raw_pairs
             ]
         else:
             differences = [
-                float(pair["baseline"][name]) - float(pair["candidate"][name])
-                for pair in raw_pairs
+                float(pair["baseline"][name]) - float(pair["candidate"][name]) for pair in raw_pairs
             ]
         point = median(differences)
         upper = bootstrap_upper_bound(differences, seed + offset)
@@ -562,9 +556,7 @@ def validate_artifact(artifact: dict[str, Any], output_path: Path) -> None:
     try:
         import jsonschema
     except ModuleNotFoundError as error:
-        requirements = Path(__file__).resolve().with_name(
-            "requirements-ltm-ranking-benchmark.txt"
-        )
+        requirements = Path(__file__).resolve().with_name("requirements-ltm-ranking-benchmark.txt")
         raise RuntimeError(
             "install the benchmark validator dependency with "
             f"'{sys.executable} -m pip install -r {requirements}'"
@@ -626,9 +618,7 @@ def compare(args: argparse.Namespace) -> None:
     baseline_addon = resolve_addon(package_root, None)
     candidate_addon = resolve_addon(package_root, args.candidate_addon)
     candidate_runtime = Path(args.candidate_runtime).expanduser().resolve()
-    candidate_runtime_dependency = verify_candidate_runtime(
-        candidate_addon, candidate_runtime
-    )
+    candidate_runtime_dependency = verify_candidate_runtime(candidate_addon, candidate_runtime)
     candidate_cmake_cache = Path(args.candidate_cmake_cache).expanduser().resolve()
     candidate_build_config = cmake_cache_record(candidate_cmake_cache)
     candidate_source_root = Path(args.candidate_source_root).expanduser().resolve()
@@ -641,10 +631,7 @@ def compare(args: argparse.Namespace) -> None:
     if baseline["artifact_identity"]["baseline_addon_sha256"] != baseline_addon_sha256:
         raise RuntimeError("baseline addon digest differs from the frozen baseline")
     baseline_package_sha256 = package_runtime_sha256(package_root)
-    if (
-        baseline["artifact_identity"]["baseline_package_sha256"]
-        != baseline_package_sha256
-    ):
+    if baseline["artifact_identity"]["baseline_package_sha256"] != baseline_package_sha256:
         raise RuntimeError("baseline JavaScript package differs from the frozen baseline")
     model = resolve_model_path()
     identity = None
@@ -703,9 +690,7 @@ def compare(args: argparse.Namespace) -> None:
             "baseline_addon_sha256": baseline_addon_sha256,
             "baseline_package_sha256": baseline_package_sha256,
             "candidate_addon_sha256": sha256_file(candidate_addon),
-            "candidate_package_sha256": package_runtime_sha256(
-                candidate_package_root
-            ),
+            "candidate_package_sha256": package_runtime_sha256(candidate_package_root),
             "candidate_runtime_sha256": sha256_file(candidate_runtime),
             "candidate_runtime_dependency": candidate_runtime_dependency,
             "candidate_cmake_cache_sha256": sha256_file(candidate_cmake_cache),
@@ -745,10 +730,7 @@ def bind(args: argparse.Namespace) -> None:
     identity = artifact["artifact_identity"]
     if sha256_file(addon) != identity["candidate_addon_sha256"]:
         raise RuntimeError("candidate addon changed after measurement")
-    if (
-        package_runtime_sha256(candidate_package_root)
-        != identity["candidate_package_sha256"]
-    ):
+    if package_runtime_sha256(candidate_package_root) != identity["candidate_package_sha256"]:
         raise RuntimeError("candidate JavaScript package changed after measurement")
     source_digest = candidate_source_sha256(source_root)
     if source_digest != identity["candidate_source_sha256"]:

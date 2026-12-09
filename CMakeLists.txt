@@ -832,8 +832,8 @@ if(CORTEXT_ENABLE_ASAN AND NOT EMSCRIPTEN)
 endif()
 
 if(CORTEXT_ENABLE_UBSAN AND NOT EMSCRIPTEN)
-  target_compile_options(cortext PUBLIC -fsanitize=undefined)
-  target_link_options(cortext PUBLIC -fsanitize=undefined)
+  target_compile_options(cortext PUBLIC -fsanitize=undefined -fno-sanitize-recover=all)
+  target_link_options(cortext PUBLIC -fsanitize=undefined -fno-sanitize-recover=all)
   message(STATUS "UndefinedBehaviorSanitizer enabled for cortext")
 endif()
 
