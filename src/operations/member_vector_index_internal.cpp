@@ -207,11 +207,14 @@ Refresh (internal::MemberVectorIndex &index, Transaction &tx, int dim,
   return added;
 }
 
-std::vector<std::pair<long long, float> >
-Search (const internal::MemberVectorIndex &index, const Eigen::VectorXf &query,
-        std::size_t limit)
+namespace
 {
-  std::vector<std::pair<long long, float> > out;
+
+std::vector<std::pair<std::size_t, float> >
+SearchTopRows (const internal::MemberVectorIndex &index,
+               const Eigen::VectorXf &query, std::size_t limit)
+{
+  std::vector<std::pair<std::size_t, float> > out;
   const int dim = index.dim;
   if (limit == 0 || dim <= 0 || query.size () != dim
       || index.signal_ids.empty ())
@@ -256,12 +259,86 @@ Search (const internal::MemberVectorIndex &index, const Eigen::VectorXf &query,
   out.reserve (best.size ());
   while (!best.empty ())
     {
-      out.emplace_back (index.signal_ids[best.top ().second],
-                        best.top ().first);
+      out.emplace_back (best.top ().second, best.top ().first);
       best.pop ();
     }
   std::reverse (out.begin (), out.end ());
   return out;
+}
+
+} // namespace
+
+std::vector<std::pair<long long, float> >
+Search (const internal::MemberVectorIndex &index, const Eigen::VectorXf &query,
+        std::size_t limit)
+{
+  const auto rows = SearchTopRows (index, query, limit);
+  std::vector<std::pair<long long, float> > out;
+  out.reserve (rows.size ());
+  for (const auto &[row, score] : rows)
+    out.emplace_back (index.signal_ids[row], score);
+  return out;
+}
+
+std::vector<std::pair<long long, float> >
+SearchCentered (const internal::MemberVectorIndex &index,
+                const Eigen::VectorXf &query_proj,
+                const Eigen::VectorXf &mu_hat, float beta, std::size_t limit)
+{
+  const int dim = index.dim;
+  if (limit == 0 || dim <= 0 || query_proj.size () != dim
+      || mu_hat.size () != dim || beta <= 0.0f || index.signal_ids.empty ())
+    return Search (index, query_proj, limit);
+
+  const float q_norm = query_proj.norm ();
+  if (!std::isfinite (q_norm) || q_norm <= 1e-6f)
+    return {};
+  const Eigen::VectorXf q_unit = query_proj / q_norm;
+  const double beta_d = static_cast<double> (std::clamp (beta, 0.0f, 1.0f));
+  const double q_dot_mu = static_cast<double> (q_unit.dot (mu_hat));
+  const double beta_quad = beta_d * (2.0 - beta_d);
+
+  // Over-fetch once via the quantized int8 scan so candidate rescoring covers
+  // at least 128 candidates (or 2x requested limit) with O(1) cost in store size.
+  const std::size_t pool_limit = std::max<std::size_t> (limit * 2, 128);
+  const auto rows = SearchTopRows (index, q_unit, pool_limit);
+  if (rows.empty ())
+    return {};
+
+  const std::int8_t *codes = index.codes.data ();
+  std::vector<std::pair<long long, float> > rescored;
+  rescored.reserve (rows.size ());
+  for (const auto &[row, rough_score] : rows)
+    {
+      (void)rough_score;
+      const double scale = static_cast<double> (index.scales[row]);
+      if (scale <= 0.0)
+        continue;
+      const std::int8_t *c = codes + row * static_cast<std::size_t> (dim);
+      double dot_qv = 0.0;
+      double dot_muv = 0.0;
+      double norm_sq = 0.0;
+      for (int i = 0; i < dim; ++i)
+        {
+          const double vi = static_cast<double> (c[i]) * scale;
+          dot_qv += static_cast<double> (q_unit[i]) * vi;
+          dot_muv += static_cast<double> (mu_hat[i]) * vi;
+          norm_sq += vi * vi;
+        }
+      const double num = dot_qv - beta_d * dot_muv * q_dot_mu;
+      const double denom_sq = norm_sq - beta_quad * dot_muv * dot_muv;
+      const double centered
+          = (denom_sq > 1e-12) ? (num / std::sqrt (denom_sq)) : 0.0;
+      rescored.emplace_back (index.signal_ids[row],
+                             static_cast<float> (centered));
+    }
+  std::stable_sort (rescored.begin (), rescored.end (),
+                    [] (const auto &a, const auto &b) {
+                      return a.second > b.second;
+                    });
+  if (rescored.size () > limit)
+    rescored.resize (limit);
+  return rescored;
 }
 
 void

@@ -9,6 +9,7 @@
 #include <Eigen/Dense>
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <iterator>
 #include <map>
@@ -1307,6 +1308,30 @@ RemoveEmbedding (const ProcessorContext &ctx, long long embedding_id)
   for (const long long memory_id : removed_supersession_memory_ids)
     RefreshSupersessionPopulationMismatch (
         state, memory_id);
+}
+
+/// Computes the unit-normalized unified running mean direction over stored
+/// LONG_TERM embeddings kept in lockstep with `p_ctx.retrieval_surface_cache`.
+/// Returns true iff at least 8 LONG_TERM embeddings are present with matching
+/// dimension and non-degenerate norm (> 1e-6). Zero extra SQL reads; O(d).
+inline bool
+TryUnitMean (const ProcessorContext &p_ctx, int expected_dim,
+             Eigen::VectorXf &out_mu_hat)
+{
+  constexpr std::size_t kMinLongTermCount = 8;
+  if (expected_dim <= 0 || p_ctx.retrieval_surface_cache.empty ()
+      || p_ctx.ltm_embedding_count < kMinLongTermCount
+      || p_ctx.ltm_embedding_sum.size () != expected_dim)
+    {
+      return false;
+    }
+  const float norm = p_ctx.ltm_embedding_sum.norm ();
+  if (!std::isfinite (norm) || norm <= 1e-6f)
+    {
+      return false;
+    }
+  out_mu_hat = p_ctx.ltm_embedding_sum / norm;
+  return true;
 }
 
 #ifdef CORTEXT_TESTING

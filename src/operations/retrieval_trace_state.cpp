@@ -9,6 +9,7 @@ namespace
 thread_local std::vector<long long> g_last_selected_embedding_order;
 thread_local std::vector<RankedCandidate> g_last_ranked_candidates;
 thread_local std::vector<StandingPick> g_last_standing_picks;
+thread_local AnisotropyProjectionTrace g_last_anisotropy_projection;
 thread_local std::vector<RankedCandidate> g_last_seed_candidates;
 thread_local std::vector<RankedCandidate> g_last_exact_seed_candidates;
 thread_local std::vector<RejectedCandidate> g_last_rejected_candidates;
@@ -88,6 +89,26 @@ const std::vector<StandingPick> &
 GetLastStandingPicks ()
 {
   return g_last_standing_picks;
+}
+
+void
+ClearLastAnisotropyProjection ()
+{
+  g_last_anisotropy_projection.mu_hat.clear ();
+  g_last_anisotropy_projection.beta = 0.0f;
+}
+
+void
+SetLastAnisotropyProjection (std::vector<float> mu_hat, float beta)
+{
+  g_last_anisotropy_projection.mu_hat = std::move (mu_hat);
+  g_last_anisotropy_projection.beta = beta;
+}
+
+const AnisotropyProjectionTrace &
+GetLastAnisotropyProjection ()
+{
+  return g_last_anisotropy_projection;
 }
 
 void

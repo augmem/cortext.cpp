@@ -1,5 +1,7 @@
 #include "test_helpers.hpp"
 
+#include "../src/operations/historical_surface_search_cache_internal.hpp"
+#include "../src/operations/member_vector_index_internal.hpp"
 #include "../src/operations/modality_agnostic_config_internal.hpp"
 #include "../src/operations/standing_memory_internal.hpp"
 
@@ -8,6 +10,7 @@
 #include <cortext/cortext.hpp>
 #include <cortext/data/centroids.hpp>
 #include <cortext/operations/centroids.hpp>
+#include <cortext/operations/graph_retrieval.hpp>
 #include <cortext/operations/memory_storage.hpp>
 #include <cortext/processor.hpp>
 #include <cortext/processor/accumulator_state.hpp>
@@ -159,11 +162,13 @@ TEST_CASE ("Modality-agnostic config resolves env switches and overrides",
     cortext::testing::ScopedEnvVar dl ("CORTEXT_DISABLE_LEXICAL_SEEDS");
     cortext::testing::ScopedEnvVar dx ("CORTEXT_DISABLE_CROSS_MODAL_SEEDS");
     cortext::testing::ScopedEnvVar sm ("CORTEXT_STANDING_MODE");
+    cortext::testing::ScopedEnvVar ab ("CORTEXT_ANISOTROPY_BETA");
 
     REQUIRE_FALSE (agnostic::ModalityAgnosticEnabled ());
     REQUIRE (agnostic::LexicalChannelEnabled ());
     REQUIRE (agnostic::CrossModalChannelEnabled ());
     REQUIRE (agnostic::ActiveStandingMode () == agnostic::StandingMode::Text);
+    REQUIRE (agnostic::AnisotropyProjectionBeta () == Catch::Approx (0.0));
   }
 
   {
@@ -171,12 +176,15 @@ TEST_CASE ("Modality-agnostic config resolves env switches and overrides",
     cortext::testing::ScopedEnvVar dl ("CORTEXT_DISABLE_LEXICAL_SEEDS");
     cortext::testing::ScopedEnvVar dx ("CORTEXT_DISABLE_CROSS_MODAL_SEEDS");
     cortext::testing::ScopedEnvVar sm ("CORTEXT_STANDING_MODE");
+    cortext::testing::ScopedEnvVar ab ("CORTEXT_ANISOTROPY_BETA");
 
     REQUIRE (agnostic::ModalityAgnosticEnabled ());
     REQUIRE_FALSE (agnostic::LexicalChannelEnabled ());
     REQUIRE_FALSE (agnostic::CrossModalChannelEnabled ());
     REQUIRE (agnostic::ActiveStandingMode ()
              == agnostic::StandingMode::Embedding);
+    REQUIRE (agnostic::AnisotropyProjectionBeta () > 0.0);
+    REQUIRE (agnostic::AnisotropyProjectionBeta () <= 1.0);
   }
 
   {
@@ -184,10 +192,25 @@ TEST_CASE ("Modality-agnostic config resolves env switches and overrides",
     cortext::testing::ScopedEnvVar dl ("CORTEXT_DISABLE_LEXICAL_SEEDS", "0");
     cortext::testing::ScopedEnvVar dx ("CORTEXT_DISABLE_CROSS_MODAL_SEEDS", "0");
     cortext::testing::ScopedEnvVar sm ("CORTEXT_STANDING_MODE", "off");
+    cortext::testing::ScopedEnvVar ab ("CORTEXT_ANISOTROPY_BETA", "0");
 
     REQUIRE (agnostic::LexicalChannelEnabled ());
     REQUIRE (agnostic::CrossModalChannelEnabled ());
     REQUIRE (agnostic::ActiveStandingMode () == agnostic::StandingMode::Off);
+    REQUIRE (agnostic::AnisotropyProjectionBeta () == Catch::Approx (0.0));
+  }
+
+  {
+    cortext::testing::ScopedEnvVar ab_hi ("CORTEXT_ANISOTROPY_BETA", "1.7");
+    REQUIRE (agnostic::AnisotropyProjectionBeta () == Catch::Approx (1.0));
+  }
+  {
+    cortext::testing::ScopedEnvVar ab_lo ("CORTEXT_ANISOTROPY_BETA", "-0.4");
+    REQUIRE (agnostic::AnisotropyProjectionBeta () == Catch::Approx (0.0));
+  }
+  {
+    cortext::testing::ScopedEnvVar ab_mid ("CORTEXT_ANISOTROPY_BETA", "0.50");
+    REQUIRE (agnostic::AnisotropyProjectionBeta () == Catch::Approx (0.50));
   }
 }
 
@@ -379,4 +402,291 @@ TEST_CASE ("Supersession hydration attaches non-text predecessors and successors
   REQUIRE (mem.content[2] == newer_aud);
   REQUIRE (mem.content_mimetypes[2] == "audio/wav");
   REQUIRE (mem.content_timestamps[2] == 3000);
+}
+
+TEST_CASE ("TryUnitMean tracks incremental appends, updates, removals, and invalidations",
+           "[anisotropy][modality_agnostic][unit]")
+{
+  namespace cache = cortext::operations::historical_surface_search_cache_internal;
+  constexpr int kDim = 16;
+
+  ProcessorContext p_ctx;
+  auto make_entry = [&] (long long id, const Eigen::VectorXf &vec,
+                         const std::string &kind = "LONG_TERM",
+                         const std::string &modality = "text") {
+    ProcessorContext::RetrievalSurfaceEntry entry;
+    entry.memory_id = id;
+    entry.embedding_id = id * 10;
+    entry.start_ts = id * 1000;
+    entry.kind = kind;
+    entry.source_id = "s";
+    entry.modality = modality;
+    entry.embedding = internal::SharedEmbedding (vec);
+    return entry;
+  };
+
+  auto exact_unit_mean = [&] () -> Eigen::VectorXf {
+    Eigen::VectorXf sum = Eigen::VectorXf::Zero (kDim);
+    for (const auto &entry : p_ctx.retrieval_surface_cache)
+      {
+        if (entry.kind == "LONG_TERM" && entry.embedding_norm > 1e-9f)
+          sum += entry.embedding.View () / entry.embedding_norm;
+      }
+    return sum / sum.norm ();
+  };
+
+  // Below threshold (< 8 LONG_TERM entries), TryUnitMean must return false.
+  Eigen::VectorXf mu_hat;
+  for (int i = 1; i <= 7; ++i)
+    {
+      Eigen::VectorXf v = Eigen::VectorXf::Zero (kDim);
+      v[0] = 2.0f; // non-unit input verifies unit normalization
+      v[i] = 0.5f;
+      p_ctx.UpsertRetrievalSurface (
+          make_entry (i, v, "LONG_TERM", i % 2 == 0 ? "image" : "audio"));
+    }
+  // Non-LONG_TERM entries must not contribute to the count or mean.
+  {
+    Eigen::VectorXf assoc = Eigen::VectorXf::Zero (kDim);
+    assoc[kDim - 1] = 1.0f;
+    p_ctx.UpsertRetrievalSurface (make_entry (100, assoc, "ASSOCIATION"));
+    p_ctx.UpsertRetrievalSurface (make_entry (101, assoc, "WORKING"));
+  }
+  REQUIRE (p_ctx.ltm_embedding_count == 7);
+  REQUIRE_FALSE (cache::TryUnitMean (p_ctx, kDim, mu_hat));
+
+  // 8th LONG_TERM entry activates TryUnitMean with zero drift vs exact recompute.
+  {
+    Eigen::VectorXf v8 = Eigen::VectorXf::Zero (kDim);
+    v8[0] = 1.0f;
+    v8[8] = 0.4f;
+    p_ctx.UpsertRetrievalSurface (make_entry (8, v8, "LONG_TERM", "text"));
+  }
+  REQUIRE (p_ctx.ltm_embedding_count == 8);
+  REQUIRE (cache::TryUnitMean (p_ctx, kDim, mu_hat));
+  REQUIRE ((mu_hat - exact_unit_mean ()).norm ()
+           == Catch::Approx (0.0f).margin (1e-5f));
+  REQUIRE_FALSE (cache::TryUnitMean (p_ctx, kDim + 1, mu_hat));
+
+  // Append more, update existing LONG_TERM embedding, change kind, and remove.
+  for (int i = 9; i <= 12; ++i)
+    {
+      Eigen::VectorXf v = Eigen::VectorXf::Zero (kDim);
+      v[0] = 1.0f;
+      v[i] = 0.3f;
+      p_ctx.UpsertRetrievalSurface (make_entry (i, v));
+    }
+  {
+    Eigen::VectorXf updated = Eigen::VectorXf::Zero (kDim);
+    updated[0] = 0.6f;
+    updated[13] = 0.8f;
+    p_ctx.UpsertRetrievalSurface (make_entry (3, updated));
+  }
+  // Transition entry 4 from LONG_TERM -> ASSOCIATION (decrements count).
+  {
+    Eigen::VectorXf assoc = Eigen::VectorXf::Zero (kDim);
+    assoc[14] = 1.0f;
+    p_ctx.UpsertRetrievalSurface (make_entry (4, assoc, "ASSOCIATION"));
+  }
+  p_ctx.RemoveRetrievalSurface (5);
+  REQUIRE (p_ctx.ltm_embedding_count == 10);
+  REQUIRE (cache::TryUnitMean (p_ctx, kDim, mu_hat));
+  REQUIRE ((mu_hat - exact_unit_mean ()).norm ()
+           == Catch::Approx (0.0f).margin (1e-5f));
+
+  // Invalidation resets cleanly.
+  p_ctx.ClearLtmEmbeddingMean ();
+  REQUIRE (p_ctx.ltm_embedding_count == 0);
+  REQUIRE_FALSE (cache::TryUnitMean (p_ctx, kDim, mu_hat));
+}
+
+TEST_CASE ("Rank-1 anisotropy projection separates anisotropic cone and preserves Context::embedding",
+           "[anisotropy][modality_agnostic][unit]")
+{
+  constexpr int kDim = 256;
+  auto make_unit = [&] (float c0, int axis, float ca) {
+    Eigen::VectorXf v = Eigen::VectorXf::Zero (kDim);
+    v[0] = c0;
+    if (axis >= 0 && axis < kDim)
+      v[axis] = ca;
+    v.normalize ();
+    return v;
+  };
+
+  const Eigen::VectorXf query = make_unit (0.95f, 2, 0.31f);
+  const Eigen::VectorXf distractor = make_unit (0.995f, 2, -0.05f);
+  const Eigen::VectorXf target = make_unit (0.55f, 2, 0.835f);
+  // Sanity check: raw cosine ranks distractor strictly above target.
+  REQUIRE (query.dot (distractor) > query.dot (target));
+
+  auto run_retrieval = [&] (int bg_count, const char *beta_env) {
+    cortext::testing::ScopedEnvVar ma ("CORTEXT_MODALITY_AGNOSTIC", "1");
+    cortext::testing::ScopedEnvVar sm ("CORTEXT_STANDING_MODE", "off");
+    cortext::testing::ScopedEnvVar ab ("CORTEXT_ANISOTROPY_BETA", beta_env);
+
+    auto store = std::shared_ptr<Store> (SQLiteStore::Create (":memory:"));
+    cortext::testing::InitializeCoreSchema (*store);
+
+    ProcessorContext p_ctx;
+    auto seed = [&] (long long id, const Eigen::VectorXf &v, long long ts) {
+      std::vector<float> fv (v.data (), v.data () + v.size ());
+      auto tx = store->Begin ();
+      tx->Execute (
+          "INSERT INTO embeddings (embedding, created_at) VALUES (?, ?)",
+          { fv, ts });
+      const long long emb_id
+          = store::AnyToLongLong (
+                tx->Execute ("SELECT last_insert_rowid() AS id", {})[0].at (
+                    "id"))
+                .value ();
+      tx->Execute (
+          "INSERT INTO memories ("
+          "  memory_id, embedding_id, source_id, kind, start_ts, end_ts, "
+          "  n_signals, modality, s_max, s_avg, s_emotion_max, s_arousal_avg, "
+          "  boundary_score, drift_mag, created_at, source_origin, strength"
+          ") VALUES (?, ?, 's', 'LONG_TERM', ?, ?, 1, 'text', 0.5, 0.5, "
+          "0.0, 0.0, 0.5, 0.0, ?, 'source', 1.0)",
+          { id, emb_id, ts, ts, ts });
+      tx->Commit ();
+
+      ProcessorContext::RetrievalSurfaceEntry entry;
+      entry.memory_id = id;
+      entry.embedding_id = emb_id;
+      entry.start_ts = ts;
+      entry.kind = "LONG_TERM";
+      entry.source_id = "s";
+      entry.modality = "text";
+      entry.embedding = internal::SharedEmbedding (v);
+      p_ctx.UpsertRetrievalSurface (std::move (entry));
+    };
+
+    const long long distractor_id = 1;
+    const long long target_id = 2;
+    seed (distractor_id, distractor, 1000);
+    seed (target_id, target, 2000);
+    for (int i = 0; i < bg_count; ++i)
+      {
+        const Eigen::VectorXf bg = make_unit (0.95f, 3 + (i % (kDim - 3)), 0.31f);
+        seed (10 + i, bg, 3000 + i * 100);
+      }
+
+    SignalProcessor::Config cfg;
+    Signal q_sig;
+    q_sig.modality = "text";
+    q_sig.source_id = "q";
+    q_sig.timestamp = 100000;
+    q_sig.retention = Retention::Ephemeral;
+    q_sig.embedding = query;
+
+    OperationContext op_ctx (q_sig, p_ctx, cfg);
+    op_ctx.SetShouldCheckRetrieval (true);
+    auto tx = store->Begin ();
+    operations::GraphAugmentedRetrieveCandidates op;
+    op.Execute (op_ctx, *tx);
+    tx->Commit ();
+
+    // Signal embedding must remain untouched.
+    REQUIRE ((op_ctx.GetSignal ().embedding - query).norm ()
+             == Catch::Approx (0.0f).margin (1e-6f));
+    const auto &cands = op_ctx.GetRetrievedMemoryCandidates ();
+    REQUIRE_FALSE (cands.empty ());
+    return std::make_pair (cands.front ().memory_id,
+                           op_ctx.GetOperationTimings ());
+  };
+
+  // Beta=0 disables projection -> distractor wins raw cosine.
+  {
+    const auto [top_id, timings] = run_retrieval (10, "0");
+    REQUIRE (top_id == 1);
+    REQUIRE (timings.count ("GraphRetrieve.rank1_proj_ms") == 1);
+    REQUIRE (timings.at ("GraphRetrieve.rank1_proj_ms") == Catch::Approx (0.0));
+  }
+
+  // Count < 8 safely no-ops even when beta > 0.
+  {
+    const auto [top_id, timings] = run_retrieval (5, "0.70"); // total = 7 < 8
+    REQUIRE (top_id == 1);
+    REQUIRE (timings.count ("GraphRetrieve.rank1_proj_ms") == 1);
+  }
+
+  // Count >= 8 and beta=0.70 cleanly separates cone -> target wins #1!
+  {
+    const auto [top_id, timings] = run_retrieval (10, "0.70");
+    REQUIRE (top_id == 2);
+    REQUIRE (timings.count ("GraphRetrieve.rank1_proj_ms") == 1);
+  }
+
+  // MemberVectorIndex SearchCentered separates the exact same cone cleanly.
+  {
+    internal::MemberVectorIndex idx;
+    idx.dim = kDim;
+    auto push_member = [&] (long long sig_id, const Eigen::VectorXf &v) {
+      const float max_abs = v.cwiseAbs ().maxCoeff ();
+      const float scale = max_abs / 127.0f;
+      idx.signal_ids.push_back (sig_id);
+      idx.scales.push_back (scale);
+      for (int i = 0; i < kDim; ++i)
+        idx.codes.push_back (static_cast<std::int8_t> (
+            std::lround (std::clamp (v[i] / scale, -127.0f, 127.0f))));
+    };
+    push_member (101, distractor);
+    push_member (102, target);
+
+    Eigen::VectorXf mu_hat = Eigen::VectorXf::Zero (kDim);
+    mu_hat[0] = 1.0f;
+    Eigen::VectorXf q_proj = query - 0.70f * mu_hat.dot (query) * mu_hat;
+    q_proj.normalize ();
+
+    const auto raw_hits
+        = operations::member_vector_index_internal::Search (idx, query, 2);
+    REQUIRE (raw_hits.size () == 2);
+    REQUIRE (raw_hits.front ().first == 101);
+
+    const auto centered_hits
+        = operations::member_vector_index_internal::SearchCentered (
+            idx, q_proj, mu_hat, 0.70f, 2);
+    REQUIRE (centered_hits.size () == 2);
+    REQUIRE (centered_hits.front ().first == 102);
+  }
+
+  // End-to-end Cortext facade preserves exact unmodified Context::embedding.
+  {
+    cortext::testing::ScopedEnvVar enc ("CORTEXT_ENCODER", "aist");
+    cortext::testing::ScopedEnvVar ma ("CORTEXT_MODALITY_AGNOSTIC", "1");
+    auto store = std::shared_ptr<Store> (SQLiteStore::Create (":memory:"));
+    Cortext::Config cfg;
+    auto ctx = Cortext::Create (cfg, store);
+
+    for (int i = 0; i < 10; ++i)
+      {
+        (void)ctx->ProcessTextAt (
+            "Daily note entry number " + std::to_string (i)
+                + " about gardening and coffee.",
+            "src", static_cast<std::uint64_t> (1000 + i * 1000),
+            Retention::Durable);
+      }
+    const std::string query_text = "What did we discuss about coffee?";
+    std::vector<float> emb_beta0;
+    {
+      cortext::testing::ScopedEnvVar ab ("CORTEXT_ANISOTROPY_BETA", "0");
+      const auto out0
+          = ctx->ProcessTextAt (query_text, "src", 50000, Retention::Ephemeral);
+      emb_beta0 = out0.embedding;
+    }
+    std::vector<float> emb_beta70;
+    {
+      cortext::testing::ScopedEnvVar ab ("CORTEXT_ANISOTROPY_BETA", "0.70");
+      const auto out70
+          = ctx->ProcessTextAt (query_text, "src", 51000, Retention::Ephemeral);
+      emb_beta70 = out70.embedding;
+      REQUIRE (out70.output.operation_ms.count ("GraphRetrieve.rank1_proj_ms")
+               == 1);
+    }
+    REQUIRE_FALSE (emb_beta0.empty ());
+    REQUIRE (emb_beta70.size () == emb_beta0.size ());
+    for (std::size_t i = 0; i < emb_beta0.size (); ++i)
+      {
+        REQUIRE (emb_beta70[i] == Catch::Approx (emb_beta0[i]).margin (1e-6f));
+      }
+  }
 }

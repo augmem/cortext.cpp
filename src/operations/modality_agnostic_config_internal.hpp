@@ -11,16 +11,21 @@
 //   - Standing directives default to `embedding` mode (modality-agnostic
 //     embedding-space directive detector + pure dense cosine ranking, zero
 //     English regex or BM25), overridable via CORTEXT_STANDING_MODE=off|embedding|text.
+//   - Rank-1 store-wide anisotropy projection (P = I - beta * mu_hat * mu_hat^T)
+//     defaults to enabled (overridable via CORTEXT_ANISOTROPY_BETA in [0.0, 1.0];
+//     0.0 disables).
 //
 // When CORTEXT_MODALITY_AGNOSTIC is unset or 0:
 //   - Legacy defaults hold (FTS5 enabled, cross-modal seeds enabled, standing
-//     directives in `text` mode) so existing AIST behavior and tests are
-//     unchanged, while each channel remains individually controllable via
-//     CORTEXT_DISABLE_LEXICAL_SEEDS, CORTEXT_DISABLE_CROSS_MODAL_SEEDS, and
-//     CORTEXT_STANDING_MODE.
+//     directives in `text` mode, anisotropy projection beta=0.0) so existing
+//     AIST behavior and tests are unchanged, while each channel remains
+//     individually controllable via CORTEXT_DISABLE_LEXICAL_SEEDS,
+//     CORTEXT_DISABLE_CROSS_MODAL_SEEDS, CORTEXT_STANDING_MODE, and
+//     CORTEXT_ANISOTROPY_BETA.
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdlib>
 #include <optional>
 #include <string>
@@ -71,6 +76,31 @@ ParseEnvBool (const char *name)
       return false;
     }
   return std::nullopt;
+}
+
+inline std::optional<double>
+ParseEnvDouble (const char *name)
+{
+  const char *val = std::getenv (name);
+  if (val == nullptr || *val == '\0')
+    {
+      return std::nullopt;
+    }
+  char *end = nullptr;
+  const double parsed = std::strtod (val, &end);
+  if (end == val || !std::isfinite (parsed))
+    {
+      return std::nullopt;
+    }
+  while (*end != '\0' && std::isspace (static_cast<unsigned char> (*end)))
+    {
+      ++end;
+    }
+  if (*end != '\0')
+    {
+      return std::nullopt;
+    }
+  return parsed;
 }
 
 } // namespace detail
@@ -147,6 +177,21 @@ StandingModeName (StandingMode mode)
       return "text";
     }
   return "text";
+}
+
+/// Rank-1 unified anisotropy projection strength beta in [0.0, 1.0].
+/// Reads CORTEXT_ANISOTROPY_BETA when set (0.0 disables); otherwise defaults
+/// to 0.70 when CORTEXT_MODALITY_AGNOSTIC=1 and 0.0 when off.
+inline double
+AnisotropyProjectionBeta ()
+{
+  constexpr double kDefaultModalityAgnosticBeta = 0.70;
+  if (const auto override_beta
+      = detail::ParseEnvDouble ("CORTEXT_ANISOTROPY_BETA"))
+    {
+      return std::clamp (*override_beta, 0.0, 1.0);
+    }
+  return ModalityAgnosticEnabled () ? kDefaultModalityAgnosticBeta : 0.0;
 }
 
 } // namespace cortext::operations::modality_agnostic_internal

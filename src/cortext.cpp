@@ -1696,6 +1696,36 @@ FitEvidenceToBudget (Store *store, ObjectStore *object_store,
                     "ORDER BY s.memory_id, s.serial_position, s.signal_id",
                     params);
           const int dim = static_cast<int> (query->size ());
+          // Mirror active Rank-1 anisotropy projection (if any) when ranking
+          // multi-signal members under EvidenceBudget, without mutating
+          // `query` or `Context::embedding`.
+          const auto &anisotropy_trace
+              = operations::retrieval_trace::GetLastAnisotropyProjection ();
+          bool use_centered = false;
+          Eigen::VectorXf mu_hat;
+          Eigen::VectorXf q_proj;
+          double beta_d = 0.0;
+          double q_proj_dot_mu = 0.0;
+          double beta_quad = 0.0;
+          if (anisotropy_trace.beta > 0.0f
+              && static_cast<int> (anisotropy_trace.mu_hat.size ()) == dim)
+            {
+              mu_hat = Eigen::Map<const Eigen::VectorXf> (
+                  anisotropy_trace.mu_hat.data (), dim);
+              beta_d = std::clamp (static_cast<double> (anisotropy_trace.beta),
+                                   0.0, 1.0);
+              const float q_dot_mu = mu_hat.dot (*query);
+              Eigen::VectorXf q_prime
+                  = *query - static_cast<float> (beta_d) * q_dot_mu * mu_hat;
+              const float q_prime_norm = q_prime.norm ();
+              if (std::isfinite (q_prime_norm) && q_prime_norm > 1e-6f)
+                {
+                  q_proj = q_prime / q_prime_norm;
+                  q_proj_dot_mu = static_cast<double> (q_proj.dot (mu_hat));
+                  beta_quad = beta_d * (2.0 - beta_d);
+                  use_centered = true;
+                }
+            }
           Eigen::VectorXf vec;
           for (const auto &row : rows)
             {
@@ -1714,8 +1744,28 @@ FitEvidenceToBudget (Store *store, ObjectStore *object_store,
                   const float n = vec.norm ();
                   if (n > 0.0f)
                     {
-                      member.score = static_cast<double> (
-                          query->dot (vec) / (query_norm * n));
+                      if (use_centered)
+                        {
+                          const double dot_qv
+                              = static_cast<double> (q_proj.dot (vec));
+                          const double dot_muv
+                              = static_cast<double> (mu_hat.dot (vec));
+                          const double norm_sq
+                              = static_cast<double> (vec.squaredNorm ());
+                          const double num
+                              = dot_qv - beta_d * dot_muv * q_proj_dot_mu;
+                          const double denom_sq
+                              = norm_sq - beta_quad * dot_muv * dot_muv;
+                          member.score
+                              = (denom_sq > 1e-12)
+                                    ? (num / std::sqrt (denom_sq))
+                                    : 0.0;
+                        }
+                      else
+                        {
+                          member.score = static_cast<double> (
+                              query->dot (vec) / (query_norm * n));
+                        }
                       member.has_vector = true;
                     }
                 }

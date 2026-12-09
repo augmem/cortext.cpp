@@ -176,6 +176,8 @@ struct DetachedProcessorCaches
       std::vector<ProcessorContext::RetrievalSurfaceSourceIndexEntry>>
       retrieval_surface_source_index;
   std::unordered_set<std::string> retrieval_surface_source_index_dirty;
+  Eigen::VectorXf ltm_embedding_sum;
+  std::size_t ltm_embedding_count = 0;
 };
 
 DetachedProcessorCaches
@@ -209,6 +211,7 @@ ClearDbDerivedProcessorCaches (ProcessorContext &ctx)
   ctx.retrieval_surface_embedding_index = {};
   ctx.retrieval_surface_source_index = {};
   ctx.retrieval_surface_source_index_dirty = {};
+  ctx.ClearLtmEmbeddingMean ();
 }
 
 // Moves the DB-derived caches ClearDbDerivedProcessorCaches drops, except the
@@ -226,6 +229,9 @@ DetachDbDerivedProcessorCaches (ProcessorContext &ctx)
       = std::move (ctx.retrieval_surface_source_index);
   caches.retrieval_surface_source_index_dirty
       = std::move (ctx.retrieval_surface_source_index_dirty);
+  caches.ltm_embedding_sum = std::move (ctx.ltm_embedding_sum);
+  caches.ltm_embedding_count = ctx.ltm_embedding_count;
+  ctx.ClearLtmEmbeddingMean ();
   return caches;
 }
 
@@ -277,6 +283,9 @@ RestoreDbDerivedProcessorCaches (ProcessorContext &ctx,
       = std::move (caches.retrieval_surface_source_index);
   ctx.retrieval_surface_source_index_dirty
       = std::move (caches.retrieval_surface_source_index_dirty);
+  ctx.ltm_embedding_sum = std::move (caches.ltm_embedding_sum);
+  ctx.ltm_embedding_count = caches.ltm_embedding_count;
+  caches.ltm_embedding_count = 0;
 }
 
 void
@@ -297,6 +306,8 @@ DetachRebuildableProcessorCaches (ProcessorContext &ctx)
       = std::move (ctx.retrieval_surface_source_index);
   caches.retrieval_surface_source_index_dirty
       = std::move (ctx.retrieval_surface_source_index_dirty);
+  caches.ltm_embedding_sum = std::move (ctx.ltm_embedding_sum);
+  caches.ltm_embedding_count = ctx.ltm_embedding_count;
   ClearRebuildableProcessorCaches (ctx);
   return caches;
 }
@@ -313,6 +324,9 @@ RestoreRebuildableProcessorCaches (ProcessorContext &ctx,
       = std::move (caches.retrieval_surface_source_index);
   ctx.retrieval_surface_source_index_dirty
       = std::move (caches.retrieval_surface_source_index_dirty);
+  ctx.ltm_embedding_sum = std::move (caches.ltm_embedding_sum);
+  ctx.ltm_embedding_count = caches.ltm_embedding_count;
+  caches.ltm_embedding_count = 0;
 }
 
 class ScopedProcessorCacheDetach
@@ -2225,6 +2239,7 @@ LoadRetrievalSurfaceCache (Store &store, ProcessorContext &ctx,
       ctx.retrieval_surface_embedding_index.clear ();
       ctx.retrieval_surface_source_index.clear ();
       ctx.retrieval_surface_source_index_dirty.clear ();
+      ctx.ClearLtmEmbeddingMean ();
           std::unordered_map<long long, long long> base_embedding_ids;
 
       const long long constructive_recall_enabled

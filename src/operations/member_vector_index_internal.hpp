@@ -74,6 +74,17 @@ std::vector<std::pair<long long, float> >
 Search (const internal::MemberVectorIndex &index,
         const Eigen::VectorXf &query, std::size_t limit);
 
+/// The `limit` best members by Rank-1 centered cosine to `query_proj`
+/// (already projected and unit-normalized) under unit mean `mu_hat` and
+/// strength `beta`. Runs the quantized int8 scan with `query_proj` over an
+/// over-fetched candidate pool, then rescores those candidates in exact
+/// centered cosine from their resident int8 codes (zero extra SQL).
+std::vector<std::pair<long long, float> >
+SearchCentered (const internal::MemberVectorIndex &index,
+                const Eigen::VectorXf &query_proj,
+                const Eigen::VectorXf &mu_hat, float beta,
+                std::size_t limit);
+
 /// Marks a member dropped (its signal left the store or its memory).
 void Drop (internal::MemberVectorIndex &index, long long signal_id);
 

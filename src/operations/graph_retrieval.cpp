@@ -139,6 +139,66 @@ Cosine (const Eigen::VectorXf &a, const Eigen::VectorXf &b)
   return static_cast<double> (a.dot (b)) / denom;
 }
 
+struct Rank1AnisotropyProjection
+{
+  Eigen::VectorXf mu_hat;
+  Eigen::VectorXf q_proj;
+  double beta = 0.0;
+  double q_proj_dot_mu = 0.0;
+  double beta_quad = 0.0; // beta * (2 - beta)
+};
+
+template <typename Derived>
+double
+CosineCentered (const Rank1AnisotropyProjection &proj,
+                const Eigen::MatrixBase<Derived> &target)
+{
+  if (proj.q_proj.size () == 0 || target.size () != proj.q_proj.size ())
+    {
+      return 0.0;
+    }
+  const double dot_qv = static_cast<double> (proj.q_proj.dot (target));
+  const double dot_muv = static_cast<double> (proj.mu_hat.dot (target));
+  const double norm_sq = static_cast<double> (target.squaredNorm ());
+  const double num = dot_qv - proj.beta * dot_muv * proj.q_proj_dot_mu;
+  const double denom_sq = norm_sq - proj.beta_quad * dot_muv * dot_muv;
+  if (!(denom_sq > 1e-12))
+    {
+      return 0.0;
+    }
+  return num / std::sqrt (denom_sq);
+}
+
+bool
+TryBuildRank1Projection (const ProcessorContext &p_ctx,
+                         const Eigen::VectorXf &query, double beta,
+                         Rank1AnisotropyProjection &out)
+{
+  if (beta <= 0.0 || query.size () <= 0)
+    {
+      return false;
+    }
+  const double clamped_beta = std::clamp (beta, 0.0, 1.0);
+  if (!historical_surface_search_cache_internal::TryUnitMean (
+          p_ctx, static_cast<int> (query.size ()), out.mu_hat))
+    {
+      return false;
+    }
+  const float q_dot_mu = out.mu_hat.dot (query);
+  Eigen::VectorXf q_prime
+      = query - static_cast<float> (clamped_beta) * q_dot_mu * out.mu_hat;
+  const float q_prime_norm = q_prime.norm ();
+  if (!std::isfinite (q_prime_norm) || q_prime_norm <= 1e-6f)
+    {
+      return false;
+    }
+  out.q_proj = q_prime / q_prime_norm;
+  out.beta = clamped_beta;
+  out.q_proj_dot_mu = static_cast<double> (out.q_proj.dot (out.mu_hat));
+  out.beta_quad = clamped_beta * (2.0 - clamped_beta);
+  return true;
+}
+
 bool
 AnyToEmbedding (const std::any &value, int expected_dim, Eigen::VectorXf &out)
 {
@@ -465,7 +525,9 @@ std::optional<std::vector<std::map<std::string, std::any>>>
 LoadHistoricalSeedRowsFromCache (
     const ProcessorContext &p_ctx, const Eigen::VectorXf &query_embedding,
     long long exclusion_ts, int candidate_limit,
-    double duplicate_threshold, SeedCacheProfile *profile)
+    double duplicate_threshold, SeedCacheProfile *profile,
+    const Rank1AnisotropyProjection *anisotropy = nullptr,
+    double *rank1_proj_ms = nullptr)
 {
   const auto state
       = historical_surface_search_cache_internal::Find (p_ctx);
@@ -488,8 +550,18 @@ LoadHistoricalSeedRowsFromCache (
       distance_scratch.resize (embedding_count);
       for (std::size_t index = 0; index < embedding_count; ++index)
         distance_scratch[index]
-            = historical_surface_search_cache_internal::RowSquaredDistance (
-                state->entries[index].embedding, query_embedding);
+            = anisotropy != nullptr
+                  ? (1.0f
+                     - static_cast<float> (CosineCentered (
+                         *anisotropy, state->entries[index].embedding.View ())))
+                  : historical_surface_search_cache_internal::
+                        RowSquaredDistance (state->entries[index].embedding,
+                                            query_embedding);
+      if (anisotropy != nullptr && rank1_proj_ms != nullptr)
+        *rank1_proj_ms += std::chrono::duration<double, std::milli> (
+                              std::chrono::steady_clock::now ()
+                              - distance_started)
+                              .count ();
       profile->distance_rows += embedding_count;
       AddSeedCachePhaseTime (profile, &SeedCacheProfile::distance_ms,
                              distance_started);
@@ -547,10 +619,22 @@ LoadHistoricalSeedRowsFromCache (
       const auto distance_started = std::chrono::steady_clock::now ();
       for (auto &candidate : ranked)
         {
-          candidate.distance = historical_surface_search_cache_internal::
-              RowBlockSquaredDistance (state->entries[candidate.index].embedding,
-                                       query_embedding);
+          candidate.distance
+              = anisotropy != nullptr
+                    ? (1.0f
+                       - static_cast<float> (CosineCentered (
+                           *anisotropy,
+                           state->entries[candidate.index].embedding.View ())))
+                    : historical_surface_search_cache_internal::
+                          RowBlockSquaredDistance (
+                              state->entries[candidate.index].embedding,
+                              query_embedding);
         }
+      if (anisotropy != nullptr && rank1_proj_ms != nullptr)
+        *rank1_proj_ms += std::chrono::duration<double, std::milli> (
+                              std::chrono::steady_clock::now ()
+                              - distance_started)
+                              .count ();
       if (profile)
         profile->distance_rows += ranked.size ();
       AddSeedCachePhaseTime (profile, &SeedCacheProfile::distance_ms,
@@ -619,7 +703,9 @@ LoadCurrentSeedRowsFromCacheRoute (
     double duplicate_threshold, SeedCacheProfile *profile,
     bool sparse_route_enabled,
     bool sqlite_sparse_route_enabled,
-    std::size_t sparse_route_capacity)
+    std::size_t sparse_route_capacity,
+    const Rank1AnisotropyProjection *anisotropy = nullptr,
+    double *rank1_proj_ms = nullptr)
 {
   const auto state
       = historical_surface_search_cache_internal::Find (p_ctx);
@@ -716,10 +802,29 @@ LoadCurrentSeedRowsFromCacheRoute (
   if (!use_sparse_route)
     {
       distance_scratch.resize (entry_count);
-      for (std::size_t index = 0; index < entry_count; ++index)
-        distance_scratch[index]
-            = (state->current_entries[index].embedding.View () - query_embedding)
-                  .squaredNorm ();
+      if (anisotropy != nullptr)
+        {
+          const auto rescore_started = std::chrono::steady_clock::now ();
+          for (std::size_t index = 0; index < entry_count; ++index)
+            distance_scratch[index]
+                = 1.0f
+                  - static_cast<float> (CosineCentered (
+                      *anisotropy,
+                      state->current_entries[index].embedding.View ()));
+          if (rank1_proj_ms != nullptr)
+            *rank1_proj_ms += std::chrono::duration<double, std::milli> (
+                                  std::chrono::steady_clock::now ()
+                                  - rescore_started)
+                                  .count ();
+        }
+      else
+        {
+          for (std::size_t index = 0; index < entry_count; ++index)
+            distance_scratch[index]
+                = (state->current_entries[index].embedding.View ()
+                   - query_embedding)
+                      .squaredNorm ();
+        }
     }
   if (profile)
     profile->distance_rows
@@ -733,6 +838,7 @@ LoadCurrentSeedRowsFromCacheRoute (
                                    : entry_count);
   const std::size_t eligibility_count
       = use_sparse_route ? candidate_indices.size () : entry_count;
+  const auto sparse_rescore_started = std::chrono::steady_clock::now ();
   for (std::size_t candidate_index = 0;
        candidate_index < eligibility_count; ++candidate_index)
     {
@@ -752,11 +858,22 @@ LoadCurrentSeedRowsFromCacheRoute (
       if (surface.kind != "LONG_TERM" || !surface.vector_seed_eligible
           || surface.start_ts >= exclusion_ts)
         continue;
-      ranked.push_back (
-          { index, use_sparse_route
-                       ? (entry.embedding.View () - query_embedding).squaredNorm ()
-                       : distance_scratch[index] });
+      const float distance
+          = use_sparse_route
+                ? (anisotropy != nullptr
+                       ? (1.0f
+                          - static_cast<float> (CosineCentered (
+                              *anisotropy, entry.embedding.View ())))
+                       : (entry.embedding.View () - query_embedding)
+                             .squaredNorm ())
+                : distance_scratch[index];
+      ranked.push_back ({ index, distance });
     }
+  if (use_sparse_route && anisotropy != nullptr && rank1_proj_ms != nullptr)
+    *rank1_proj_ms += std::chrono::duration<double, std::milli> (
+                          std::chrono::steady_clock::now ()
+                          - sparse_rescore_started)
+                          .count ();
   if (profile)
     {
       profile->eligibility_rows += eligibility_count;
@@ -842,13 +959,15 @@ LoadCurrentSeedRowsFromCache (
     double duplicate_threshold, SeedCacheProfile *profile,
     bool sparse_route_enabled,
     bool sqlite_sparse_route_enabled,
-    std::size_t sparse_route_capacity)
+    std::size_t sparse_route_capacity,
+    const Rank1AnisotropyProjection *anisotropy = nullptr,
+    double *rank1_proj_ms = nullptr)
 {
   auto rows = LoadCurrentSeedRowsFromCacheRoute (
       store, p_ctx, query_embedding, exclusion_ts, candidate_limit,
       duplicate_threshold, profile,
       sparse_route_enabled, sqlite_sparse_route_enabled,
-      sparse_route_capacity);
+      sparse_route_capacity, anisotropy, rank1_proj_ms);
   if (rows || !sparse_route_enabled)
     return rows;
   if (profile)
@@ -856,14 +975,16 @@ LoadCurrentSeedRowsFromCache (
   return LoadCurrentSeedRowsFromCacheRoute (
       store, p_ctx, query_embedding, exclusion_ts, candidate_limit,
       duplicate_threshold, profile, false, false,
-      sparse_route_capacity);
+      sparse_route_capacity, anisotropy, rank1_proj_ms);
 }
 
 std::optional<std::vector<std::map<std::string, std::any>>>
 LoadCurrentSeedRowsFromProcessorSurface (
     const ProcessorContext &p_ctx, const Eigen::VectorXf &query_embedding,
     long long exclusion_ts, int candidate_limit,
-    double duplicate_threshold)
+    double duplicate_threshold,
+    const Rank1AnisotropyProjection *anisotropy = nullptr,
+    double *rank1_proj_ms = nullptr)
 {
   const int embedding_dim = static_cast<int> (query_embedding.size ());
   if (embedding_dim <= 0 || candidate_limit <= 0)
@@ -873,6 +994,7 @@ LoadCurrentSeedRowsFromProcessorSurface (
 
   std::vector<historical_surface_search_cache_internal::RankedEntry> ranked;
   ranked.reserve (p_ctx.retrieval_surface_cache.size ());
+  const auto rescore_started = std::chrono::steady_clock::now ();
   for (std::size_t index = 0; index < p_ctx.retrieval_surface_cache.size ();
       ++index)
     {
@@ -887,9 +1009,18 @@ LoadCurrentSeedRowsFromProcessorSurface (
         {
           return std::nullopt;
         }
-      ranked.push_back (
-          { index, (surface.embedding.View () - query_embedding).squaredNorm () });
+      const float distance
+          = anisotropy != nullptr
+                ? (1.0f
+                   - static_cast<float> (CosineCentered (
+                       *anisotropy, surface.embedding.View ())))
+                : (surface.embedding.View () - query_embedding).squaredNorm ();
+      ranked.push_back ({ index, distance });
     }
+  if (anisotropy != nullptr && rank1_proj_ms != nullptr)
+    *rank1_proj_ms += std::chrono::duration<double, std::milli> (
+                          std::chrono::steady_clock::now () - rescore_started)
+                          .count ();
   std::sort (ranked.begin (), ranked.end (), [&p_ctx] (const auto &a,
                                                         const auto &b) {
     if (a.distance != b.distance)
@@ -1509,7 +1640,8 @@ std::vector<std::pair<long long, double> >
 SearchMemberVectors (ProcessorContext &p_ctx, Transaction &tx,
                      const Eigen::VectorXf &query, int embedding_dim,
                      std::size_t limit, std::size_t *index_size,
-                     std::size_t *refresh_rows, double *warm_wait_ms)
+                     std::size_t *refresh_rows, double *warm_wait_ms,
+                     const Rank1AnisotropyProjection *anisotropy = nullptr)
 {
   namespace members = member_vector_index_internal;
   if (!p_ctx.member_vector_index)
@@ -1523,7 +1655,12 @@ SearchMemberVectors (ProcessorContext &p_ctx, Transaction &tx,
   if (index_size)
     *index_size = index.signal_ids.size ();
   // Over-fetch: several best members can share one memory.
-  const auto hits = members::Search (index, query, limit * 4);
+  const auto hits
+      = anisotropy != nullptr
+            ? members::SearchCentered (
+                  index, anisotropy->q_proj, anisotropy->mu_hat,
+                  static_cast<float> (anisotropy->beta), limit * 4)
+            : members::Search (index, query, limit * 4);
   if (hits.empty ())
     return {};
   std::string ids;
@@ -1759,7 +1896,8 @@ std::vector<retrieval_trace::StandingPick>
 SelectStandingSignals (const ProcessorContext &p_ctx, Transaction &tx,
                        const Signal &signal, long long exclusion_ts,
                        int embedding_dim, double rrf_k,
-                       modality_agnostic_internal::StandingMode mode)
+                       modality_agnostic_internal::StandingMode mode,
+                       const Rank1AnisotropyProjection *anisotropy = nullptr)
 {
   namespace standing = standing_memory_internal;
   if (mode == modality_agnostic_internal::StandingMode::Off)
@@ -1778,6 +1916,9 @@ SelectStandingSignals (const ProcessorContext &p_ctx, Transaction &tx,
   dense.reserve (rows.size ());
   members.reserve (rows.size ());
   Eigen::VectorXf vec;
+  const bool use_centered
+      = mode == modality_agnostic_internal::StandingMode::Embedding
+        && anisotropy != nullptr;
   for (const auto &row : rows)
     {
       const long long signal_id = AnyLongLong (row, "signal_id");
@@ -1789,8 +1930,11 @@ SelectStandingSignals (const ProcessorContext &p_ctx, Transaction &tx,
       const auto emb = row.find ("embedding");
       const bool own = emb != row.end () && emb->second.has_value ()
                        && AnyToEmbedding (emb->second, embedding_dim, vec);
-      dense.emplace_back (signal_id, Cosine (signal.embedding,
-                                             own ? vec : candidate->embedding));
+      const Eigen::VectorXf &target_vec = own ? vec : candidate->embedding;
+      const double score
+          = use_centered ? CosineCentered (*anisotropy, target_vec)
+                         : Cosine (signal.embedding, target_vec);
+      dense.emplace_back (signal_id, score);
       memory_of[signal_id] = memory_id;
       if (mode == modality_agnostic_internal::StandingMode::Text)
         {
@@ -1964,6 +2108,7 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
   retrieval_trace::ClearLastSelectedEmbeddingOrder ();
   retrieval_trace::ClearLastRankedCandidates ();
   retrieval_trace::ClearLastStandingPicks ();
+  retrieval_trace::ClearLastAnisotropyProjection ();
   retrieval_trace::ClearLastSeedCandidates ();
   retrieval_trace::ClearLastExactSeedCandidates ();
   retrieval_trace::ClearLastRejectedCandidates ();
@@ -2064,6 +2209,43 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
   };
   auto &p_ctx = context.GetProcessorContext ();
 
+  // Rank-1 unified store-wide anisotropy projection (P = I - beta * mu_hat * mu_hat^T)
+  // for ephemeral queries only. Keeps signal.embedding completely untouched so
+  // MniGate / InterruptGate / Context::embedding stay in canonical encoder space.
+  double rank1_proj_ms = 0.0;
+  Rank1AnisotropyProjection anisotropy_proj;
+  bool anisotropy_active = false;
+  if (signal.retention == Retention::Ephemeral && embedding_dim > 0)
+    {
+      const double configured_beta
+          = modality_agnostic_internal::AnisotropyProjectionBeta ();
+      if (configured_beta > 0.0)
+        {
+          const auto proj_started = std::chrono::steady_clock::now ();
+          anisotropy_active = TryBuildRank1Projection (
+              p_ctx, signal.embedding, configured_beta, anisotropy_proj);
+          rank1_proj_ms += std::chrono::duration<double, std::milli> (
+                               std::chrono::steady_clock::now () - proj_started)
+                               .count ();
+          if (anisotropy_active)
+            {
+              retrieval_trace::SetLastAnisotropyProjection (
+                  ToFloatVector (anisotropy_proj.mu_hat),
+                  static_cast<float> (anisotropy_proj.beta));
+              telemetry::AddCounter (
+                  "cortext.retrieval.anisotropy_proj_queries_total", 1);
+            }
+        }
+    }
+  const Rank1AnisotropyProjection *anisotropy_ptr
+      = anisotropy_active ? &anisotropy_proj : nullptr;
+  const Eigen::VectorXf &retrieval_query_embedding
+      = anisotropy_active ? anisotropy_proj.q_proj : signal.embedding;
+  const auto score_cosine = [&] (const Eigen::VectorXf &target) {
+    return anisotropy_active ? CosineCentered (anisotropy_proj, target)
+                             : Cosine (signal.embedding, target);
+  };
+
   std::vector<std::map<std::string, std::any>> rows;
   std::unordered_set<long long> seen_seed_memory_ids;
   bool sql_fallback_rows_current = false;
@@ -2085,12 +2267,12 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
   if (cache_surface_usable (surface_search_state))
     {
       auto current_knn_rows = LoadCurrentSeedRowsFromCache (
-          context.GetStore (), p_ctx, signal.embedding,
+          context.GetStore (), p_ctx, retrieval_query_embedding,
           static_cast<long long> (exclusion_ts),
           seed_search_limit, duplicate_threshold,
           seed_cache_profile_ptr, any_sparse_route_enabled,
           sqlite_sparse_route_enabled,
-          sparse_route_capacity);
+          sparse_route_capacity, anisotropy_ptr, &rank1_proj_ms);
       std::optional<std::vector<std::map<std::string, std::any>>>
           historical_knn_rows;
       if (any_sparse_route_enabled
@@ -2099,9 +2281,10 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
             = std::vector<std::map<std::string, std::any>>{};
       else
         historical_knn_rows = LoadHistoricalSeedRowsFromCache (
-            p_ctx, signal.embedding, static_cast<long long> (exclusion_ts),
+            p_ctx, retrieval_query_embedding,
+            static_cast<long long> (exclusion_ts),
             seed_search_limit, duplicate_threshold,
-            seed_cache_profile_ptr);
+            seed_cache_profile_ptr, anisotropy_ptr, &rank1_proj_ms);
       if (current_knn_rows && historical_knn_rows)
         {
           cache_search_available = true;
@@ -2196,11 +2379,11 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
           surface_search_state
               = historical_surface_search_cache_internal::Find (p_ctx);
           if (auto current_knn_rows = LoadCurrentSeedRowsFromCache (
-                  context.GetStore (), p_ctx, signal.embedding,
+                  context.GetStore (), p_ctx, retrieval_query_embedding,
                   static_cast<long long> (exclusion_ts), seed_search_limit,
                   duplicate_threshold, nullptr,
                   any_sparse_route_enabled, sqlite_sparse_route_enabled,
-                  sparse_route_capacity))
+                  sparse_route_capacity, anisotropy_ptr, &rank1_proj_ms))
             {
               cache_search_available = true;
               AppendUniqueRows (rows, std::move (*current_knn_rows),
@@ -2209,9 +2392,9 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
         }
       else if (auto processor_rows
                = LoadCurrentSeedRowsFromProcessorSurface (
-                   p_ctx, signal.embedding,
+                   p_ctx, retrieval_query_embedding,
                    static_cast<long long> (exclusion_ts), seed_search_limit,
-                   duplicate_threshold))
+                   duplicate_threshold, anisotropy_ptr, &rank1_proj_ms))
         {
           cache_search_available = true;
           AppendUniqueRows (rows, std::move (*processor_rows),
@@ -2274,7 +2457,8 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
       try
         {
           auto fallback_rows = LoadEligibleSeedRowsFromSqlFallback (
-              tx, signal.embedding, static_cast<long long> (exclusion_ts),
+              tx, retrieval_query_embedding,
+              static_cast<long long> (exclusion_ts),
               seed_limit, fallback_materialization_limit,
               duplicate_threshold,
               constructive_recall_enabled,
@@ -2308,10 +2492,10 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
           ScopedFamilyExactComparisonCounter exact_control_family_scope (
               &exact_control_family_budget);
           exact_control_rows = LoadCurrentSeedRowsFromCache (
-              context.GetStore (), p_ctx, signal.embedding,
+              context.GetStore (), p_ctx, retrieval_query_embedding,
               static_cast<long long> (exclusion_ts), seed_search_limit,
               duplicate_threshold, nullptr, false,
-              false, sparse_route_capacity);
+              false, sparse_route_capacity, anisotropy_ptr, nullptr);
         }
     }
   else if (capture_sparse_exact_control && !rows.empty ())
@@ -2349,8 +2533,7 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
               (void)RefreshCandidateToCurrentSurface (
                   tx, candidate, embedding_dim);
           }
-        candidate.seed_score = core::Map01 (
-            Cosine (signal.embedding, candidate.embedding));
+        candidate.seed_score = core::Map01 (score_cosine (candidate.embedding));
         candidate.score = core::Clamp (candidate.seed_score, 0.0, 1.0);
         result.push_back (std::move (candidate));
       }
@@ -2411,11 +2594,11 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
       std::vector<std::pair<long long, double> > hits;
       try
         {
-          hits = SearchMemberVectors (p_ctx, tx, signal.embedding,
+          hits = SearchMemberVectors (p_ctx, tx, retrieval_query_embedding,
                                       embedding_dim, member_cfg.limit,
                                       &member_index_size,
                                       &member_refresh_rows,
-                                      &member_warm_wait_ms);
+                                      &member_warm_wait_ms, anisotropy_ptr);
         }
       catch (const std::exception &e)
         {
@@ -2451,8 +2634,8 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
               if (!candidate)
                 continue;
               candidate->seed_score = std::max (
-                  member_score, core::Map01 (Cosine (signal.embedding,
-                                                     candidate->embedding)));
+                  member_score,
+                  core::Map01 (score_cosine (candidate->embedding)));
               candidate->score = core::Clamp (candidate->seed_score, 0.0, 1.0);
               seeded_at.emplace (memory_id, seeded.size ());
               seeded.push_back (std::move (*candidate));
@@ -2538,7 +2721,7 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
           if (candidates.count (hit.memory_id) != 0)
             continue;
           candidate->seed_score = core::Map01 (
-              Cosine (signal.embedding, candidate->embedding));
+              score_cosine (candidate->embedding));
           candidate->score = core::Clamp (candidate->seed_score, 0.0, 1.0);
           InsertOrBoost (candidates, std::move (*candidate));
           ++lexical_added;
@@ -2598,7 +2781,7 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
               if (candidates.count (hit.memory_id) != 0)
                 continue;
               candidate->seed_score = core::Map01 (
-                  Cosine (signal.embedding, candidate->embedding));
+                  score_cosine (candidate->embedding));
               candidate->score = core::Clamp (candidate->seed_score, 0.0, 1.0);
               InsertOrBoost (candidates, std::move (*candidate));
               ++xmodal_added;
@@ -2660,7 +2843,7 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
           if (candidates.count (hit.memory_id) != 0)
             continue;
           candidate->seed_score
-              = core::Map01 (Cosine (signal.embedding, candidate->embedding));
+              = core::Map01 (score_cosine (candidate->embedding));
           candidate->score = core::Clamp (candidate->seed_score, 0.0, 1.0);
           InsertOrBoost (candidates, std::move (*candidate));
           ++temporal_added;
@@ -2765,7 +2948,8 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
             {
               standing_ids = SelectStandingSignals (
                   p_ctx, tx, signal, static_cast<long long> (exclusion_ts),
-                  embedding_dim, lexical_cfg.rrf_k, standing_mode);
+                  embedding_dim, lexical_cfg.rrf_k, standing_mode,
+                  anisotropy_ptr);
             }
           catch (const std::exception &e)
             {
@@ -2885,6 +3069,7 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
       context.AddOperationTiming ("GraphRetrieve.rows_visited_activity",
                                   rows_visited > 0 ? 1.0 : 0.0);
     }
+  context.AddOperationTiming ("GraphRetrieve.rank1_proj_ms", rank1_proj_ms);
   context.AddOperationTiming (
       "GraphRetrieve.total",
       std::chrono::duration<double, std::milli> (
@@ -2895,7 +3080,10 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
     telemetry::Attribute::Int64 ("selected_count",
                                  static_cast<int64_t> (ranked.size ())),
     telemetry::Attribute::Int64 ("seed_count",
-                                 static_cast<int64_t> (seeded.size ()))
+                                 static_cast<int64_t> (seeded.size ())),
+    telemetry::Attribute::Double (
+        "cortext.retrieval.anisotropy_beta",
+        anisotropy_active ? anisotropy_proj.beta : 0.0)
   });
 }
 

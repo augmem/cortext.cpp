@@ -111,6 +111,14 @@ struct StandingPick
 void ClearLastStandingPicks ();
 void SetLastStandingPicks (const std::vector<StandingPick> &picks);
 const std::vector<StandingPick> &GetLastStandingPicks ();
+struct AnisotropyProjectionTrace
+{
+  std::vector<float> mu_hat;
+  float beta = 0.0f;
+};
+void ClearLastAnisotropyProjection ();
+void SetLastAnisotropyProjection (std::vector<float> mu_hat, float beta);
+const AnisotropyProjectionTrace &GetLastAnisotropyProjection ();
 void ClearLastRankedCandidates ();
 void SetLastRankedCandidates (const std::vector<RankedCandidate> &candidates);
 const std::vector<RankedCandidate> &GetLastRankedCandidates ();
