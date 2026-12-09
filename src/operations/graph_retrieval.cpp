@@ -8,6 +8,7 @@
 #include "../store/memory_text_index_internal.hpp"
 #include "retrieval_trace_state.hpp"
 #include "member_vector_index_internal.hpp"
+#include "modality_agnostic_config_internal.hpp"
 #include "standing_memory_internal.hpp"
 #include "temporal_seed_internal.hpp"
 #include "cortext/core/knobs.hpp"
@@ -1395,7 +1396,8 @@ LoadLexicalSeedConfig ()
 {
   namespace env = internal::experimental_env;
   LexicalSeedConfig cfg;
-  cfg.enabled = env::Int ("CORTEXT_LEXICAL_SEEDS").value_or (1) != 0;
+  cfg.enabled = modality_agnostic_internal::LexicalChannelEnabled ()
+                && env::Int ("CORTEXT_LEXICAL_SEEDS").value_or (1) != 0;
   cfg.limit = static_cast<std::size_t> (
       std::max (0, env::Int ("CORTEXT_LEXICAL_LIMIT").value_or (20)));
   cfg.search.max_terms = static_cast<std::size_t> (std::max (
@@ -1465,7 +1467,8 @@ LoadCrossModalSeedConfig ()
 {
   namespace env = internal::experimental_env;
   CrossModalSeedConfig cfg;
-  cfg.enabled = env::Int ("CORTEXT_XMODAL_SEEDS").value_or (1) != 0;
+  cfg.enabled = modality_agnostic_internal::CrossModalChannelEnabled ()
+                && env::Int ("CORTEXT_XMODAL_SEEDS").value_or (1) != 0;
   cfg.limit = static_cast<std::size_t> (
       std::max (0, env::Int ("CORTEXT_XMODAL_LIMIT").value_or (3)));
   cfg.min_z = env::Int ("CORTEXT_XMODAL_MIN_Z_PERMILLE").value_or (1500)
@@ -1755,9 +1758,12 @@ LexicalCandidate (const ProcessorContext &p_ctx, Transaction &tx,
 std::vector<retrieval_trace::StandingPick>
 SelectStandingSignals (const ProcessorContext &p_ctx, Transaction &tx,
                        const Signal &signal, long long exclusion_ts,
-                       int embedding_dim, double rrf_k)
+                       int embedding_dim, double rrf_k,
+                       modality_agnostic_internal::StandingMode mode)
 {
   namespace standing = standing_memory_internal;
+  if (mode == modality_agnostic_internal::StandingMode::Off)
+    return {};
   const auto rows = tx.Execute (
       "SELECT ss.signal_id AS signal_id, ss.terms AS terms, "
       "       s.memory_id AS memory_id, v.embedding AS embedding "
@@ -1786,12 +1792,15 @@ SelectStandingSignals (const ProcessorContext &p_ctx, Transaction &tx,
       dense.emplace_back (signal_id, Cosine (signal.embedding,
                                              own ? vec : candidate->embedding));
       memory_of[signal_id] = memory_id;
-      const auto terms = row.find ("terms");
-      members.emplace_back (
-          signal_id,
-          terms != row.end () && terms->second.type () == typeid (std::string)
-              ? std::any_cast<std::string> (terms->second)
-              : std::string ());
+      if (mode == modality_agnostic_internal::StandingMode::Text)
+        {
+          const auto terms = row.find ("terms");
+          members.emplace_back (
+              signal_id,
+              terms != row.end () && terms->second.type () == typeid (std::string)
+                  ? std::any_cast<std::string> (terms->second)
+                  : std::string ());
+        }
     }
   if (dense.empty ())
     return {};
@@ -1800,6 +1809,20 @@ SelectStandingSignals (const ProcessorContext &p_ctx, Transaction &tx,
       return a.second > b.second;
     return a.first > b.first;
   });
+  if (mode == modality_agnostic_internal::StandingMode::Embedding)
+    {
+      // Modality-agnostic mode: rank standing members purely by dense cosine
+      // in the unified embedding space with zero BM25 or lexical tokenization.
+      std::vector<retrieval_trace::StandingPick> picked;
+      for (const auto &[signal_id, score] : dense)
+        {
+          (void)score;
+          if (picked.size () >= standing::kPacketMembers)
+            break;
+          picked.push_back ({ memory_of[signal_id], signal_id });
+        }
+      return picked;
+    }
   std::unordered_map<long long, double> fused;
   for (std::size_t rank = 0; rank < dense.size (); ++rank)
     fused[dense[rank].first] = 1.0 / (rrf_k + static_cast<double> (rank + 1));
@@ -2468,7 +2491,7 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
   // its embedding. Ingest-time retrieval stays dense-only: lexical seeds
   // there cost per-turn time without improving recall (hc_bm25 sweep1).
   start_profile_timing ();
-  static const LexicalSeedConfig lexical_cfg = LoadLexicalSeedConfig ();
+  const LexicalSeedConfig lexical_cfg = LoadLexicalSeedConfig ();
   std::unordered_map<long long, double> fused_scores;
   std::size_t lexical_hits = 0;
   std::size_t lexical_added = 0;
@@ -2531,7 +2554,7 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
   // CrossModalSeedConfig): one gap-corrected list per other stored modality,
   // fused by reciprocal rank.
   start_profile_timing ();
-  static const CrossModalSeedConfig xmodal_cfg = LoadCrossModalSeedConfig ();
+  const CrossModalSeedConfig xmodal_cfg = LoadCrossModalSeedConfig ();
   std::size_t xmodal_hits = 0;
   std::size_t xmodal_added = 0;
   if (xmodal_cfg.enabled && xmodal_cfg.limit > 0
@@ -2733,18 +2756,23 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
   if (signal.retention == Retention::Ephemeral && embedding_dim > 0)
     {
       start_profile_timing ();
+      const auto standing_mode
+          = modality_agnostic_internal::ActiveStandingMode ();
       std::vector<retrieval_trace::StandingPick> standing_ids;
-      try
+      if (standing_mode != modality_agnostic_internal::StandingMode::Off)
         {
-          standing_ids = SelectStandingSignals (
-              p_ctx, tx, signal, static_cast<long long> (exclusion_ts),
-              embedding_dim, lexical_cfg.rrf_k);
-        }
-      catch (const std::exception &e)
-        {
-          telemetry::LogWarn (
-              "cortext.graph_retrieval.standing_unavailable",
-              { telemetry::Attribute::String ("error", e.what ()) });
+          try
+            {
+              standing_ids = SelectStandingSignals (
+                  p_ctx, tx, signal, static_cast<long long> (exclusion_ts),
+                  embedding_dim, lexical_cfg.rrf_k, standing_mode);
+            }
+          catch (const std::exception &e)
+            {
+              telemetry::LogWarn (
+                  "cortext.graph_retrieval.standing_unavailable",
+                  { telemetry::Attribute::String ("error", e.what ()) });
+            }
         }
       context.AddOperationTiming ("GraphRetrieve.standing_selected",
                                   static_cast<double> (standing_ids.size ()));

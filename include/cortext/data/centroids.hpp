@@ -3,6 +3,7 @@
 
 #include <Eigen/Dense>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -91,6 +92,15 @@ struct Centroids
 ///
 /// @return Centroid vectors copied into owning Eigen containers.
 Centroids GetEmbeddedCentroids ();
+
+/// @brief Load baked centroid vectors matched to the active encoder backend and
+/// embedding dimensionality.
+///
+/// For `EmbeddingGemma-2`, slices the unified 768-d multimodal centroid set to
+/// @p dim (e.g. 128, 256, 512, 768) and L2-normalizes each vector (with no
+/// split audio-only emotion centroids). For AIST and other backends, returns
+/// the 256-d AIST centroid set from @ref GetEmbeddedCentroids.
+Centroids GetEmbeddedCentroidsForDim (std::string_view backend_name, int dim);
 
 } // namespace cortext::data
 

@@ -322,6 +322,7 @@ add_library(cortext
     src/telemetry/telemetry.cpp
     src/data/centroids.cpp
     src/data/embedded_centroid_vectors.cpp
+    src/data/gemma2_centroid_vectors.cpp
     src/operations/centroids.cpp
     src/operations/focus.cpp
     src/operations/recent_context.cpp
@@ -346,6 +347,7 @@ add_library(cortext
     src/operations/sparse_retrieval_route_sqlite_internal.cpp
     src/operations/retrieval_trace_state.cpp
     src/operations/standing_memory_internal.cpp
+    src/operations/gemma2_standing_prototypes.cpp
     src/operations/temporal_seed_internal.cpp
     src/operations/neuromodulators.cpp
     # Phase 4: Knowledge Graph Enhancement

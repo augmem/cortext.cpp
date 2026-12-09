@@ -119,6 +119,10 @@ struct Query
   // passed to the engine as Cortext::RetrievalTime.
   std::optional<std::uint64_t> reference_ms;
   bool as_of = false;
+  // Optional non-text query cue (answer-key "query_signal", same schema as an
+  // episode signal). Image and audio cues run through ProcessImage /
+  // ProcessAudio with Retention::Ephemeral.
+  std::shared_ptr<Signal> cue;
 };
 
 struct Counts
@@ -823,6 +827,19 @@ Signal ParseSignal (const nlohmann::json &j, const std::string &episode_id,
     {
       signal.samples = DecodeFloat32Base64 (audio_f32);
     }
+  // Raw little-endian float32 16 kHz mono PCM file.
+  if (const std::string audio_path = JsonString (j, "audio_f32_path");
+      !audio_path.empty ())
+    {
+      const auto bytes = ReadFileBytes (audio_path);
+      if (bytes.size () % sizeof (float) != 0)
+        {
+          throw std::runtime_error (
+              "audio_f32_path size is not a float32 multiple: " + audio_path);
+        }
+      signal.samples.resize (bytes.size () / sizeof (float));
+      std::memcpy (signal.samples.data (), bytes.data (), bytes.size ());
+    }
   signal.timestamp_ms = JsonU64 (j, "timestamp_ms");
   signal.pixels_path = JsonString (j, "pixels_path");
   signal.media_path = JsonString (j, "media_path");
@@ -975,6 +992,16 @@ LoadQueries (const std::filesystem::path &path, int max_queries)
       if (as_of_it != j.end () && as_of_it->is_boolean ())
         {
           q.as_of = as_of_it->get<bool> ();
+        }
+      if (auto cue_it = j.find ("query_signal");
+          cue_it != j.end () && cue_it->is_object ())
+        {
+          q.cue = std::make_shared<Signal> (
+              ParseSignal (*cue_it, q.conversation_id, 0));
+          if (q.question.empty ())
+            {
+              q.question = "[" + q.cue->modality + " cue]";
+            }
         }
       auto abstain_it = j.find ("requires_abstention");
       if (abstain_it != j.end () && abstain_it->is_boolean ())
@@ -1165,9 +1192,16 @@ int Run (const Options &opts)
   MediaRegistry media_registry;
   std::map<std::string, std::vector<double>> ingest_ms_by_modality;
   std::map<std::string, std::vector<double>> encode_ms_by_modality;
+  std::map<std::string, std::vector<double>> process_ms_by_modality;
+  std::map<std::string, std::vector<double>> hydrate_ms_by_modality;
+  std::map<std::string, std::vector<double>> total_ms_by_modality;
   std::map<std::string, int> filtered_by_modality;
   std::map<std::string, std::uint64_t> media_bytes_by_modality;
   std::vector<double> query_ms_all;
+  std::vector<double> query_encode_ms_all;
+  std::vector<double> query_process_ms_all;
+  std::vector<double> query_hydrate_ms_all;
+  std::vector<double> query_total_ms_all;
   std::ofstream ingest_log;
   if (!opts.ingest_log_path.empty ())
     {
@@ -1248,6 +1282,9 @@ int Run (const Options &opts)
                               .count ();
         ingest_ms_by_modality[signal.modality].push_back (ms);
         encode_ms_by_modality[signal.modality].push_back (ctx.encode_ms);
+        process_ms_by_modality[signal.modality].push_back (ctx.process_ms);
+        hydrate_ms_by_modality[signal.modality].push_back (ctx.hydrate_ms);
+        total_ms_by_modality[signal.modality].push_back (ctx.total_ms);
         const bool accepted = !ctx.output.signal_filter_evaluated
                               || ctx.output.signal_filter_accepted;
         if (!accepted)
@@ -1256,6 +1293,11 @@ int Run (const Options &opts)
           }
         if (ingest_log.is_open ())
           {
+            nlohmann::json op_ms = nlohmann::json::object ();
+            for (const auto &[k, v] : ctx.output.operation_ms)
+              {
+                op_ms[k] = v;
+              }
             ingest_log << nlohmann::json{
                 {"episode_id", episode.id},
                 {"source_id", signal.source_id},
@@ -1264,6 +1306,8 @@ int Run (const Options &opts)
                 {"encode_ms", ctx.encode_ms},
                 {"process_ms", ctx.process_ms},
                 {"hydrate_ms", ctx.hydrate_ms},
+                {"total_ms", ctx.total_ms},
+                {"operation_ms", std::move (op_ms)},
                 {"accepted", accepted},
                 {"filter_reason", ctx.output.signal_filter_reason},
                 {"consolidation", ctx.consolidation_state
@@ -1339,6 +1383,11 @@ int Run (const Options &opts)
                                   ? ImagePixels (signal)
                                   : ReadFileBytes (signal.media_path);
                 RegisterImageMedia (signal, stored, media_registry);
+              }
+            if (signal.modality == "audio" && !signal.media_path.empty ())
+              {
+                RegisterImageMedia (signal, ReadFileBytes (signal.media_path),
+                                    media_registry);
               }
           }
       for (std::size_t signal_index = 0;
@@ -1426,10 +1475,20 @@ int Run (const Options &opts)
                 }
               cortext::Cortext::Media media;
               media.mimetype = signal.mimetype;
+              std::vector<unsigned char> audio_bytes;
+              if (!signal.media_path.empty ())
+                {
+                  audio_bytes = ReadFileBytes (signal.media_path);
+                  media.data = audio_bytes.data ();
+                  media.size = audio_bytes.size ();
+                  RegisterImageMedia (signal, audio_bytes, media_registry);
+                  media_bytes_by_modality["audio"] += audio_bytes.size ();
+                }
+              const auto audio_start = std::chrono::steady_clock::now ();
               const auto ctx = engine->ProcessAudio (
                   signal.samples.data (), signal.samples.size (),
                   source_id, media, retention);
-              record (signal, ctx, signal_start);
+              record (signal, ctx, audio_start);
               settle (ctx);
               ++audio_signals;
               ++processed_signals;
@@ -1446,13 +1505,47 @@ int Run (const Options &opts)
             {
               clock->Set (std::max (query.timestamp_ms, last_timestamp_ms));
             }
+          const bool image_cue = query.cue && query.cue->modality == "image";
+          const bool audio_cue = query.cue && query.cue->modality == "audio";
+          if (query.cue && !image_cue && !audio_cue)
+            {
+              throw std::runtime_error (
+                  "query_signal modality must be image or audio: "
+                  + query.query_id);
+            }
+          std::vector<unsigned char> cue_pixels;
+          if (image_cue)
+            {
+              if (!ImageSignalUsable (*query.cue))
+                {
+                  throw std::runtime_error ("unusable image cue: "
+                                            + query.query_id);
+                }
+              cue_pixels = ImagePixels (*query.cue);
+            }
+          if (audio_cue && query.cue->samples.empty ())
+            {
+              throw std::runtime_error ("empty audio cue: " + query.query_id);
+            }
           const auto start = std::chrono::steady_clock::now ();
           // Ask at the benchmark's question date when the key carries one,
           // clamped so engine time never runs backwards.
           const cortext::RetrievalTime retrieval_time{ query.reference_ms,
                                                        query.as_of };
           auto context
-              = query.timestamp_ms > 0
+              = image_cue
+                    ? engine->ProcessImage (
+                          cue_pixels.data (), query.cue->width,
+                          query.cue->height, query.cue->channels, "eval/query",
+                          cortext::Retention::Ephemeral, opts.evidence_budget,
+                          retrieval_time)
+                : audio_cue
+                    ? engine->ProcessAudio (
+                          query.cue->samples.data (),
+                          query.cue->samples.size (), "eval/query",
+                          cortext::Retention::Ephemeral, opts.evidence_budget,
+                          retrieval_time)
+                : query.timestamp_ms > 0
                     ? engine->ProcessTextAt (
                           query.question, "eval/query",
                           std::max (query.timestamp_ms, last_timestamp_ms),
@@ -1466,6 +1559,10 @@ int Run (const Options &opts)
           const double query_ms =
               std::chrono::duration<double, std::milli> (end - start).count ();
           query_ms_all.push_back (query_ms);
+          query_encode_ms_all.push_back (context.encode_ms);
+          query_process_ms_all.push_back (context.process_ms);
+          query_hydrate_ms_all.push_back (context.hydrate_ms);
+          query_total_ms_all.push_back (context.total_ms);
 
           std::string retrieved_text;
           nlohmann::json retrieved = nlohmann::json::array ();
@@ -1551,12 +1648,19 @@ int Run (const Options &opts)
           AddCounts (by_type[query.question_type], query, answer_hit,
                      evidence_hit, retrieval_empty);
 
+          nlohmann::json op_ms = nlohmann::json::object ();
+          for (const auto &[k, v] : context.output.operation_ms)
+            {
+              op_ms[k] = v;
+            }
           nlohmann::json row = nlohmann::json{
                      {"benchmark",
                       query.benchmark.empty () ? opts.benchmark
                                                : query.benchmark},
                      {"conversation_id", query.conversation_id},
                      {"query_id", query.query_id},
+                     {"query_modality",
+                      query.cue ? query.cue->modality : std::string ("text")},
                      {"question", query.question},
                      {"question_type", query.question_type},
                      {"retrieved_count", context.retrieved_memory.size ()},
@@ -1566,6 +1670,11 @@ int Run (const Options &opts)
                      {"requires_abstention", query.requires_abstention},
                      {"retrieval_empty", retrieval_empty},
                      {"query_ms", query_ms},
+                     {"encode_ms", context.encode_ms},
+                     {"process_ms", context.process_ms},
+                     {"hydrate_ms", context.hydrate_ms},
+                     {"total_ms", context.total_ms},
+                     {"operation_ms", std::move (op_ms)},
                      {"ingested_signals",
                       text_signals + image_signals + audio_signals},
                      {"ingested_text_signals", text_signals},
@@ -1628,14 +1737,23 @@ int Run (const Options &opts)
                         ? "natural"
                         : "durable"},
       {"query_ms", Percentiles (query_ms_all)},
+      {"query_encode_ms", Percentiles (query_encode_ms_all)},
+      {"query_process_ms", Percentiles (query_process_ms_all)},
+      {"query_hydrate_ms", Percentiles (query_hydrate_ms_all)},
+      {"query_total_ms", Percentiles (query_total_ms_all)},
       {"media_bytes_ingested", media_bytes_by_modality},
       {"filtered_signals", filtered_by_modality},
   };
   nlohmann::json ingest_ms = nlohmann::json::object ();
   for (const auto &kv : ingest_ms_by_modality)
     {
-      ingest_ms[kv.first] = {{"wall", Percentiles (kv.second)},
-                             {"encode", Percentiles (encode_ms_by_modality[kv.first])}};
+      ingest_ms[kv.first] = {
+          {"wall", Percentiles (kv.second)},
+          {"encode", Percentiles (encode_ms_by_modality[kv.first])},
+          {"process", Percentiles (process_ms_by_modality[kv.first])},
+          {"hydrate", Percentiles (hydrate_ms_by_modality[kv.first])},
+          {"total", Percentiles (total_ms_by_modality[kv.first])},
+      };
     }
   summary["ingest_ms"] = ingest_ms;
 

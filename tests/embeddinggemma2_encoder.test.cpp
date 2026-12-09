@@ -7,8 +7,11 @@
 #include <cortext/models/embeddinggemma2_encoder.hpp>
 #include <cortext/store/schema.hpp>
 #include <cortext/store/sqlite_store.hpp>
+#include <cortext/store/utils.hpp>
+#include "../src/operations/standing_memory_internal.hpp"
 
 #include <cmath>
+#include <cstdlib>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -326,6 +329,177 @@ TEST_CASE ("EmbeddingGemma2Encoder native inference, MRL, lazy mmproj, and "
         = std::any_cast<std::string> (pin_rows[0].at ("fingerprint"));
     REQUIRE (pin.rfind ("EmbeddingGemma-2:b3-", 0) == 0);
     REQUIRE (pin.find (":dim768") != std::string::npos);
+  }
+}
+
+TEST_CASE ("EmbeddingGemma2 modality-agnostic end-to-end: unified centroids, "
+           "FTS5 bypass, and embedding standing directives on text & audio",
+           "[.][gemma2][modality_agnostic][integration]")
+{
+  const char *env_model = std::getenv ("CORTEXT_GEMMA2_MODEL_PATH");
+  const std::filesystem::path model_path
+      = (env_model != nullptr && *env_model != '\0')
+            ? std::filesystem::path (env_model)
+            : std::filesystem::path (
+                  "/Volumes/Build/cortext/gemma2-ab/models/"
+                  "embeddinggemma-2-Q8_0.gguf");
+  REQUIRE (std::filesystem::exists (model_path));
+
+  // 1. Unified Gemma-2 affect & emotion centroids work across 256d, 512d, 768d.
+  for (const int dim : { 256, 512, 768 })
+    {
+      cortext::testing::ScopedEnvVar enc_var ("CORTEXT_ENCODER", "gemma2");
+      cortext::testing::ScopedEnvVar mod_var ("CORTEXT_GEMMA2_MODEL_PATH",
+                                              model_path.string ());
+      cortext::testing::ScopedEnvVar dim_var ("CORTEXT_EMBEDDING_DIM",
+                                              std::to_string (dim));
+      cortext::testing::ScopedEnvVar ma_var ("CORTEXT_MODALITY_AGNOSTIC", "1");
+
+      auto store = std::shared_ptr<Store> (SQLiteStore::Create (":memory:"));
+      Cortext::Config cfg;
+      cfg.signal_filter_text_enabled = false;
+      cfg.signal_filter_image_enabled = false;
+      cfg.signal_filter_audio_enabled = false;
+      auto engine = Cortext::Create (cfg, store);
+
+      const auto happy = engine->ProcessText (
+          "I am overjoyed and deeply grateful, this is the happiest day!",
+          "eval/affect", Retention::Durable);
+      const auto angry = engine->ProcessText (
+          "I am furious and heartbroken about this outrageous betrayal!",
+          "eval/affect", Retention::Durable);
+      const auto calm = engine->ProcessText (
+          "A quiet, sleepy afternoon resting peacefully in the gentle breeze.",
+          "eval/affect", Retention::Durable);
+
+      REQUIRE (happy.embedding.size () == static_cast<std::size_t> (dim));
+      REQUIRE (happy.output.emotion_intensity > 0.0);
+      REQUIRE (angry.output.emotion_intensity > 0.0);
+      REQUIRE (happy.output.valence > angry.output.valence);
+      REQUIRE (angry.output.arousal > calm.output.arousal);
+    }
+
+  // 2. Full modality-agnostic pipeline at 768d: FTS5 bypassed, cross-modal
+  //    scan bypassed, embedding-space standing directives work on text + audio.
+  {
+    cortext::testing::ScopedEnvVar enc_var ("CORTEXT_ENCODER", "gemma2");
+    cortext::testing::ScopedEnvVar mod_var ("CORTEXT_GEMMA2_MODEL_PATH",
+                                            model_path.string ());
+    cortext::testing::ScopedEnvVar dim_var ("CORTEXT_EMBEDDING_DIM", "768");
+    cortext::testing::ScopedEnvVar ma_var ("CORTEXT_MODALITY_AGNOSTIC", "1");
+    cortext::testing::ScopedEnvVar sm_var ("CORTEXT_STANDING_MODE",
+                                           "embedding");
+
+    auto store = std::shared_ptr<Store> (SQLiteStore::Create (":memory:"));
+    Cortext::Config cfg;
+    cfg.signal_filter_text_enabled = false;
+    cfg.signal_filter_image_enabled = false;
+    cfg.signal_filter_audio_enabled = false;
+    auto engine = Cortext::Create (cfg, store);
+
+    // Ordinary non-directive turn must NOT join standing_signals.
+    const auto chat = engine->ProcessText (
+        "Yesterday I bought apples and bread at the farmers market.",
+        "conv/1", Retention::Durable);
+    REQUIRE (chat.output.stored_memory_id.has_value ());
+    const auto standing_after_chat = store->Execute (
+        "SELECT COUNT(*) AS n FROM standing_signals", {});
+    REQUIRE (store::AnyToLongLong (standing_after_chat[0].at ("n")).value_or (-1)
+             == 0);
+
+    // Multilingual lasting directive (Spanish, zero English regex markers!).
+    const auto es_dir = engine->ProcessText (
+        "A partir de ahora, responde siempre en español y sin emojis.",
+        "conv/1", Retention::Durable);
+    REQUIRE (es_dir.output.stored_memory_id.has_value ());
+    const auto standing_after_es = store->Execute (
+        "SELECT COUNT(*) AS n FROM standing_signals", {});
+    REQUIRE (store::AnyToLongLong (standing_after_es[0].at ("n")).value_or (0)
+             >= 1);
+
+    // Verify FTS5 table stayed completely empty.
+    const auto fts_rows = store->Execute (
+        "SELECT rowid FROM memory_text_fts WHERE memory_text_fts MATCH 'apples'",
+        {});
+    REQUIRE (fts_rows.empty ());
+
+    // Real spoken audio directive vs non-directive test when macOS say + ffmpeg exist.
+    const auto tmp_dir = std::filesystem::temp_directory_path ()
+                         / "cortext_gemma2_audio_standing_test";
+    std::filesystem::create_directories (tmp_dir);
+    auto synth_pcm = [&] (const std::string &name,
+                          const std::string &utterance) -> std::vector<float> {
+      const auto aiff_path = tmp_dir / (name + ".aiff");
+      const auto pcm_path = tmp_dir / (name + ".f32");
+      const std::string cmd
+          = "/usr/bin/say -o \"" + aiff_path.string () + "\" \"" + utterance
+            + "\" && ffmpeg -y -loglevel error -i \"" + aiff_path.string ()
+            + "\" -ar 16000 -ac 1 -f f32le \"" + pcm_path.string () + "\"";
+      if (!std::filesystem::exists ("/usr/bin/say")
+          || std::system (cmd.c_str ()) != 0
+          || !std::filesystem::exists (pcm_path))
+        return {};
+      std::ifstream pcm_in (pcm_path, std::ios::binary);
+      std::vector<char> raw ((std::istreambuf_iterator<char> (pcm_in)),
+                             std::istreambuf_iterator<char> ());
+      std::vector<float> samples (raw.size () / sizeof (float));
+      std::memcpy (samples.data (), raw.data (),
+                   samples.size () * sizeof (float));
+      return samples;
+    };
+    const auto dir_pcm = synth_pcm (
+        "directive",
+        "From now on, always reply in French and keep answers concise.");
+    const auto chat_pcm = synth_pcm (
+        "chat", "Yesterday I bought apples and bread at the farmers market.");
+    const auto joy_pcm = synth_pcm (
+        "joy", "I am overjoyed and thrilled, this is the happiest day of my life!");
+    const auto ang_pcm = synth_pcm (
+        "ang", "I am furious and outraged about this unacceptable betrayal!");
+    if (!dir_pcm.empty () && !chat_pcm.empty ())
+      {
+        const auto aud_dir = engine->ProcessAudio (
+            dir_pcm.data (), dir_pcm.size (), "conv/1", Retention::Durable);
+        const auto aud_chat = engine->ProcessAudio (
+            chat_pcm.data (), chat_pcm.size (), "conv/1", Retention::Durable);
+        const auto aud_joy = engine->ProcessAudio (
+            joy_pcm.data (), joy_pcm.size (), "eval/aud_affect",
+            Retention::Durable);
+        const auto aud_ang = engine->ProcessAudio (
+            ang_pcm.data (), ang_pcm.size (), "eval/aud_affect",
+            Retention::Durable);
+
+        const auto score_of = [] (const std::vector<float> &v) {
+          return cortext::operations::standing_memory_internal::
+              StandingDirectiveEmbeddingScore (
+                  Eigen::Map<const Eigen::VectorXf> (
+                      v.data (), static_cast<Eigen::Index> (v.size ())));
+        };
+        const double s_dir = score_of (aud_dir.embedding);
+        const double s_chat = score_of (aud_chat.embedding);
+        INFO ("Audio directive score=" << s_dir << " vs audio chat score="
+              << s_chat << " (threshold="
+              << cortext::operations::standing_memory_internal::
+                     StandingDirectiveEmbeddingThreshold (768)
+              << ") | audio joy val=" << aud_joy.output.valence
+              << " emo=" << aud_joy.output.emotion_intensity
+              << " vs audio ang val=" << aud_ang.output.valence
+              << " emo=" << aud_ang.output.emotion_intensity);
+        REQUIRE (s_dir > s_chat + 0.20);
+        REQUIRE (aud_joy.output.valence > 0.7);
+        REQUIRE (aud_ang.output.valence < 0.3);
+        REQUIRE (aud_joy.output.valence > aud_ang.output.valence);
+      }
+    std::filesystem::remove_all (tmp_dir);
+
+    // Ephemeral query retrieves standing directive via pure dense cosine and
+    // confirms lexical & cross-modal channels were bypassed.
+    const auto q = engine->ProcessText (
+        "How should you format your replies going forward?", "conv/query",
+        Retention::Ephemeral);
+    REQUIRE (q.output.operation_ms.at ("GraphRetrieve.lexical_hits") == 0.0);
+    REQUIRE (q.output.operation_ms.at ("GraphRetrieve.cross_modal_hits") == 0.0);
+    REQUIRE_FALSE (q.standing_memory.empty ());
   }
 }
 #endif

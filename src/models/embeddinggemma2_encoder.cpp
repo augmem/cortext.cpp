@@ -1254,6 +1254,12 @@ EmbeddingGemma2Encoder::EmbeddingDim () const
   return impl_->config.output_dim;
 }
 
+std::string_view
+EmbeddingGemma2Encoder::BackendName () const
+{
+  return "EmbeddingGemma-2";
+}
+
 int
 EmbeddingGemma2Encoder::NativeEmbeddingDim () const
 {

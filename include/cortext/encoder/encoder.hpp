@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace cortext
@@ -61,6 +62,15 @@ public:
   EmbeddingDim () const
   {
     return 256;
+  }
+
+  /// @brief Canonical encoder backend identifier used to match space-specific
+  /// assets such as affect/emotion centroids (e.g. "AIST-87M-GGUF",
+  /// "EmbeddingGemma-2").
+  virtual std::string_view
+  BackendName () const
+  {
+    return "AIST-87M-GGUF";
   }
 
   /// @brief Encodes text input into an embedding vector.

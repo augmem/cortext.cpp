@@ -110,6 +110,7 @@ public:
   const EmbeddingGemma2Config &Config () const;
 
   int EmbeddingDim () const override;
+  std::string_view BackendName () const override;
   int NativeEmbeddingDim () const;
   bool IsMmprojLoaded () const;
 

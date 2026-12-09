@@ -16,6 +16,7 @@
 // text; signals without text are never members until another modality has a
 // detector of its own.
 
+#include <Eigen/Dense>
 #include <cstddef>
 #include <string>
 #include <string_view>
@@ -57,5 +58,19 @@ inline constexpr std::size_t kStemBytes = 6;
 std::vector<std::pair<long long, double> >
 RankByTerms (std::string_view query_text,
              const std::vector<std::pair<long long, std::string> > &members);
+
+/// Modality-agnostic embedding-space directive score in EmbeddingGemma-2's
+/// unified MRL space: cosine(emb, directive_pos) - cosine(emb, directive_neg),
+/// sliced to emb.size() and L2-normalized. Works identically on multilingual
+/// text, spoken audio, and images.
+double StandingDirectiveEmbeddingScore (const Eigen::VectorXf &embedding);
+
+/// Calibrated decision threshold for @ref StandingDirectiveEmbeddingScore at
+/// the given MRL embedding dimensionality (128, 256, 512, or 768).
+double StandingDirectiveEmbeddingThreshold (int dim);
+
+/// True when @p embedding exceeds the calibrated standing-directive threshold
+/// in EmbeddingGemma-2's unified embedding space.
+bool IsStandingDirectiveEmbedding (const Eigen::VectorXf &embedding);
 
 } // namespace cortext::operations::standing_memory_internal

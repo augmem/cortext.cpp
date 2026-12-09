@@ -1,0 +1,382 @@
+#include "test_helpers.hpp"
+
+#include "../src/operations/modality_agnostic_config_internal.hpp"
+#include "../src/operations/standing_memory_internal.hpp"
+
+#include <catch2/catch_approx.hpp>
+#include <catch2/catch_test_macros.hpp>
+#include <cortext/cortext.hpp>
+#include <cortext/data/centroids.hpp>
+#include <cortext/operations/centroids.hpp>
+#include <cortext/operations/memory_storage.hpp>
+#include <cortext/processor.hpp>
+#include <cortext/processor/accumulator_state.hpp>
+#include <cortext/processor/operation_context.hpp>
+#include <cortext/processor/operation_set.hpp>
+#include <cortext/store/object_store.hpp>
+#include <cortext/store/sqlite_store.hpp>
+#include <cortext/store/utils.hpp>
+
+#include <Eigen/Dense>
+#include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <vector>
+
+using namespace cortext;
+namespace agnostic = cortext::operations::modality_agnostic_internal;
+namespace standing = cortext::operations::standing_memory_internal;
+
+namespace
+{
+
+class DummyEncoder256 : public Encoder
+{
+public:
+  int
+  EmbeddingDim () const override
+  {
+    return 256;
+  }
+
+  void
+  EncodeText (const std::string &, std::vector<float> &out) override
+  {
+    out.assign (256, 0.0f);
+    out[0] = 1.0f;
+  }
+
+  void
+  EncodeAudio (const float *, std::size_t, std::vector<float> &out) override
+  {
+    out.assign (256, 0.0f);
+    out[0] = 1.0f;
+  }
+
+  void
+  EncodeImage (const std::uint8_t *, int, int, int,
+               std::vector<float> &out) override
+  {
+    out.assign (256, 0.0f);
+    out[0] = 1.0f;
+  }
+};
+
+class SeedMultiSignalOp : public IOperation
+{
+public:
+  SeedMultiSignalOp (std::string modality, std::string mime,
+                     std::vector<std::vector<unsigned char> > payloads)
+      : modality_ (std::move (modality)), mime_ (std::move (mime)),
+        payloads_ (std::move (payloads))
+  {
+  }
+
+  void
+  Execute (OperationContext &ctx, Transaction & /*tx*/) const override
+  {
+    const auto &signal = ctx.GetSignal ();
+    AccumulatorState acc;
+    acc.mu_acc = signal.embedding;
+    acc.c_t = signal.embedding;
+    acc.n_signals = static_cast<int> (payloads_.size ());
+    acc.s_sum = 0.6 * static_cast<double> (payloads_.size ());
+    acc.s_max = 0.6;
+    acc.t_start = signal.timestamp;
+
+    for (std::size_t i = 0; i < payloads_.size (); ++i)
+      {
+        SignalRecord rec;
+        rec.embedding = signal.embedding;
+        rec.timestamp = signal.timestamp + static_cast<std::uint64_t> (i * 10);
+        rec.modality = modality_;
+        rec.mime = mime_;
+        rec.payload = payloads_[i];
+        rec.score = 0.6;
+        rec.serial_position = static_cast<int> (i);
+        acc.signals.push_back (std::move (rec));
+      }
+
+    ctx.GetProcessorContext ().accumulator_states[signal.source_id]
+        = std::move (acc);
+    ctx.SetAccumulatorWriteDecision (true);
+    ctx.SetRepresentativeEmbedding (signal.embedding);
+  }
+
+private:
+  std::string modality_;
+  std::string mime_;
+  std::vector<std::vector<unsigned char> > payloads_;
+};
+
+long long
+SeedNonTextMemory (Store &store, const std::string &modality,
+                   const std::string &mime, const std::vector<unsigned char> &bytes,
+                   long long ts, const std::string &source_id)
+{
+  auto tx = store.Begin ();
+  const auto blob_id = cortext::PutObject (nullptr, *tx, bytes);
+  std::vector<float> vec (256, 0.0f);
+  vec[0] = 1.0f;
+  tx->Execute (
+      "INSERT INTO embeddings (embedding, created_at) VALUES (?, ?)",
+      { vec, ts });
+  const long long emb_id
+      = store::AnyToLongLong (
+            tx->Execute ("SELECT last_insert_rowid() AS id", {})[0].at ("id"))
+            .value ();
+  tx->Execute (
+      "INSERT INTO memories ("
+      "  embedding_id, source_id, kind, start_ts, end_ts, n_signals, "
+      "  modality, s_max, s_avg, s_emotion_max, s_arousal_avg, boundary_score, "
+      "  drift_mag, blob_id, created_at, source_origin, strength"
+      ") VALUES (?, ?, 'LONG_TERM', ?, ?, 1, ?, 0.5, 0.5, 0.0, 0.0, 0.5, 0.0, "
+      "?, ?, 'source', 1.0)",
+      { emb_id, source_id, ts, ts, modality, blob_id, ts });
+  const long long mem_id
+      = store::AnyToLongLong (
+            tx->Execute ("SELECT last_insert_rowid() AS id", {})[0].at ("id"))
+            .value ();
+  tx->Execute (
+      "INSERT INTO signals ("
+      "  memory_id, source_id, embedding_id, timestamp, modality, mime, "
+      "  blob_id, serial_position, score, created_at"
+      ") VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0.5, ?)",
+      { mem_id, source_id, emb_id, ts, modality, mime, blob_id, ts });
+  tx->Commit ();
+  return mem_id;
+}
+
+} // namespace
+
+TEST_CASE ("Modality-agnostic config resolves env switches and overrides",
+           "[modality_agnostic][unit]")
+{
+  {
+    cortext::testing::ScopedEnvVar ma ("CORTEXT_MODALITY_AGNOSTIC");
+    cortext::testing::ScopedEnvVar dl ("CORTEXT_DISABLE_LEXICAL_SEEDS");
+    cortext::testing::ScopedEnvVar dx ("CORTEXT_DISABLE_CROSS_MODAL_SEEDS");
+    cortext::testing::ScopedEnvVar sm ("CORTEXT_STANDING_MODE");
+
+    REQUIRE_FALSE (agnostic::ModalityAgnosticEnabled ());
+    REQUIRE (agnostic::LexicalChannelEnabled ());
+    REQUIRE (agnostic::CrossModalChannelEnabled ());
+    REQUIRE (agnostic::ActiveStandingMode () == agnostic::StandingMode::Text);
+  }
+
+  {
+    cortext::testing::ScopedEnvVar ma ("CORTEXT_MODALITY_AGNOSTIC", "1");
+    cortext::testing::ScopedEnvVar dl ("CORTEXT_DISABLE_LEXICAL_SEEDS");
+    cortext::testing::ScopedEnvVar dx ("CORTEXT_DISABLE_CROSS_MODAL_SEEDS");
+    cortext::testing::ScopedEnvVar sm ("CORTEXT_STANDING_MODE");
+
+    REQUIRE (agnostic::ModalityAgnosticEnabled ());
+    REQUIRE_FALSE (agnostic::LexicalChannelEnabled ());
+    REQUIRE_FALSE (agnostic::CrossModalChannelEnabled ());
+    REQUIRE (agnostic::ActiveStandingMode ()
+             == agnostic::StandingMode::Embedding);
+  }
+
+  {
+    cortext::testing::ScopedEnvVar ma ("CORTEXT_MODALITY_AGNOSTIC", "1");
+    cortext::testing::ScopedEnvVar dl ("CORTEXT_DISABLE_LEXICAL_SEEDS", "0");
+    cortext::testing::ScopedEnvVar dx ("CORTEXT_DISABLE_CROSS_MODAL_SEEDS", "0");
+    cortext::testing::ScopedEnvVar sm ("CORTEXT_STANDING_MODE", "off");
+
+    REQUIRE (agnostic::LexicalChannelEnabled ());
+    REQUIRE (agnostic::CrossModalChannelEnabled ());
+    REQUIRE (agnostic::ActiveStandingMode () == agnostic::StandingMode::Off);
+  }
+}
+
+TEST_CASE ("Unified EmbeddingGemma-2 centroids slice cleanly across MRL dims",
+           "[centroids][modality_agnostic][unit]")
+{
+  for (const int dim : { 128, 256, 512, 768 })
+    {
+      const auto c
+          = cortext::data::GetEmbeddedCentroidsForDim ("EmbeddingGemma-2", dim);
+      REQUIRE (c.affect.valence_positive.size () == dim);
+      REQUIRE (c.affect.valence_negative.size () == dim);
+      REQUIRE (c.affect.arousal_high.size () == dim);
+      REQUIRE (c.affect.arousal_low.size () == dim);
+      REQUIRE (c.affect.goal_aligned.size () == dim);
+      REQUIRE (c.affect.goal_unaligned.size () == dim);
+      REQUIRE (c.affect.violation_high.size () == dim);
+      REQUIRE (c.affect.violation_low.size () == dim);
+      REQUIRE (c.emotion_centroids.size () == 6);
+      REQUIRE (c.audio_emotion_centroids.empty ());
+
+      REQUIRE (c.affect.valence_positive.norm ()
+               == Catch::Approx (1.0f).margin (1e-4f));
+      REQUIRE (c.affect.arousal_high.norm ()
+               == Catch::Approx (1.0f).margin (1e-4f));
+      for (const auto &ec : c.emotion_centroids)
+        {
+          REQUIRE (ec.size () == dim);
+          REQUIRE (ec.norm () == Catch::Approx (1.0f).margin (1e-4f));
+        }
+    }
+
+  // Legacy AIST backend still returns 256-d AIST centroids intact.
+  const auto aist
+      = cortext::data::GetEmbeddedCentroidsForDim ("AIST-87M-GGUF", 256);
+  REQUIRE (aist.affect.valence_positive.size () == 256);
+  REQUIRE (aist.emotion_centroids.size () == 6);
+  REQUIRE (aist.audio_emotion_centroids.size () == 7);
+}
+
+TEST_CASE ("MemoryStorage avoids raw concatenation for encoded audio containers",
+           "[memory_storage][modality_agnostic][unit]")
+{
+  const auto run_case = [] (const std::string &mime) {
+    auto store = std::shared_ptr<Store> (SQLiteStore::Create (":memory:"));
+    cortext::testing::InitializeCoreSchema (*store);
+
+    std::vector<std::vector<unsigned char> > payloads = {
+      { 'R', 'I', 'F', 'F', 1, 2, 3, 4 },
+      { 'R', 'I', 'F', 'F', 5, 6, 7, 8 },
+    };
+    auto root = std::make_unique<OperationSet<SeedMultiSignalOp,
+                                              operations::MemoryStorage> > (
+        SeedMultiSignalOp ("audio", mime, payloads),
+        operations::MemoryStorage ());
+
+    DummyEncoder256 enc;
+    SignalProcessor::Config cfg;
+    cfg.encoder = &enc;
+    SignalProcessor processor (cfg, store, std::move (root));
+
+    Signal sig;
+    sig.modality = "audio";
+    sig.mimetype = mime;
+    sig.source_id = "test/audio";
+    sig.timestamp = 1000;
+    sig.embedding = Eigen::VectorXf::Zero (256);
+    sig.embedding[0] = 1.0f;
+
+    const auto out = processor.Process (sig);
+    REQUIRE (out.stored_memory_id.has_value ());
+
+    const auto mem_rows = store->Execute (
+        "SELECT blob_id IS NOT NULL AS has_blob FROM memories WHERE memory_id = ?",
+        { *out.stored_memory_id });
+    REQUIRE (mem_rows.size () == 1);
+    const auto sig_rows = store->Execute (
+        "SELECT blob_id IS NOT NULL AS has_blob FROM signals "
+        "WHERE memory_id = ? ORDER BY serial_position",
+        { *out.stored_memory_id });
+    REQUIRE (sig_rows.size () == 2);
+    REQUIRE (store::AnyToLongLong (sig_rows[0].at ("has_blob")).value_or (0) == 1);
+    REQUIRE (store::AnyToLongLong (sig_rows[1].at ("has_blob")).value_or (0) == 1);
+    return store::AnyToLongLong (mem_rows[0].at ("has_blob")).value_or (0) == 1;
+  };
+
+  // Encoded audio container must NOT concatenate into a single corrupted blob.
+  REQUIRE_FALSE (run_case ("audio/wav"));
+  REQUIRE_FALSE (run_case ("audio/mpeg"));
+  // Raw float32 PCM still concatenates cleanly.
+  REQUIRE (run_case ("audio/pcm;format=f32"));
+}
+
+TEST_CASE ("MemoryStorage skips FTS5 indexing when modality-agnostic mode is on",
+           "[memory_storage][modality_agnostic][unit]")
+{
+  cortext::testing::ScopedEnvVar ma ("CORTEXT_MODALITY_AGNOSTIC", "1");
+  cortext::testing::ScopedEnvVar sm ("CORTEXT_STANDING_MODE", "off");
+
+  auto store = std::shared_ptr<Store> (SQLiteStore::Create (":memory:"));
+  cortext::testing::InitializeCoreSchema (*store);
+
+  const std::string text = "Always remember the quillfeather vault code 4417.";
+  std::vector<unsigned char> payload (text.begin (), text.end ());
+  auto root = std::make_unique<
+      OperationSet<SeedMultiSignalOp, operations::MemoryStorage> > (
+      SeedMultiSignalOp ("text", "text/plain", { payload }),
+      operations::MemoryStorage ());
+
+  DummyEncoder256 enc;
+  SignalProcessor::Config cfg;
+  cfg.encoder = &enc;
+  SignalProcessor processor (cfg, store, std::move (root));
+
+  Signal sig;
+  sig.modality = "text";
+  sig.mimetype = "text/plain";
+  sig.source_id = "test/text";
+  sig.timestamp = 2000;
+  sig.payload = payload;
+  sig.embedding = Eigen::VectorXf::Zero (256);
+  sig.embedding[0] = 1.0f;
+
+  const auto out = processor.Process (sig);
+  REQUIRE (out.stored_memory_id.has_value ());
+
+  const auto fts_rows = store->Execute (
+      "SELECT rowid FROM memory_text_fts WHERE memory_text_fts MATCH 'quillfeather'",
+      {});
+  REQUIRE (fts_rows.empty ());
+
+  const auto standing_rows
+      = store->Execute ("SELECT COUNT(*) AS n FROM standing_signals", {});
+  REQUIRE (store::AnyToLongLong (standing_rows[0].at ("n")).value_or (-1) == 0);
+}
+
+TEST_CASE ("Supersession hydration attaches non-text predecessors and successors",
+           "[supersession][modality_agnostic][unit]")
+{
+  cortext::testing::ScopedEnvVar enc ("CORTEXT_ENCODER", "aist");
+  auto store = std::shared_ptr<Store> (SQLiteStore::Create (":memory:"));
+  Cortext::Config cfg;
+  auto ctx = Cortext::Create (cfg, store);
+
+  const std::vector<unsigned char> older_img = { 0x89, 'P', 'N', 'G', 1, 2, 3 };
+  const std::vector<unsigned char> anchor_img = { 0x89, 'P', 'N', 'G', 4, 5, 6 };
+  const std::vector<unsigned char> newer_aud = { 'R', 'I', 'F', 'F', 7, 8, 9 };
+
+  const long long older_id = SeedNonTextMemory (
+      *store, "image", "image/png", older_img, 1000, "cam/front");
+  const long long anchor_id = SeedNonTextMemory (
+      *store, "image", "image/png", anchor_img, 2000, "cam/front");
+  const long long newer_id = SeedNonTextMemory (
+      *store, "audio", "audio/wav", newer_aud, 3000, "mic/room");
+
+  // anchor supersedes older; newer supersedes anchor.
+  store->Execute (
+      "INSERT INTO associations (source_memory_id, target_memory_id, "
+      "edge_type, weight) VALUES (?, ?, 'supersedes', 0.9)",
+      { anchor_id, older_id });
+  store->Execute (
+      "INSERT INTO associations (source_memory_id, target_memory_id, "
+      "edge_type, weight) VALUES (?, ?, 'supersedes', 0.95)",
+      { newer_id, anchor_id });
+
+  // Hydrate anchor with no as_of: both older image predecessor (before) and
+  // newer audio successor (after) attach with mimetypes & timestamps preserved.
+  const auto packet = ctx->DebugHydrateForTest ({ anchor_id }, {});
+  REQUIRE (packet.output.operation_ms.at (
+               "Cortext.superseded_predecessors_attached")
+           == 1.0);
+  REQUIRE (packet.output.operation_ms.at (
+               "Cortext.superseding_successors_attached")
+           == 1.0);
+  REQUIRE (packet.retrieved_memory.size () == 1);
+  const auto &mem = packet.retrieved_memory.front ();
+  REQUIRE (mem.content.size () == 3);
+  REQUIRE (mem.content_mimetypes.size () == 3);
+  REQUIRE (mem.content_timestamps.size () == 3);
+
+  REQUIRE (mem.content[0] == older_img);
+  REQUIRE (mem.content_mimetypes[0] == "image/png");
+  REQUIRE (mem.content_timestamps[0] == 1000);
+
+  REQUIRE (mem.content[1] == anchor_img);
+  REQUIRE (mem.content_mimetypes[1] == "image/png");
+  REQUIRE (mem.content_timestamps[1] == 2000);
+
+  REQUIRE (mem.content[2] == newer_aud);
+  REQUIRE (mem.content_mimetypes[2] == "audio/wav");
+  REQUIRE (mem.content_timestamps[2] == 3000);
+}

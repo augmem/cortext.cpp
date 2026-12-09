@@ -57,6 +57,7 @@ add_executable(cortext_tests
   operations_reference_time.test.cpp
   memory_text_index.test.cpp
   standing_memory.test.cpp
+  modality_agnostic.test.cpp
 
   operations_consolidation.test.cpp
 	  operations_write_gate.test.cpp

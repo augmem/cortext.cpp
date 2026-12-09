@@ -844,9 +844,17 @@ IsTextMime (const std::string &mimetype)
   return mimetype.empty () || mimetype.rfind ("text/", 0) == 0;
 }
 
+bool
+IsTextBlob (const std::string &mimetype, const std::string &modality)
+{
+  return mimetype.empty ()
+             ? (modality.empty () || modality == "text")
+             : mimetype.rfind ("text/", 0) == 0;
+}
+
 // True when the memory carries text among its content (a text memory, or a
 // mixed memory with text signals); index i of content is text when its MIME
-// type is text/*.
+// type is text/* (or empty on a text memory).
 bool
 HasTextContent (const Cortext::Context::Memory &memory)
 {
@@ -855,7 +863,7 @@ HasTextContent (const Cortext::Context::Memory &memory)
       const std::string mime = i < memory.content_mimetypes.size ()
                                    ? memory.content_mimetypes[i]
                                    : memory.mimetype;
-      if (!memory.content[i].empty () && IsTextMime (mime))
+      if (!memory.content[i].empty () && IsTextBlob (mime, memory.modality))
         return true;
     }
   return false;
@@ -1075,9 +1083,9 @@ public:
         const std::string &mime = i < memory.content_mimetypes.size ()
                                       ? memory.content_mimetypes[i]
                                       : memory.mimetype;
-        if (memory.content[i].empty () || IsTextMime (mime))
+        if (memory.content[i].empty () || IsTextBlob (mime, memory.modality))
           continue;
-        parts.cost += max_text_bytes;
+        parts.cost += Cortext::kMediaEvidenceBytes;
         parts.blobs.push_back (memory.content[i]);
         parts.mimetypes.push_back (mime);
         parts.timestamps.push_back (BlobTimestamp (memory, i));
@@ -1107,7 +1115,7 @@ public:
         const std::string &mime = i < memory.content_mimetypes.size ()
                                       ? memory.content_mimetypes[i]
                                       : memory.mimetype;
-        if (blob.empty () || !IsTextMime (mime))
+        if (blob.empty () || !IsTextBlob (mime, memory.modality))
           {
             continue;
           }
@@ -2034,9 +2042,9 @@ struct SupersededTarget
   long long memory_id = 0;
 };
 
-// The `per_anchor` strongest LONG_TERM text targets of the 'supersedes'
-// edges out of each anchor (by weight, then newest target), in one statement
-// over idx_associations_source.
+// The `per_anchor` strongest LONG_TERM targets of the 'supersedes' edges
+// out of each anchor (by weight, then newest target), across all modalities,
+// in one statement over idx_associations_source.
 std::unordered_map<long long, std::vector<SupersededTarget> >
 LoadSupersededTargets (Store *store, const std::vector<long long> &anchor_ids,
                        long long per_anchor, std::optional<long long> as_of_ts)
@@ -2072,8 +2080,7 @@ LoadSupersededTargets (Store *store, const std::vector<long long> &anchor_ids,
       "      JOIN memories m ON m.memory_id = a.target_memory_id "
       "      WHERE a.source_memory_id IN (" + placeholders + ") "
       "        AND a.edge_type = 'supersedes' "
-      "        AND m.kind = 'LONG_TERM' "
-      "        AND m.modality IN ('text', 'mixed')"
+      "        AND m.kind = 'LONG_TERM'"
       + std::string (as_of_ts ? " AND m.start_ts <= ?" : "") + ") r "
       "WHERE r.edge_rank <= ? "
       "ORDER BY r.anchor_id, r.edge_rank",
@@ -2118,7 +2125,6 @@ AttachSupersededPredecessors (
         {
           const auto &anchor = retrieved[i];
           if (anchor.id <= 0
-              || !HasTextContent (anchor)
               || !HasHydratedContent (anchor)
               || anchor_rows.find (anchor.id) == anchor_rows.end ())
             {
@@ -2145,8 +2151,7 @@ AttachSupersededPredecessors (
             {
               continue;
             }
-          std::vector<std::vector<unsigned char> > recalled;
-          std::vector<std::uint64_t> recalled_timestamps;
+          std::vector<AttachmentHydrations::AttachedParts> recalled;
           for (const auto &target : anchor_targets->second)
             {
               if (static_cast<long long> (recalled.size ())
@@ -2159,30 +2164,53 @@ AttachSupersededPredecessors (
                 {
                   continue;
                 }
-              std::uint64_t text_timestamp = 0;
-              auto text = hydrations.AttachedText (
-                  target_id, kSupersededRecallMaxBytes, &text_timestamp);
-              if (text.empty () || text.size () > budget)
+              auto parts = hydrations.AttachedContent (
+                  target_id, kSupersededRecallMaxBytes);
+              if (parts.blobs.empty () || parts.cost > budget)
                 {
                   continue;
                 }
-              budget -= text.size ();
-              recalled.push_back (std::move (text));
-              recalled_timestamps.push_back (text_timestamp);
+              budget -= parts.cost;
+              recalled.push_back (std::move (parts));
+            }
+          if (recalled.empty ())
+            {
+              continue;
             }
           // Strongest edge first in rank, but oldest-to-newest in the packet:
-          // the recalled predecessors precede the anchor's own content.
+          // the recalled predecessors precede the anchor's own content while
+          // preserving each predecessor's internal blob order.
           AlignContentMimetypes (anchor);
-          anchor.content_mimetypes.insert (anchor.content_mimetypes.begin (),
-                                           recalled.size (), "text/plain");
+          std::vector<std::vector<unsigned char> > prefix_blobs;
+          std::vector<std::string> prefix_mimetypes;
+          std::vector<std::uint64_t> prefix_timestamps;
+          for (auto it = recalled.rbegin (); it != recalled.rend (); ++it)
+            {
+              prefix_blobs.insert (
+                  prefix_blobs.end (),
+                  std::make_move_iterator (it->blobs.begin ()),
+                  std::make_move_iterator (it->blobs.end ()));
+              prefix_mimetypes.insert (
+                  prefix_mimetypes.end (),
+                  std::make_move_iterator (it->mimetypes.begin ()),
+                  std::make_move_iterator (it->mimetypes.end ()));
+              prefix_timestamps.insert (prefix_timestamps.end (),
+                                        it->timestamps.begin (),
+                                        it->timestamps.end ());
+            }
+          const std::size_t count = prefix_blobs.size ();
           anchor.content.insert (
               anchor.content.begin (),
-              std::make_move_iterator (recalled.rbegin ()),
-              std::make_move_iterator (recalled.rend ()));
+              std::make_move_iterator (prefix_blobs.begin ()),
+              std::make_move_iterator (prefix_blobs.end ()));
+          anchor.content_mimetypes.insert (
+              anchor.content_mimetypes.begin (),
+              std::make_move_iterator (prefix_mimetypes.begin ()),
+              std::make_move_iterator (prefix_mimetypes.end ()));
           anchor.content_timestamps.insert (anchor.content_timestamps.begin (),
-                                            recalled_timestamps.rbegin (),
-                                            recalled_timestamps.rend ());
-          attached += recalled.size ();
+                                            prefix_timestamps.begin (),
+                                            prefix_timestamps.end ());
+          attached += count;
         }
     }
   catch (const std::exception &e)
@@ -2199,10 +2227,10 @@ AttachSupersededPredecessors (
 // that a later memory restates ('supersedes' edge from the later memory). An
 // answer needs the latest version, which often ranks below the older one
 // (the question is phrased like the first statement). For each of the top
-// retrieved memories, its newest superseding memory is hydrated as an extra
-// content blob placed after the anchor's own content, so the packet reads
-// oldest to newest; clipped and under a per-context byte budget. One indexed
-// lookup on idx_associations_target for all anchors.
+// retrieved memories, its newest superseding memory is hydrated as extra
+// content blobs placed after the anchor's own content, so the packet reads
+// oldest to newest; text is clipped and all modalities share a per-context
+// byte budget. One indexed lookup on idx_associations_target for all anchors.
 constexpr std::size_t kSupersedingRecallAnchorLimit = 11;
 constexpr std::size_t kSupersedingRecallMaxBytes = 512;
 constexpr std::size_t kSupersedingRecallContextBudgetBytes = 4096;
@@ -2233,7 +2261,7 @@ AttachSupersedingSuccessors (Store *store,
       for (std::size_t i = 0; i < anchors; ++i)
         {
           const auto &anchor = retrieved[i];
-          if (anchor.id <= 0 || !HasTextContent (anchor)
+          if (anchor.id <= 0
               || !HasHydratedContent (anchor)
               || anchor_rows.find (anchor.id) == anchor_rows.end ())
             continue;
@@ -2265,8 +2293,7 @@ AttachSupersedingSuccessors (Store *store,
           "      JOIN memories m ON m.memory_id = a.source_memory_id "
           "      WHERE a.target_memory_id IN (" + placeholders + ") "
           "        AND a.edge_type = 'supersedes' "
-          "        AND m.kind = 'LONG_TERM' "
-          "        AND m.modality IN ('text', 'mixed')"
+          "        AND m.kind = 'LONG_TERM'"
           + std::string (as_of_ts ? " AND m.start_ts <= ?" : "") + ") r "
           "WHERE r.edge_rank <= 2 "
           "ORDER BY r.anchor_id, r.edge_rank",
@@ -2287,17 +2314,25 @@ AttachSupersedingSuccessors (Store *store,
             {
               if (successor_id <= 0 || !excluded_ids.insert (successor_id).second)
                 continue;
-              std::uint64_t text_timestamp = 0;
-              auto text = hydrations.AttachedText (
-                  successor_id, kSupersedingRecallMaxBytes, &text_timestamp);
-              if (text.empty () || text.size () > budget)
+              auto parts = hydrations.AttachedContent (
+                  successor_id, kSupersedingRecallMaxBytes);
+              if (parts.blobs.empty () || parts.cost > budget)
                 continue;
-              budget -= text.size ();
+              budget -= parts.cost;
               AlignContentMimetypes (anchor);
-              anchor.content_mimetypes.push_back ("text/plain");
-              anchor.content_timestamps.push_back (text_timestamp);
-              anchor.content.push_back (std::move (text));
-              ++attached;
+              const std::size_t count = parts.blobs.size ();
+              anchor.content.insert (
+                  anchor.content.end (),
+                  std::make_move_iterator (parts.blobs.begin ()),
+                  std::make_move_iterator (parts.blobs.end ()));
+              anchor.content_mimetypes.insert (
+                  anchor.content_mimetypes.end (),
+                  std::make_move_iterator (parts.mimetypes.begin ()),
+                  std::make_move_iterator (parts.mimetypes.end ()));
+              anchor.content_timestamps.insert (
+                  anchor.content_timestamps.end (), parts.timestamps.begin (),
+                  parts.timestamps.end ());
+              attached += count;
               break;
             }
         }

@@ -5,6 +5,7 @@
 #include "historical_surface_search_cache_internal.hpp"
 #include "retrieval_trace_state.hpp"
 #include "signal_record_rollback_internal.hpp"
+#include "modality_agnostic_config_internal.hpp"
 #include "standing_memory_internal.hpp"
 #include "cortext/core/algorithms.hpp"
 #include "cortext/core/knobs.hpp"
@@ -1219,10 +1220,14 @@ MemoryStorage::Execute (OperationContext &context, Transaction &tx) const
             return rec && rec->modality == "text"
                    && ::cortext::internal::IsTextPayload (rec->modality, rec->mime);
           });
+      // Only raw float32 PCM audio payloads can be safely byte-concatenated;
+      // encoded audio containers (e.g. audio/wav, audio/mpeg) must remain
+      // per-signal blobs like images and mixed memories.
       const bool audio_mode = std::all_of (
           ordered_signals.begin (), ordered_signals.end (),
           [] (const SignalRecord *rec) {
-            return rec && rec->modality == "audio";
+            return rec && rec->modality == "audio"
+                   && rec->mime == "audio/pcm;format=f32";
           });
       const bool single_payload_mode = ordered_signals.size () == 1;
       const bool memory_blob_supported
@@ -1435,11 +1440,41 @@ MemoryStorage::Execute (OperationContext &context, Transaction &tx) const
                     {
                       current_signal_id = *signal_id;
                     }
-                  // Standing set: a stored signal whose text states a
-                  // lasting directive joins the bounded set queries rank
-                  // on their own; a full set drops its oldest member.
-                  if (::cortext::internal::IsTextPayload (sig_rec.modality, sig_rec.mime)
-                      && !sig_rec.payload.empty ())
+                  // Standing set: a stored signal stating a lasting directive
+                  // joins the bounded set queries rank on their own; a full
+                  // set drops its oldest member.
+                  const auto standing_mode
+                      = modality_agnostic_internal::ActiveStandingMode ();
+                  if (standing_mode
+                      == modality_agnostic_internal::StandingMode::Embedding)
+                    {
+                      namespace standing = standing_memory_internal;
+                      const Eigen::VectorXf &standing_emb
+                          = sig_rec.embedding.size () > 0 ? sig_rec.embedding
+                                                          : embedding_to_store;
+                      if (standing::IsStandingDirectiveEmbedding (standing_emb))
+                        {
+                          savepoint->Execute (
+                              "INSERT OR IGNORE INTO standing_signals "
+                              "(signal_id, start_ts, terms) VALUES (?, ?, ?)",
+                              { *signal_id,
+                                static_cast<long long> (sig_rec.timestamp),
+                                std::string () });
+                          savepoint->Execute (
+                              "DELETE FROM standing_signals WHERE signal_id "
+                              "IN (SELECT signal_id FROM standing_signals "
+                              "ORDER BY start_ts DESC, signal_id DESC "
+                              "LIMIT -1 OFFSET ?)",
+                              { static_cast<long long> (standing::kCapacity) });
+                          context.AddOperationTiming (
+                              "MemoryStorage.standing_joined", 1.0);
+                        }
+                    }
+                  else if (standing_mode
+                               == modality_agnostic_internal::StandingMode::Text
+                           && ::cortext::internal::IsTextPayload (
+                               sig_rec.modality, sig_rec.mime)
+                           && !sig_rec.payload.empty ())
                     {
                       namespace standing = standing_memory_internal;
                       const std::string_view text (
@@ -1502,49 +1537,57 @@ MemoryStorage::Execute (OperationContext &context, Transaction &tx) const
         }
 
       // Keyword index (FTS5): the memory's text content, written in this
-      // savepoint so it commits and rolls back with the memory.
-      std::string memory_text;
-      if (!text_mode)
+      // savepoint so it commits and rolls back with the memory. Skipped when
+      // modality-agnostic mode or CORTEXT_DISABLE_LEXICAL_SEEDS disables FTS5.
+      if (modality_agnostic_internal::LexicalChannelEnabled ())
         {
-          // Text signals of a mixed memory are keyword-indexed too; this is
-          // an extra channel and does not change the memory's modality.
-          for (const auto *rec : ordered_signals)
+          std::string memory_text;
+          if (!text_mode)
             {
-              if (!rec || !::cortext::internal::IsTextPayload (rec->modality, rec->mime)
-                  || rec->payload.empty ())
-                continue;
-              if (!memory_text.empty ())
-                memory_text.push_back ('\n');
-              memory_text.append (rec->payload.begin (), rec->payload.end ());
+              // Text signals of a mixed memory are keyword-indexed too; this is
+              // an extra channel and does not change the memory's modality.
+              for (const auto *rec : ordered_signals)
+                {
+                  if (!rec
+                      || !::cortext::internal::IsTextPayload (rec->modality,
+                                                              rec->mime)
+                      || rec->payload.empty ())
+                    continue;
+                  if (!memory_text.empty ())
+                    memory_text.push_back ('\n');
+                  memory_text.append (rec->payload.begin (),
+                                      rec->payload.end ());
+                }
             }
-        }
-      else
-        {
-          if (!content_payload.empty ())
-            memory_text.assign (content_payload.begin (),
-                                 content_payload.end ());
           else
-            for (const auto *rec : ordered_signals)
-              {
-                if (!rec || rec->payload.empty ())
-                  continue;
-                if (!memory_text.empty ())
-                  memory_text.push_back ('\n');
-                memory_text.append (rec->payload.begin (),
-                                     rec->payload.end ());
-              }
-          if (memory_text.empty () && signal.payload
-              && ::cortext::internal::IsTextPayload (signal.modality, signal.mimetype))
-            memory_text.assign (signal.payload->begin (),
-                                 signal.payload->end ());
-        }
-      if (memory_id > 0 && !memory_text.empty ())
-        {
-          const auto fts_start = SteadyClock::now ();
-          store::memory_text_index_internal::IndexMemoryText (
-              *savepoint, memory_id, memory_text);
-          context.AddOperationTiming ("MemoryStorage.memory_text_fts",
-                                      ElapsedMillis (fts_start));
+            {
+              if (!content_payload.empty ())
+                memory_text.assign (content_payload.begin (),
+                                    content_payload.end ());
+              else
+                for (const auto *rec : ordered_signals)
+                  {
+                    if (!rec || rec->payload.empty ())
+                      continue;
+                    if (!memory_text.empty ())
+                      memory_text.push_back ('\n');
+                    memory_text.append (rec->payload.begin (),
+                                        rec->payload.end ());
+                  }
+              if (memory_text.empty () && signal.payload
+                  && ::cortext::internal::IsTextPayload (signal.modality,
+                                                         signal.mimetype))
+                memory_text.assign (signal.payload->begin (),
+                                    signal.payload->end ());
+            }
+          if (memory_id > 0 && !memory_text.empty ())
+            {
+              const auto fts_start = SteadyClock::now ();
+              store::memory_text_index_internal::IndexMemoryText (
+                  *savepoint, memory_id, memory_text);
+              context.AddOperationTiming ("MemoryStorage.memory_text_fts",
+                                          ElapsedMillis (fts_start));
+            }
         }
 
       // Commit external object content before releasing the DB savepoint. If

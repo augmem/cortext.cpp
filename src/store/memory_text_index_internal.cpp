@@ -1,5 +1,6 @@
 #include "memory_text_index_internal.hpp"
 
+#include "../operations/modality_agnostic_config_internal.hpp"
 #include "../operations/standing_memory_internal.hpp"
 #include "cortext/store/utils.hpp"
 #include "cortext/telemetry/telemetry.hpp"
@@ -473,6 +474,10 @@ void
 RunPendingBackfill (Store &store, ObjectStore *object_store)
 {
   namespace standing = operations::standing_memory_internal;
+  namespace agnostic = operations::modality_agnostic_internal;
+  const bool lexical_enabled = agnostic::LexicalChannelEnabled ();
+  const bool text_standing_enabled
+      = agnostic::ActiveStandingMode () == agnostic::StandingMode::Text;
   bool fts_pending = false;
   bool standing_pending = false;
   for (const auto &row : store.Execute (
@@ -483,8 +488,9 @@ RunPendingBackfill (Store &store, ObjectStore *object_store)
       const std::string name = value.type () == typeid (std::string)
                                    ? std::any_cast<std::string> (value)
                                    : std::string ();
-      fts_pending = fts_pending || name == "memory_text_fts";
-      standing_pending = standing_pending || name == "standing_signals";
+      fts_pending = fts_pending || (name == "memory_text_fts" && lexical_enabled);
+      standing_pending = standing_pending
+                         || (name == "standing_signals" && text_standing_enabled);
     }
   if (!fts_pending && !standing_pending)
     return;
@@ -561,9 +567,14 @@ RunPendingBackfill (Store &store, ObjectStore *object_store)
         tx->Execute ("INSERT OR IGNORE INTO standing_signals "
                      "(signal_id, start_ts, terms) VALUES (?, ?, ?)",
                      { signal_id, start_ts, terms });
-      tx->Execute ("DELETE FROM cortext_pending_backfills "
-                   "WHERE name IN ('memory_text_fts', 'standing_signals')",
-                   {});
+      if (fts_pending)
+        tx->Execute ("DELETE FROM cortext_pending_backfills "
+                     "WHERE name = 'memory_text_fts'",
+                     {});
+      if (standing_pending)
+        tx->Execute ("DELETE FROM cortext_pending_backfills "
+                     "WHERE name = 'standing_signals'",
+                     {});
       if (object_tx)
         object_tx->Commit ();
       tx->Commit ();
