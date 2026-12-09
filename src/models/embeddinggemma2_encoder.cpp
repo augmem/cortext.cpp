@@ -18,8 +18,6 @@
 #include <vector>
 
 #if defined(CORTEXT_ENABLE_EMBEDDINGGEMMA2)
-#include "models/ggml_support.hpp"
-
 #if defined(__clang__)
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wgcc-compat"
@@ -27,7 +25,10 @@
 #pragma clang diagnostic ignored "-Wunused-parameter"
 #pragma clang diagnostic ignored "-Wsign-compare"
 #pragma clang diagnostic ignored "-Wpedantic"
+#pragma clang diagnostic ignored "-Wc99-extensions"
 #endif
+#include <ggml-backend.h>
+#include <ggml.h>
 #include <llama.h>
 #include <mtmd-helper.h>
 #include <mtmd.h>
@@ -307,16 +308,49 @@ CortextLlamaLogCallback (ggml_log_level level, const char *text,
     }
 }
 
+ggml_log_level
+ResolveGgmlLogLevel ()
+{
+  const auto value = ReadEnvString ("CORTEXT_GGML_LOG_LEVEL");
+  if (!value)
+    {
+      return GGML_LOG_LEVEL_ERROR;
+    }
+  const std::string lower = ToLowerCopy (*value);
+  if (lower == "none" || lower == "silent" || lower == "quiet")
+    {
+      return GGML_LOG_LEVEL_NONE;
+    }
+  if (lower == "error")
+    {
+      return GGML_LOG_LEVEL_ERROR;
+    }
+  if (lower == "warn" || lower == "warning")
+    {
+      return GGML_LOG_LEVEL_WARN;
+    }
+  if (lower == "info")
+    {
+      return GGML_LOG_LEVEL_INFO;
+    }
+  if (lower == "debug" || lower == "trace")
+    {
+      return GGML_LOG_LEVEL_DEBUG;
+    }
+  return GGML_LOG_LEVEL_ERROR;
+}
+
 void
 InitializeLlamaRuntimeOnce ()
 {
   static std::once_flag once;
   static LlamaLogState log_state;
   std::call_once (once, [] () {
-    log_state.threshold = internal::ResolveGgmlLogLevel ();
+    log_state.threshold = ResolveGgmlLogLevel ();
+    ggml_log_set (CortextLlamaLogCallback, &log_state);
     llama_log_set (CortextLlamaLogCallback, &log_state);
     mtmd_helper_log_set (CortextLlamaLogCallback, &log_state);
-    internal::LoadGgmlBackendsOnce ();
+    ggml_backend_load_all ();
     llama_backend_init ();
   });
 }
@@ -417,14 +451,45 @@ ResolveEmbeddingGemma2ModelPath (
   std::vector<std::filesystem::path> roots = search_roots;
   if (roots.empty ())
     {
-      roots = {
-        "models/embeddinggemma-2",
-        "models",
-        "../models/embeddinggemma-2",
-        "../models",
-        "../../models/embeddinggemma-2",
-        "../../models",
-      };
+      if (auto model_dir = ReadEnvString ("CORTEXT_MODEL_DIR"))
+        {
+          const std::filesystem::path dir (*model_dir);
+          roots.push_back (dir / "embeddinggemma-2-GGUF");
+          roots.push_back (dir / "embeddinggemma-2");
+          roots.push_back (dir);
+        }
+      roots.push_back ("models/embeddinggemma-2-GGUF");
+      roots.push_back ("models/embeddinggemma-2");
+      roots.push_back ("models");
+      roots.push_back ("../models/embeddinggemma-2-GGUF");
+      roots.push_back ("../models/embeddinggemma-2");
+      roots.push_back ("../models");
+      roots.push_back ("../../models/embeddinggemma-2-GGUF");
+      roots.push_back ("../../models/embeddinggemma-2");
+      roots.push_back ("../../models");
+      if (auto xdg_cache = ReadEnvString ("XDG_CACHE_HOME"))
+        {
+          const std::filesystem::path cache_dir (*xdg_cache);
+          roots.push_back (cache_dir / "cortext" / "models"
+                           / "embeddinggemma-2-GGUF");
+          roots.push_back (cache_dir / "cortext" / "models");
+        }
+      if (auto home = ReadEnvString ("HOME"))
+        {
+          const std::filesystem::path home_dir (*home);
+          roots.push_back (home_dir / ".cache" / "cortext" / "models"
+                           / "embeddinggemma-2-GGUF");
+          roots.push_back (home_dir / ".cache" / "cortext" / "models");
+        }
+#if defined(_WIN32)
+      if (auto local_app = ReadEnvString ("LOCALAPPDATA"))
+        {
+          const std::filesystem::path app_dir (*local_app);
+          roots.push_back (app_dir / "cortext" / "models"
+                           / "embeddinggemma-2-GGUF");
+          roots.push_back (app_dir / "cortext" / "models");
+        }
+#endif
     }
 
   for (const auto &root : roots)
@@ -1458,70 +1523,6 @@ EmbeddingGemma2Encoder::EncodeParts (const std::vector<ModalityPart> &parts,
   throw std::runtime_error (
       "EmbeddingGemma2Encoder requires -DCORTEXT_ENABLE_EMBEDDINGGEMMA2=ON");
 #endif
-}
-
-void
-EmbeddingGemma2Encoder::EncodeTextPositions (const std::string &text,
-                                             std::vector<float> &out_embedding,
-                                             EncoderPositions &out_positions)
-{
-  EncodeText (text, out_embedding, EncodeRole::Document);
-  out_positions = {};
-}
-
-void
-EmbeddingGemma2Encoder::EncodeTextPositions (const std::string &text,
-                                             std::vector<float> &out_embedding,
-                                             EncoderPositions &out_positions,
-                                             EncodeRole role)
-{
-  EncodeText (text, out_embedding, role);
-  out_positions = {};
-}
-
-void
-EmbeddingGemma2Encoder::EncodeImagePositions (const std::uint8_t *data,
-                                              int width, int height,
-                                              int channels,
-                                              std::vector<float> &out_embedding,
-                                              EncoderPositions &out_positions)
-{
-  EncodeImage (data, width, height, channels, out_embedding,
-               EncodeRole::Document);
-  out_positions = {};
-}
-
-void
-EmbeddingGemma2Encoder::EncodeImagePositions (const std::uint8_t *data,
-                                              int width, int height,
-                                              int channels,
-                                              std::vector<float> &out_embedding,
-                                              EncoderPositions &out_positions,
-                                              EncodeRole role)
-{
-  EncodeImage (data, width, height, channels, out_embedding, role);
-  out_positions = {};
-}
-
-void
-EmbeddingGemma2Encoder::EncodeAudioPositions (const float *pcm,
-                                              std::size_t num_samples,
-                                              std::vector<float> &out_embedding,
-                                              EncoderPositions &out_positions)
-{
-  EncodeAudio (pcm, num_samples, out_embedding, EncodeRole::Document);
-  out_positions = {};
-}
-
-void
-EmbeddingGemma2Encoder::EncodeAudioPositions (const float *pcm,
-                                              std::size_t num_samples,
-                                              std::vector<float> &out_embedding,
-                                              EncoderPositions &out_positions,
-                                              EncodeRole role)
-{
-  EncodeAudio (pcm, num_samples, out_embedding, role);
-  out_positions = {};
 }
 
 } // namespace cortext

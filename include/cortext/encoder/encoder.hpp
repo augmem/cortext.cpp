@@ -41,16 +41,6 @@ struct ModalityPart
   std::size_t audio_samples = 0;            ///< Number of PCM samples
 };
 
-/// @brief Per-position encoder features (text tokens, image patches, audio
-/// frames) that the late-interaction reranker consumes.
-struct EncoderPositions
-{
-  std::string tower;          ///< "text" | "image" | "audio"; empty = none
-  int count = 0;              ///< Number of positions
-  int dim = 0;                ///< Feature width per position
-  std::vector<float> values;  ///< Row-major [count x dim]
-};
-
 /// @brief Interface for tri-modal encoding generation.
 class Encoder
 {
@@ -61,16 +51,14 @@ public:
   virtual int
   EmbeddingDim () const
   {
-    return 256;
+    return 512;
   }
 
-  /// @brief Canonical encoder backend identifier used to match space-specific
-  /// assets such as affect/emotion centroids (e.g. "AIST-87M-GGUF",
-  /// "EmbeddingGemma-2").
+  /// @brief Canonical encoder backend identifier.
   virtual std::string_view
   BackendName () const
   {
-    return "AIST-87M-GGUF";
+    return "EmbeddingGemma-2";
   }
 
   /// @brief Encodes text input into an embedding vector.
@@ -169,70 +157,6 @@ public:
       }
     throw std::runtime_error (
         "Encoder does not support interleaved multimodal EncodeParts");
-  }
-
-  /// @brief EncodeText plus per-token position features. Encoders without
-  /// position features leave out_positions empty.
-  virtual void
-  EncodeTextPositions (const std::string &text,
-                       std::vector<float> &out_embedding,
-                       EncoderPositions &out_positions)
-  {
-    EncodeText (text, out_embedding);
-    out_positions = {};
-  }
-
-  /// @brief Role-aware EncodeTextPositions.
-  virtual void
-  EncodeTextPositions (const std::string &text,
-                       std::vector<float> &out_embedding,
-                       EncoderPositions &out_positions, EncodeRole role)
-  {
-    (void)role;
-    EncodeTextPositions (text, out_embedding, out_positions);
-  }
-
-  /// @brief EncodeImage plus per-patch position features (empty when the
-  /// encoder has none).
-  virtual void
-  EncodeImagePositions (const std::uint8_t *data, int width, int height,
-                        int channels, std::vector<float> &out_embedding,
-                        EncoderPositions &out_positions)
-  {
-    EncodeImage (data, width, height, channels, out_embedding);
-    out_positions = {};
-  }
-
-  /// @brief Role-aware EncodeImagePositions.
-  virtual void
-  EncodeImagePositions (const std::uint8_t *data, int width, int height,
-                        int channels, std::vector<float> &out_embedding,
-                        EncoderPositions &out_positions, EncodeRole role)
-  {
-    (void)role;
-    EncodeImagePositions (data, width, height, channels, out_embedding,
-                          out_positions);
-  }
-
-  /// @brief EncodeAudio plus per-frame position features (empty when the
-  /// encoder has none).
-  virtual void
-  EncodeAudioPositions (const float *pcm, std::size_t num_samples,
-                        std::vector<float> &out_embedding,
-                        EncoderPositions &out_positions)
-  {
-    EncodeAudio (pcm, num_samples, out_embedding);
-    out_positions = {};
-  }
-
-  /// @brief Role-aware EncodeAudioPositions.
-  virtual void
-  EncodeAudioPositions (const float *pcm, std::size_t num_samples,
-                        std::vector<float> &out_embedding,
-                        EncoderPositions &out_positions, EncodeRole role)
-  {
-    (void)role;
-    EncodeAudioPositions (pcm, num_samples, out_embedding, out_positions);
   }
 };
 

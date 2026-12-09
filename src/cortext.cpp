@@ -8,8 +8,6 @@
 #include "cortext/models/embedding_model_pin.hpp"
 #include "cortext/internal/replay_ingress.hpp"
 #include "encoder/text_encoder_factory.hpp"
-#include "models/aist_late_interaction.hpp"
-#include "models/aist_semantic_cache_internal.hpp"
 #include "operations/constructive_recall_internal.hpp"
 #include "operations/retrieval_trace_state.hpp"
 #include "operations/zca_whitening_internal.hpp"
@@ -18,7 +16,6 @@
 #include "contiguity_internal.hpp"
 #include "data_time_clock_internal.hpp"
 #include "experimental_env.hpp"
-#include "store/memory_text_index_internal.hpp"
 #include "signal_filter.hpp"
 #include "streaming_text_probe.hpp"
 
@@ -1184,12 +1181,70 @@ ClipTextBlob (const std::vector<unsigned char> &text, std::size_t max_bytes)
   return out;
 }
 
+// Extracts distinct lowercased non-stopword tokens for clipping hydrated text
+// around query terms when an EvidenceBudget is active.
+std::vector<std::string>
+ExtractClipWords (std::string_view text, std::size_t max_terms)
+{
+  static constexpr std::string_view kStopwords[] = {
+    "a",       "about",   "above",   "after",    "again",   "against", "all",
+    "am",      "an",      "and",     "any",      "are",     "as",      "at",
+    "be",      "because", "been",    "before",   "being",   "below",   "between",
+    "both",    "but",     "by",      "can",      "could",   "did",     "do",
+    "does",    "doing",   "down",    "during",   "each",    "few",     "for",
+    "from",    "further", "had",     "has",      "have",    "having",  "he",
+    "her",     "here",    "hers",    "herself",  "him",     "himself", "his",
+    "how",     "i",       "if",      "in",       "into",    "is",      "it",
+    "its",     "itself",  "just",    "me",       "more",    "most",    "my",
+    "myself",  "no",      "nor",     "not",      "now",     "of",      "off",
+    "on",      "once",    "only",    "or",       "other",   "our",     "ours",
+    "out",     "over",    "own",     "same",     "she",     "should",  "so",
+    "some",    "such",    "than",    "that",     "the",     "their",   "theirs",
+    "them",    "then",    "there",   "these",    "they",    "this",    "those",
+    "through", "to",      "too",     "under",    "until",   "up",      "very",
+    "was",     "we",      "were",    "what",     "when",    "where",   "which",
+    "while",   "who",     "whom",    "why",      "will",    "with",    "would",
+    "you",     "your",    "yours",   "yourself", "ll",      "re",      "ve",
+    "don",     "s",       "t",       "d",        "m",
+  };
+  static const std::unordered_set<std::string_view> stop_set (
+      std::begin (kStopwords), std::end (kStopwords));
+  const auto is_word_byte = [] (unsigned char c) {
+    return c >= 0x80 || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+           || (c >= '0' && c <= '9');
+  };
+  std::vector<std::string> words;
+  std::unordered_set<std::string> seen;
+  std::size_t i = 0;
+  while (i < text.size () && words.size () < max_terms)
+    {
+      while (i < text.size ()
+             && !is_word_byte (static_cast<unsigned char> (text[i])))
+        ++i;
+      const std::size_t start = i;
+      while (i < text.size ()
+             && is_word_byte (static_cast<unsigned char> (text[i])))
+        ++i;
+      if (i == start)
+        continue;
+      std::string lower (text.substr (start, i - start));
+      std::transform (lower.begin (), lower.end (), lower.begin (),
+                      [] (unsigned char c) {
+                        return static_cast<char> (
+                            c < 0x80 ? std::tolower (c) : c);
+                      });
+      if (stop_set.count (lower) != 0 || !seen.insert (lower).second)
+        continue;
+      words.push_back (std::move (lower));
+    }
+  return words;
+}
+
 // Terms that pick the clipped window of attached text: the query's
-// keywords (the keyword channel's stopword-filtered words) of 3+ bytes,
-// lowercased and cut to 5 bytes so inflections match ("assemble",
-// "assembly"). Only a query (Ephemeral retention) that carries text has
-// terms; any other query, and every ingest-time hydration, keeps the
-// leading window, so ingest pays nothing for the windowing scan.
+// stopword-filtered words of 3+ bytes, lowercased and cut to 5 bytes so
+// inflections match ("assemble", "assembly"). Only a query (Ephemeral
+// retention) that carries text has terms; any other query, and every
+// ingest-time hydration, keeps the leading window.
 std::vector<std::string>
 ClipTermsOf (const cortext::Signal *query)
 {
@@ -1200,7 +1255,7 @@ ClipTermsOf (const cortext::Signal *query)
       reinterpret_cast<const char *> (query->payload->data ()),
       query->payload->size ());
   std::vector<std::string> terms;
-  for (auto &w : store::memory_text_index_internal::QueryWords (text, 32))
+  for (auto &w : ExtractClipWords (text, 32))
     {
       if (w.size () < 3)
         continue;
@@ -3162,125 +3217,36 @@ struct Cortext::Impl
   std::unique_ptr<cortext::SignalProcessor> processor;
 
   std::string embedding_model_pin;
-  /// Learned late-interaction reranker (required with the AIST encoder).
-  std::unique_ptr<internal::LateInteractionModel> late_interaction;
   /// Byte-bounded content-addressed LRU cache for immutable object-store blobs.
   BlobLruCache blob_cache{ ResolveBlobCacheBytes () };
 
   std::vector<float>
   RetrievalEmbedding (const std::vector<float> &encoded) const
   {
-    const int target_dim = encoder ? encoder->EmbeddingDim () : 256;
+    const int target_dim = encoder ? encoder->EmbeddingDim () : 512;
     return RetrievalEmbeddingView (encoded, target_dim);
   }
 
-  /// @brief Encodes a signal and builds its late-interaction set (query set
-  /// for Ephemeral signals, stored codes otherwise) from the encoder's
-  /// position features when a late-interaction reranker is loaded.
   void
   EncodeTextSignal (const std::string &text, Retention retention,
-                    std::vector<float> &v, LateInteractionSet &li)
+                    std::vector<float> &v)
   {
-    const EncodeRole role = RoleForRetention (retention);
-    if (!late_interaction)
-      {
-        encoder->EncodeText (text, v, role);
-        li = {};
-        return;
-      }
-    // A repeated query reuses its query set; the encoder's own semantic
-    // cache then serves the embedding, as it did before position features.
-    if (retention == Retention::Ephemeral)
-      {
-        if (const std::vector<float> *hit = query_set_cache.Find (text))
-          {
-            UnpackQuerySet (*hit, li);
-            encoder->EncodeText (text, v, role);
-            return;
-          }
-      }
-    EncoderPositions positions;
-    encoder->EncodeTextPositions (text, v, positions, role);
-    li = BuildLateInteraction (positions, retention);
-    if (retention == Retention::Ephemeral)
-      {
-        query_set_cache.Put (text, PackQuerySet (li));
-      }
-  }
-
-  /// Query sets of recent text queries, packed as
-  /// [count, dim, values (count x dim), gate (count)], byte-bounded LRU.
-  internal::AistSemanticCache query_set_cache;
-
-  static std::vector<float>
-  PackQuerySet (const LateInteractionSet &set)
-  {
-    std::vector<float> out;
-    out.reserve (2 + set.values.size () + set.gate.size ());
-    out.push_back (static_cast<float> (set.count));
-    out.push_back (static_cast<float> (set.dim));
-    out.insert (out.end (), set.values.begin (), set.values.end ());
-    out.insert (out.end (), set.gate.begin (), set.gate.end ());
-    return out;
-  }
-
-  static void
-  UnpackQuerySet (const std::vector<float> &packed, LateInteractionSet &set)
-  {
-    set = {};
-    set.count = static_cast<int> (packed[0]);
-    set.dim = static_cast<int> (packed[1]);
-    const auto n = static_cast<std::ptrdiff_t> (set.count) * set.dim;
-    set.values.assign (packed.begin () + 2, packed.begin () + 2 + n);
-    set.gate.assign (packed.begin () + 2 + n, packed.end ());
+    encoder->EncodeText (text, v, RoleForRetention (retention));
   }
 
   void
   EncodeImageSignal (const std::uint8_t *data, int width, int height,
-                     int channels, Retention retention, std::vector<float> &v,
-                     LateInteractionSet &li)
+                     int channels, Retention retention, std::vector<float> &v)
   {
-    const EncodeRole role = RoleForRetention (retention);
-    if (!late_interaction)
-      {
-        encoder->EncodeImage (data, width, height, channels, v, role);
-        li = {};
-        return;
-      }
-    EncoderPositions positions;
-    encoder->EncodeImagePositions (data, width, height, channels, v, positions,
-                                   role);
-    li = BuildLateInteraction (positions, retention);
+    encoder->EncodeImage (data, width, height, channels, v,
+                          RoleForRetention (retention));
   }
 
   void
   EncodeAudioSignal (const float *pcm, std::size_t num_samples,
-                     Retention retention, std::vector<float> &v,
-                     LateInteractionSet &li)
+                     Retention retention, std::vector<float> &v)
   {
-    const EncodeRole role = RoleForRetention (retention);
-    if (!late_interaction)
-      {
-        encoder->EncodeAudio (pcm, num_samples, v, role);
-        li = {};
-        return;
-      }
-    EncoderPositions positions;
-    encoder->EncodeAudioPositions (pcm, num_samples, v, positions, role);
-    li = BuildLateInteraction (positions, retention);
-  }
-
-  LateInteractionSet
-  BuildLateInteraction (const EncoderPositions &positions,
-                        Retention retention) const
-  {
-    if (!late_interaction)
-      {
-        return {};
-      }
-    return retention == Retention::Ephemeral
-               ? late_interaction->QuerySet (positions)
-               : late_interaction->MemorySet (positions);
+    encoder->EncodeAudio (pcm, num_samples, v, RoleForRetention (retention));
   }
 
   Impl (const Config &c, std::shared_ptr<cortext::Store> supplied_store,
@@ -3311,23 +3277,6 @@ struct Cortext::Impl
         text_encoder.backend_name, text_encoder.resolved_path, embedding_dim);
     VerifyEmbeddingModel (*store, embedding_model_pin);
     encoder = std::move (text_encoder.encoder);
-    if (text_encoder.backend_name == "AIST-87M-GGUF")
-      {
-        // The late-interaction reranker ships with the AIST model (Git shards
-        // linked into the library) and is required with it, like the encoder.
-        const auto li_path = internal::ResolveLateInteractionModelPath (
-            text_encoder.resolved_path);
-        if (!li_path)
-          {
-            throw std::runtime_error (
-                "AIST late-interaction reranker (AIST-87M-LI.gguf) not found "
-                "beside "
-                + text_encoder.resolved_path.string ()
-                + " and not linked into this build; set CORTEXT_LI_MODEL_PATH "
-                  "to its .gguf file");
-          }
-        late_interaction = internal::LateInteractionModel::Load (*li_path);
-      }
 
     root_operations = BuildRootOperationSet (false);
     processor = std::make_unique<cortext::SignalProcessor> (
@@ -3406,7 +3355,6 @@ struct Cortext::Impl
     pcfg.affect_interrupt = cfg.affect_interrupt;
     pcfg.encoder = encoder.get ();
     pcfg.clock = clock;
-    pcfg.late_interaction = late_interaction.get ();
 
     return pcfg;
   }
@@ -4032,8 +3980,7 @@ Cortext::ProcessText (const std::string &text, const std::string &source_id,
     }
   std::vector<float> v;
   telemetry::ScopedSpan encode_span ("cortext.encode");
-  LateInteractionSet li;
-  impl_->EncodeTextSignal (text, retention, v, li);
+  impl_->EncodeTextSignal (text, retention, v);
   encode_span.SetStatusOk ();
   const auto encode_end = std::chrono::steady_clock::now ();
 
@@ -4045,7 +3992,6 @@ Cortext::ProcessText (const std::string &text, const std::string &source_id,
   s.timestamp = impl_->NowMillis ();
   s.source_id = source_id;
   s.retention = retention;
-  s.late_interaction = std::move (li);
   s.modality = "text";
   ApplyStoredMedia (s, media, text.data (), text.size (), "text/plain");
 
@@ -4091,8 +4037,7 @@ Cortext::ProcessTextAt (const std::string &text, const std::string &source_id,
     }
   std::vector<float> v;
   telemetry::ScopedSpan encode_span ("cortext.encode");
-  LateInteractionSet li;
-  impl_->EncodeTextSignal (text, retention, v, li);
+  impl_->EncodeTextSignal (text, retention, v);
   encode_span.SetStatusOk ();
   const auto encode_end = std::chrono::steady_clock::now ();
 
@@ -4103,7 +4048,6 @@ Cortext::ProcessTextAt (const std::string &text, const std::string &source_id,
   s.timestamp = timestamp;
   s.source_id = source_id;
   s.retention = retention;
-  s.late_interaction = std::move (li);
   s.payload = std::vector<unsigned char> (text.begin (), text.end ());
   s.modality = "text";
   s.mimetype = "text/plain";
@@ -4163,8 +4107,7 @@ Cortext::ProcessAudio (const float *pcm, std::size_t num_samples,
     }
   std::vector<float> v;
   telemetry::ScopedSpan encode_span ("cortext.encode");
-  LateInteractionSet li;
-  impl_->EncodeAudioSignal (pcm, num_samples, retention, v, li);
+  impl_->EncodeAudioSignal (pcm, num_samples, retention, v);
   encode_span.SetStatusOk ();
   const auto encode_end = std::chrono::steady_clock::now ();
 
@@ -4175,7 +4118,6 @@ Cortext::ProcessAudio (const float *pcm, std::size_t num_samples,
   s.timestamp = impl_->NowMillis ();
   s.source_id = source_id;
   s.retention = retention;
-  s.late_interaction = std::move (li);
   s.modality = "audio";
   ApplyStoredMedia (s, Media{}, pcm, num_samples * sizeof (float),
                     MakeAudioMimePcmF32 ());
@@ -4241,8 +4183,7 @@ Cortext::ProcessAudio (const float *pcm, std::size_t num_samples,
     }
   std::vector<float> v;
   telemetry::ScopedSpan encode_span ("cortext.encode");
-  LateInteractionSet li;
-  impl_->EncodeAudioSignal (pcm, num_samples, retention, v, li);
+  impl_->EncodeAudioSignal (pcm, num_samples, retention, v);
   encode_span.SetStatusOk ();
   const auto encode_end = std::chrono::steady_clock::now ();
 
@@ -4252,7 +4193,6 @@ Cortext::ProcessAudio (const float *pcm, std::size_t num_samples,
   s.timestamp = impl_->NowMillis ();
   s.source_id = source_id;
   s.retention = retention;
-  s.late_interaction = std::move (li);
   s.modality = "audio";
   ApplyStoredMedia (s, media, pcm, num_samples * sizeof (float),
                     MakeAudioMimePcmF32 ());
@@ -4315,8 +4255,7 @@ Cortext::ProcessImage (const std::uint8_t *data, int width, int height,
     }
   std::vector<float> v;
   telemetry::ScopedSpan encode_span ("cortext.encode");
-  LateInteractionSet li;
-  impl_->EncodeImageSignal (data, width, height, channels, retention, v, li);
+  impl_->EncodeImageSignal (data, width, height, channels, retention, v);
   encode_span.SetStatusOk ();
   const auto encode_end = std::chrono::steady_clock::now ();
 
@@ -4327,7 +4266,6 @@ Cortext::ProcessImage (const std::uint8_t *data, int width, int height,
   s.timestamp = impl_->NowMillis ();
   s.source_id = source_id;
   s.retention = retention;
-  s.late_interaction = std::move (li);
   s.modality = "image";
   ApplyStoredMedia (s, Media{}, data, RawImageBytes (width, height, channels),
                     RawImageMime (width, height, channels));
@@ -4393,8 +4331,7 @@ Cortext::ProcessImage (const std::uint8_t *data, int width, int height,
     }
   std::vector<float> v;
   telemetry::ScopedSpan encode_span ("cortext.encode");
-  LateInteractionSet li;
-  impl_->EncodeImageSignal (data, width, height, channels, retention, v, li);
+  impl_->EncodeImageSignal (data, width, height, channels, retention, v);
   encode_span.SetStatusOk ();
   const auto encode_end = std::chrono::steady_clock::now ();
 
@@ -4404,7 +4341,6 @@ Cortext::ProcessImage (const std::uint8_t *data, int width, int height,
   s.timestamp = impl_->NowMillis ();
   s.source_id = source_id;
   s.retention = retention;
-  s.late_interaction = std::move (li);
   s.modality = "image";
   ApplyStoredMedia (s, media, data, RawImageBytes (width, height, channels),
                     RawImageMime (width, height, channels));
@@ -4522,8 +4458,7 @@ internal::ReplayIngress::ProcessTextAt (Cortext &cortext,
     }
   std::vector<float> v;
   telemetry::ScopedSpan encode_span ("cortext.encode");
-  LateInteractionSet li;
-  cortext.impl_->EncodeTextSignal (text, retention, v, li);
+  cortext.impl_->EncodeTextSignal (text, retention, v);
   encode_span.SetStatusOk ();
   const auto encode_end = std::chrono::steady_clock::now ();
 
@@ -4533,7 +4468,6 @@ internal::ReplayIngress::ProcessTextAt (Cortext &cortext,
   s.timestamp = timestamp != 0 ? timestamp : cortext.impl_->NowMillis ();
   s.source_id = source_id;
   s.retention = retention;
-  s.late_interaction = std::move (li);
   s.payload = std::vector<unsigned char> (text.begin (), text.end ());
   s.modality = "text";
   s.mimetype = "text/plain";
@@ -4594,8 +4528,7 @@ internal::ReplayIngress::ProcessAudioAt (Cortext &cortext, const float *pcm,
     }
   std::vector<float> v;
   telemetry::ScopedSpan encode_span ("cortext.encode");
-  LateInteractionSet li;
-  cortext.impl_->EncodeAudioSignal (pcm, num_samples, retention, v, li);
+  cortext.impl_->EncodeAudioSignal (pcm, num_samples, retention, v);
   encode_span.SetStatusOk ();
   const auto encode_end = std::chrono::steady_clock::now ();
 
@@ -4605,7 +4538,6 @@ internal::ReplayIngress::ProcessAudioAt (Cortext &cortext, const float *pcm,
   s.timestamp = timestamp != 0 ? timestamp : cortext.impl_->NowMillis ();
   s.source_id = source_id;
   s.retention = retention;
-  s.late_interaction = std::move (li);
   const std::size_t byte_len = num_samples * sizeof (float);
   s.payload = std::vector<unsigned char> (byte_len);
   std::memcpy (s.payload->data (), pcm, byte_len);
@@ -4670,8 +4602,7 @@ internal::ReplayIngress::ProcessImageAt (Cortext &cortext,
     }
   std::vector<float> v;
   telemetry::ScopedSpan encode_span ("cortext.encode");
-  LateInteractionSet li;
-  cortext.impl_->EncodeImageSignal (data, width, height, channels, retention, v, li);
+  cortext.impl_->EncodeImageSignal (data, width, height, channels, retention, v);
   encode_span.SetStatusOk ();
   const auto encode_end = std::chrono::steady_clock::now ();
 
@@ -4681,7 +4612,6 @@ internal::ReplayIngress::ProcessImageAt (Cortext &cortext,
   s.timestamp = timestamp != 0 ? timestamp : cortext.impl_->NowMillis ();
   s.source_id = source_id;
   s.retention = retention;
-  s.late_interaction = std::move (li);
   const std::size_t byte_len
       = static_cast<std::size_t> (width) * static_cast<std::size_t> (height)
         * static_cast<std::size_t> (channels);

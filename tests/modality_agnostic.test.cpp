@@ -118,11 +118,11 @@ private:
 long long
 SeedNonTextMemory (Store &store, const std::string &modality,
                    const std::string &mime, const std::vector<unsigned char> &bytes,
-                   long long ts, const std::string &source_id)
+                   long long ts, const std::string &source_id, int dim = 512)
 {
   auto tx = store.Begin ();
   const auto blob_id = cortext::PutObject (nullptr, *tx, bytes);
-  std::vector<float> vec (256, 0.0f);
+  std::vector<float> vec (static_cast<std::size_t> (dim), 0.0f);
   vec[0] = 1.0f;
   tx->Execute (
       "INSERT INTO embeddings (embedding, created_at) VALUES (?, ?)",
@@ -155,50 +155,23 @@ SeedNonTextMemory (Store &store, const std::string &modality,
 
 } // namespace
 
-TEST_CASE ("Modality-agnostic config resolves env switches and overrides",
+TEST_CASE ("Modality-agnostic geometry config defaults to always-on Rank-1 + ZCA with numeric overrides",
            "[modality_agnostic][unit]")
 {
   {
-    cortext::testing::ScopedEnvVar ma ("CORTEXT_MODALITY_AGNOSTIC");
-    cortext::testing::ScopedEnvVar dl ("CORTEXT_DISABLE_LEXICAL_SEEDS");
-    cortext::testing::ScopedEnvVar dx ("CORTEXT_DISABLE_CROSS_MODAL_SEEDS");
-    cortext::testing::ScopedEnvVar sm ("CORTEXT_STANDING_MODE");
     cortext::testing::ScopedEnvVar ab ("CORTEXT_ANISOTROPY_BETA");
+    cortext::testing::ScopedEnvVar ze ("CORTEXT_ZCA_ENABLED");
 
-    REQUIRE_FALSE (agnostic::ModalityAgnosticEnabled ());
-    REQUIRE (agnostic::LexicalChannelEnabled ());
-    REQUIRE (agnostic::CrossModalChannelEnabled ());
-    REQUIRE (agnostic::ActiveStandingMode () == agnostic::StandingMode::Text);
-    REQUIRE (agnostic::AnisotropyProjectionBeta () == Catch::Approx (0.0));
+    REQUIRE (agnostic::AnisotropyProjectionBeta () == Catch::Approx (0.70));
+    REQUIRE (agnostic::ZcaWhiteningEnabled ());
   }
 
   {
-    cortext::testing::ScopedEnvVar ma ("CORTEXT_MODALITY_AGNOSTIC", "1");
-    cortext::testing::ScopedEnvVar dl ("CORTEXT_DISABLE_LEXICAL_SEEDS");
-    cortext::testing::ScopedEnvVar dx ("CORTEXT_DISABLE_CROSS_MODAL_SEEDS");
-    cortext::testing::ScopedEnvVar sm ("CORTEXT_STANDING_MODE");
-    cortext::testing::ScopedEnvVar ab ("CORTEXT_ANISOTROPY_BETA");
-
-    REQUIRE (agnostic::ModalityAgnosticEnabled ());
-    REQUIRE_FALSE (agnostic::LexicalChannelEnabled ());
-    REQUIRE_FALSE (agnostic::CrossModalChannelEnabled ());
-    REQUIRE (agnostic::ActiveStandingMode ()
-             == agnostic::StandingMode::Embedding);
-    REQUIRE (agnostic::AnisotropyProjectionBeta () > 0.0);
-    REQUIRE (agnostic::AnisotropyProjectionBeta () <= 1.0);
-  }
-
-  {
-    cortext::testing::ScopedEnvVar ma ("CORTEXT_MODALITY_AGNOSTIC", "1");
-    cortext::testing::ScopedEnvVar dl ("CORTEXT_DISABLE_LEXICAL_SEEDS", "0");
-    cortext::testing::ScopedEnvVar dx ("CORTEXT_DISABLE_CROSS_MODAL_SEEDS", "0");
-    cortext::testing::ScopedEnvVar sm ("CORTEXT_STANDING_MODE", "off");
     cortext::testing::ScopedEnvVar ab ("CORTEXT_ANISOTROPY_BETA", "0");
+    cortext::testing::ScopedEnvVar ze ("CORTEXT_ZCA_ENABLED");
 
-    REQUIRE (agnostic::LexicalChannelEnabled ());
-    REQUIRE (agnostic::CrossModalChannelEnabled ());
-    REQUIRE (agnostic::ActiveStandingMode () == agnostic::StandingMode::Off);
     REQUIRE (agnostic::AnisotropyProjectionBeta () == Catch::Approx (0.0));
+    REQUIRE_FALSE (agnostic::ZcaWhiteningEnabled ());
   }
 
   {
@@ -220,8 +193,7 @@ TEST_CASE ("Unified EmbeddingGemma-2 centroids slice cleanly across MRL dims",
 {
   for (const int dim : { 128, 256, 512, 768 })
     {
-      const auto c
-          = cortext::data::GetEmbeddedCentroidsForDim ("EmbeddingGemma-2", dim);
+      const auto c = cortext::data::GetEmbeddedCentroidsForDim (dim);
       REQUIRE (c.affect.valence_positive.size () == dim);
       REQUIRE (c.affect.valence_negative.size () == dim);
       REQUIRE (c.affect.arousal_high.size () == dim);
@@ -231,7 +203,6 @@ TEST_CASE ("Unified EmbeddingGemma-2 centroids slice cleanly across MRL dims",
       REQUIRE (c.affect.violation_high.size () == dim);
       REQUIRE (c.affect.violation_low.size () == dim);
       REQUIRE (c.emotion_centroids.size () == 6);
-      REQUIRE (c.audio_emotion_centroids.empty ());
 
       REQUIRE (c.affect.valence_positive.norm ()
                == Catch::Approx (1.0f).margin (1e-4f));
@@ -244,12 +215,9 @@ TEST_CASE ("Unified EmbeddingGemma-2 centroids slice cleanly across MRL dims",
         }
     }
 
-  // Legacy AIST backend still returns 256-d AIST centroids intact.
-  const auto aist
-      = cortext::data::GetEmbeddedCentroidsForDim ("AIST-87M-GGUF", 256);
-  REQUIRE (aist.affect.valence_positive.size () == 256);
-  REQUIRE (aist.emotion_centroids.size () == 6);
-  REQUIRE (aist.audio_emotion_centroids.size () == 7);
+  const auto def = cortext::data::GetEmbeddedCentroids ();
+  REQUIRE (def.affect.valence_positive.size () == 512);
+  REQUIRE (def.emotion_centroids.size () == 6);
 }
 
 TEST_CASE ("MemoryStorage avoids raw concatenation for encoded audio containers",
@@ -305,12 +273,9 @@ TEST_CASE ("MemoryStorage avoids raw concatenation for encoded audio containers"
   REQUIRE (run_case ("audio/pcm;format=f32"));
 }
 
-TEST_CASE ("MemoryStorage skips FTS5 indexing when modality-agnostic mode is on",
+TEST_CASE ("MemoryStorage operates purely modality-agnostically with no FTS5 or regex standing path",
            "[memory_storage][modality_agnostic][unit]")
 {
-  cortext::testing::ScopedEnvVar ma ("CORTEXT_MODALITY_AGNOSTIC", "1");
-  cortext::testing::ScopedEnvVar sm ("CORTEXT_STANDING_MODE", "off");
-
   auto store = std::shared_ptr<Store> (SQLiteStore::Create (":memory:"));
   cortext::testing::InitializeCoreSchema (*store);
 
@@ -338,11 +303,13 @@ TEST_CASE ("MemoryStorage skips FTS5 indexing when modality-agnostic mode is on"
   const auto out = processor.Process (sig);
   REQUIRE (out.stored_memory_id.has_value ());
 
-  const auto fts_rows = store->Execute (
-      "SELECT rowid FROM memory_text_fts WHERE memory_text_fts MATCH 'quillfeather'",
-      {});
-  REQUIRE (fts_rows.empty ());
+  // FTS5 table is no longer created in v3 schema.
+  const auto fts_tables = store->Execute (
+      "SELECT name FROM sqlite_master WHERE name = 'memory_text_fts'", {});
+  REQUIRE (fts_tables.empty ());
 
+  // English "Always ..." text does NOT trigger standing_signals without an
+  // embedding matching the standing-directive prototype.
   const auto standing_rows
       = store->Execute ("SELECT COUNT(*) AS n FROM standing_signals", {});
   REQUIRE (store::AnyToLongLong (standing_rows[0].at ("n")).value_or (-1) == 0);
@@ -351,7 +318,6 @@ TEST_CASE ("MemoryStorage skips FTS5 indexing when modality-agnostic mode is on"
 TEST_CASE ("Supersession hydration attaches non-text predecessors and successors",
            "[supersession][modality_agnostic][unit]")
 {
-  cortext::testing::ScopedEnvVar enc ("CORTEXT_ENCODER", "aist");
   auto store = std::shared_ptr<Store> (SQLiteStore::Create (":memory:"));
   Cortext::Config cfg;
   auto ctx = Cortext::Create (cfg, store);
@@ -521,9 +487,8 @@ TEST_CASE ("Rank-1 anisotropy projection separates anisotropic cone and preserve
   REQUIRE (query.dot (distractor) > query.dot (target));
 
   auto run_retrieval = [&] (int bg_count, const char *beta_env) {
-    cortext::testing::ScopedEnvVar ma ("CORTEXT_MODALITY_AGNOSTIC", "1");
-    cortext::testing::ScopedEnvVar sm ("CORTEXT_STANDING_MODE", "off");
     cortext::testing::ScopedEnvVar ab ("CORTEXT_ANISOTROPY_BETA", beta_env);
+    cortext::testing::ScopedEnvVar ze ("CORTEXT_ZCA_ENABLED", "0");
 
     auto store = std::shared_ptr<Store> (SQLiteStore::Create (":memory:"));
     cortext::testing::InitializeCoreSchema (*store);
@@ -652,8 +617,6 @@ TEST_CASE ("Rank-1 anisotropy projection separates anisotropic cone and preserve
 
   // End-to-end Cortext facade preserves exact unmodified Context::embedding.
   {
-    cortext::testing::ScopedEnvVar enc ("CORTEXT_ENCODER", "aist");
-    cortext::testing::ScopedEnvVar ma ("CORTEXT_MODALITY_AGNOSTIC", "1");
     auto store = std::shared_ptr<Store> (SQLiteStore::Create (":memory:"));
     Cortext::Config cfg;
     auto ctx = Cortext::Create (cfg, store);
@@ -696,29 +659,19 @@ TEST_CASE ("ZCA whitening config resolves defaults and env overrides",
            "[zca][modality_agnostic][unit]")
 {
   {
-    cortext::testing::ScopedEnvVar ma ("CORTEXT_MODALITY_AGNOSTIC");
     cortext::testing::ScopedEnvVar ab ("CORTEXT_ANISOTROPY_BETA");
     cortext::testing::ScopedEnvVar ze ("CORTEXT_ZCA_ENABLED");
     cortext::testing::ScopedEnvVar eps ("CORTEXT_ZCA_EPS");
     cortext::testing::ScopedEnvVar ac ("CORTEXT_ZCA_ADAPT_C");
     cortext::testing::ScopedEnvVar pw ("CORTEXT_ZCA_POWER");
 
-    REQUIRE_FALSE (agnostic::ZcaWhiteningEnabled ());
+    REQUIRE (agnostic::ZcaWhiteningEnabled ());
     REQUIRE (agnostic::ZcaEps0 () == Catch::Approx (0.05));
     REQUIRE (agnostic::ZcaAdaptC () == Catch::Approx (15.0));
     REQUIRE (agnostic::ZcaPower () == Catch::Approx (0.50));
   }
 
   {
-    cortext::testing::ScopedEnvVar ma ("CORTEXT_MODALITY_AGNOSTIC", "1");
-    cortext::testing::ScopedEnvVar ab ("CORTEXT_ANISOTROPY_BETA");
-    cortext::testing::ScopedEnvVar ze ("CORTEXT_ZCA_ENABLED");
-
-    REQUIRE (agnostic::ZcaWhiteningEnabled ());
-  }
-
-  {
-    cortext::testing::ScopedEnvVar ma ("CORTEXT_MODALITY_AGNOSTIC", "1");
     cortext::testing::ScopedEnvVar ab ("CORTEXT_ANISOTROPY_BETA", "0");
     cortext::testing::ScopedEnvVar ze ("CORTEXT_ZCA_ENABLED");
 
@@ -726,7 +679,6 @@ TEST_CASE ("ZCA whitening config resolves defaults and env overrides",
   }
 
   {
-    cortext::testing::ScopedEnvVar ma ("CORTEXT_MODALITY_AGNOSTIC", "1");
     cortext::testing::ScopedEnvVar ze ("CORTEXT_ZCA_ENABLED", "0");
     cortext::testing::ScopedEnvVar eps ("CORTEXT_ZCA_EPS", "0.12");
     cortext::testing::ScopedEnvVar ac ("CORTEXT_ZCA_ADAPT_C", "20.0");
@@ -950,8 +902,6 @@ TEST_CASE ("ZCA whitening separates correlated background subspace where raw and
   }
 
   auto run_graph = [&] (const char *zca_env, int bg_count) {
-    cortext::testing::ScopedEnvVar ma ("CORTEXT_MODALITY_AGNOSTIC", "1");
-    cortext::testing::ScopedEnvVar sm ("CORTEXT_STANDING_MODE", "off");
     cortext::testing::ScopedEnvVar ab ("CORTEXT_ANISOTROPY_BETA", "0.70");
     cortext::testing::ScopedEnvVar ze ("CORTEXT_ZCA_ENABLED", zca_env);
 
@@ -1081,8 +1031,6 @@ TEST_CASE ("ZCA whitening separates correlated background subspace where raw and
   // End-to-end Cortext facade: Context::embedding stays bit-identical with ZCA on vs off,
   // and steady-state second query pays 0.0 ms zca_build_ms.
   {
-    cortext::testing::ScopedEnvVar enc ("CORTEXT_ENCODER", "aist");
-    cortext::testing::ScopedEnvVar ma ("CORTEXT_MODALITY_AGNOSTIC", "1");
     auto store = std::shared_ptr<Store> (SQLiteStore::Create (":memory:"));
     Cortext::Config cfg;
     auto ctx = Cortext::Create (cfg, store);

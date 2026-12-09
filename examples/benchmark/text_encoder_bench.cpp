@@ -1,4 +1,4 @@
-#include <cortext/models/aist_gguf_encoder.hpp>
+#include <cortext/models/embeddinggemma2_encoder.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -8,9 +8,7 @@
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
-#include <numeric>
 #include <memory>
-#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -21,12 +19,10 @@ namespace
 
 struct Options
 {
-  std::string encoder = "aist";
   int iterations = 50;
   int warmup = 5;
   int parallelism = 1;
   bool vary_text = false;
-  bool aist_compare_fallback = false;
   std::string text
       = "This is a short embedding benchmark sentence for cortext.";
 };
@@ -36,12 +32,10 @@ PrintUsage ()
 {
   std::cout
       << "Usage: cortext_text_encoder_bench [options]\n"
-      << "  --encoder aist\n"
       << "  --iterations <n>\n"
       << "  --warmup <n>\n"
       << "  --parallelism <n>\n"
       << "  --vary-text\n"
-      << "  --ess-aist-compare-fallback\n"
       << "  --text <string>\n";
 }
 
@@ -52,11 +46,7 @@ ParseArgs (int argc, char *argv[])
   for (int i = 1; i < argc; ++i)
     {
       const std::string arg = argv[i];
-      if (arg == "--encoder" && i + 1 < argc)
-        {
-          opts.encoder = argv[++i];
-        }
-      else if (arg == "--iterations" && i + 1 < argc)
+      if (arg == "--iterations" && i + 1 < argc)
         {
           opts.iterations = std::stoi (argv[++i]);
         }
@@ -71,10 +61,6 @@ ParseArgs (int argc, char *argv[])
       else if (arg == "--vary-text")
         {
           opts.vary_text = true;
-        }
-      else if (arg == "--ess-aist-compare-fallback")
-        {
-          opts.aist_compare_fallback = true;
         }
       else if (arg == "--text" && i + 1 < argc)
         {
@@ -104,49 +90,6 @@ ElapsedMillis (std::chrono::steady_clock::time_point start,
 }
 
 void
-SetEnvValue (const char *name, const char *value)
-{
-#if defined(_WIN32)
-  _putenv_s (name, value);
-#else
-  setenv (name, value, 1);
-#endif
-}
-
-void
-UnsetEnvValue (const char *name)
-{
-#if defined(_WIN32)
-  _putenv_s (name, "");
-#else
-  unsetenv (name);
-#endif
-}
-
-double
-VectorNorm (const std::vector<float> &values)
-{
-  double norm_sq = 0.0;
-  for (const float value : values)
-    {
-      norm_sq += static_cast<double> (value) * static_cast<double> (value);
-    }
-  return std::sqrt (norm_sq);
-}
-
-double
-VectorChecksum (const std::vector<float> &values)
-{
-  double checksum = 0.0;
-  for (std::size_t i = 0; i < values.size (); ++i)
-    {
-      checksum += static_cast<double> (values[i])
-                  * static_cast<double> (i + 1);
-    }
-  return checksum;
-}
-
-void
 EncodeOnce (cortext::Encoder &encoder, const Options &opts, int iteration,
             std::vector<float> &embedding)
 {
@@ -157,158 +100,17 @@ EncodeOnce (cortext::Encoder &encoder, const Options &opts, int iteration,
   encoder.EncodeText (text, embedding);
 }
 
-struct VectorDiff
-{
-  double cosine = 0.0;
-  double l2_diff = 0.0;
-  double max_abs_diff = 0.0;
-};
-
-VectorDiff
-CompareVectors (const std::vector<float> &a, const std::vector<float> &b)
-{
-  if (a.size () != b.size ())
-    {
-      throw std::runtime_error ("Cannot compare embeddings with different "
-                                "dimensions");
-    }
-  double dot = 0.0;
-  double a_norm_sq = 0.0;
-  double b_norm_sq = 0.0;
-  double diff_norm_sq = 0.0;
-  double max_abs_diff = 0.0;
-  for (std::size_t i = 0; i < a.size (); ++i)
-    {
-      const double av = static_cast<double> (a[i]);
-      const double bv = static_cast<double> (b[i]);
-      const double diff = av - bv;
-      dot += av * bv;
-      a_norm_sq += av * av;
-      b_norm_sq += bv * bv;
-      diff_norm_sq += diff * diff;
-      max_abs_diff = std::max (max_abs_diff, std::abs (diff));
-    }
-  VectorDiff result;
-  const double denom = std::sqrt (a_norm_sq) * std::sqrt (b_norm_sq);
-  result.cosine = denom > 0.0 ? dot / denom : 0.0;
-  result.l2_diff = std::sqrt (diff_norm_sq);
-  result.max_abs_diff = max_abs_diff;
-  return result;
-}
-
-std::unique_ptr<cortext::AistGgufEncoder>
-MakeAistEncoder (const Options &opts, std::string &resolved_model)
-{
-  (void)opts;
-  std::optional<std::filesystem::path> resolved;
-  for (const auto &root : { std::filesystem::path ("models"),
-                           std::filesystem::path ("../models"),
-                           std::filesystem::path ("../../models") })
-    {
-      resolved = cortext::ResolveAistGgufModelPath (root);
-      if (resolved.has_value ())
-        {
-          break;
-        }
-    }
-  if (!resolved.has_value ())
-    {
-      throw std::runtime_error (
-          "AIST GGUF assets not found; set CORTEXT_AIST_MODEL_PATH");
-    }
-  cortext::AistGgufConfig cfg;
-  cfg.model_path = resolved->string ();
-  cfg.context_length = 128;
-  resolved_model = resolved->string ();
-  return std::make_unique<cortext::AistGgufEncoder> (std::move (cfg));
-}
-
 std::unique_ptr<cortext::Encoder>
-MakeEncoder (const Options &opts, std::string &resolved_model,
-             cortext::AistGgufEncoder **aist_encoder = nullptr)
+MakeEncoder (std::string &resolved_model)
 {
-  if (aist_encoder != nullptr)
-    {
-      *aist_encoder = nullptr;
-    }
-  if (opts.encoder == "ess-aist" || opts.encoder == "aist")
-    {
-      auto ess = MakeAistEncoder (opts, resolved_model);
-      if (aist_encoder != nullptr)
-        {
-          *aist_encoder = ess.get ();
-        }
-      return ess;
-    }
-  throw std::runtime_error ("Unsupported encoder: " + opts.encoder);
-}
-
-int
-RunAistFallbackCompare (const Options &opts)
-{
-  if (opts.encoder != "ess-aist")
+  auto cfg = cortext::EmbeddingGemma2Config::FromEnvironment ();
+  if (cfg.model_path.empty ())
     {
       throw std::runtime_error (
-          "--ess-aist-compare-fallback requires --encoder ess-aist");
+          "EmbeddingGemma-2 GGUF not found; set CORTEXT_GEMMA2_MODEL_PATH");
     }
-
-  std::string fallback_model;
-  SetEnvValue ("CORTEXT_AIST_DISABLE_FULL_GGML_GRAPH", "1");
-  UnsetEnvValue ("CORTEXT_AIST_REQUIRE_FULL_GGML_GRAPH");
-  auto fallback = MakeAistEncoder (opts, fallback_model);
-  std::vector<float> fallback_embedding;
-  const auto fallback_start = std::chrono::steady_clock::now ();
-  fallback->EncodeText (opts.text, fallback_embedding);
-  const auto fallback_end = std::chrono::steady_clock::now ();
-  const std::string fallback_backend = fallback->KernelOpsBackend ();
-  const std::string fallback_granularity = fallback->KernelOpsGranularity ();
-
-  std::string full_graph_model;
-  UnsetEnvValue ("CORTEXT_AIST_DISABLE_FULL_GGML_GRAPH");
-  SetEnvValue ("CORTEXT_AIST_REQUIRE_FULL_GGML_GRAPH", "1");
-  auto full_graph = MakeAistEncoder (opts, full_graph_model);
-  std::vector<float> full_graph_embedding;
-  const auto full_start = std::chrono::steady_clock::now ();
-  full_graph->EncodeText (opts.text, full_graph_embedding);
-  const auto full_end = std::chrono::steady_clock::now ();
-  const std::string full_graph_backend = full_graph->KernelOpsBackend ();
-  const std::string full_graph_granularity =
-      full_graph->KernelOpsGranularity ();
-
-  const VectorDiff diff = CompareVectors (fallback_embedding,
-                                          full_graph_embedding);
-  std::cout << std::fixed << std::setprecision (6);
-  std::cout << "mode=aist_full_graph_parity\n";
-  std::cout << "fallback_model=" << fallback_model << "\n";
-  std::cout << "full_graph_model=" << full_graph_model << "\n";
-  std::cout << "embedding_dim=" << full_graph_embedding.size () << "\n";
-  std::cout << "fallback_backend=" << fallback_backend << "\n";
-  std::cout << "fallback_granularity=" << fallback_granularity << "\n";
-  std::cout << "full_graph_backend=" << full_graph_backend << "\n";
-  std::cout << "full_graph_granularity=" << full_graph_granularity << "\n";
-  std::cout << "full_graph_used="
-            << (full_graph->UsesFullTextGraphOps () ? "true" : "false")
-            << "\n";
-  std::cout << "fallback_norm=" << VectorNorm (fallback_embedding) << "\n";
-  std::cout << "full_graph_norm=" << VectorNorm (full_graph_embedding)
-            << "\n";
-  std::cout << "fallback_checksum="
-            << VectorChecksum (fallback_embedding) << "\n";
-  std::cout << "full_graph_checksum="
-            << VectorChecksum (full_graph_embedding) << "\n";
-  std::cout << "cosine=" << diff.cosine << "\n";
-  std::cout << "l2_diff=" << diff.l2_diff << "\n";
-  std::cout << "max_abs_diff=" << diff.max_abs_diff << "\n";
-  std::cout << "fallback_ms=" << ElapsedMillis (fallback_start, fallback_end)
-            << "\n";
-  std::cout << "full_graph_first_call_ms="
-            << ElapsedMillis (full_start, full_end) << "\n";
-  if (!full_graph->FullTextGraphError ().empty ())
-    {
-      std::cout << "full_graph_error="
-                << full_graph->FullTextGraphError () << "\n";
-    }
-  return 0;
+  resolved_model = cfg.model_path;
+  return std::make_unique<cortext::EmbeddingGemma2Encoder> (std::move (cfg));
 }
 
 } // namespace
@@ -319,15 +121,9 @@ main (int argc, char *argv[])
   try
     {
       const Options opts = ParseArgs (argc, argv);
-      if (opts.aist_compare_fallback)
-        {
-          return RunAistFallbackCompare (opts);
-        }
 
-      cortext::AistGgufEncoder *aist_encoder = nullptr;
       std::string resolved_model;
-      std::unique_ptr<cortext::Encoder> encoder =
-          MakeEncoder (opts, resolved_model, &aist_encoder);
+      std::unique_ptr<cortext::Encoder> encoder = MakeEncoder (resolved_model);
 
       std::vector<float> embedding;
       std::chrono::steady_clock::time_point start;
@@ -356,7 +152,7 @@ main (int argc, char *argv[])
           for (int i = 1; i < opts.parallelism; ++i)
             {
               std::string worker_model;
-              encoders.push_back (MakeEncoder (opts, worker_model));
+              encoders.push_back (MakeEncoder (worker_model));
             }
           for (int worker = 0; worker < opts.parallelism; ++worker)
             {
@@ -410,7 +206,7 @@ main (int argc, char *argv[])
         }
 
       std::cout << std::fixed << std::setprecision (2);
-      std::cout << "encoder=" << opts.encoder << "\n";
+      std::cout << "encoder=EmbeddingGemma-2\n";
       std::cout << "modality=text\n";
       std::cout << "resolved_model=" << resolved_model << "\n";
       std::cout << "iterations=" << opts.iterations << "\n";
@@ -418,29 +214,13 @@ main (int argc, char *argv[])
       std::cout << "parallelism=" << opts.parallelism << "\n";
       std::cout << "throughput_mode="
                 << (opts.parallelism == 1 ? "serial"
-                                           : "parallel_frame_workers")
+                                          : "parallel_frame_workers")
                 << "\n";
       std::cout << "vary_text=" << (opts.vary_text ? "true" : "false")
                 << "\n";
       std::cout << "embedding_dim=" << embedding.size () << "\n";
       std::cout << "embedding_norm=" << std::sqrt (norm_sq) << "\n";
       std::cout << "embedding_checksum=" << checksum << "\n";
-      if (aist_encoder != nullptr)
-        {
-          std::cout << "kernel_ops_backend="
-                    << aist_encoder->KernelOpsBackend () << "\n";
-          std::cout << "kernel_ops_granularity="
-                    << aist_encoder->KernelOpsGranularity () << "\n";
-          std::cout << "full_text_graph_used="
-                    << (aist_encoder->UsesFullTextGraphOps () ? "true"
-                                                                   : "false")
-                    << "\n";
-          if (!aist_encoder->FullTextGraphError ().empty ())
-            {
-              std::cout << "full_text_graph_error="
-                        << aist_encoder->FullTextGraphError () << "\n";
-            }
-        }
       std::cout << "total_ms=" << total_ms << "\n";
       std::cout << "mean_ms=" << mean_ms << "\n";
       std::cout << "embeddings_per_sec=" << embeds_per_sec << "\n";

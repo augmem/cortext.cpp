@@ -246,14 +246,6 @@ SampleMp4Bytes ()
   };
   return std::vector<unsigned char> (std::begin (kData), std::end (kData));
 }
-
-std::string
-RepoModelsDir ()
-{
-  namespace fs = std::filesystem;
-  const fs::path root = fs::path (__FILE__).parent_path ().parent_path ();
-  return (root / "models").string ();
-}
 } // namespace
 
 TEST_CASE ("Cortext context defaults to one consolidation state",
@@ -264,7 +256,7 @@ TEST_CASE ("Cortext context defaults to one consolidation state",
 }
 
 TEST_CASE ("Cortext C++ stub can be created and used",
-           "[cortext][stub][aist]")
+           "[cortext][stub][gemma2]")
 {
   ScopedTempDb temp_db;
   cortext::Cortext::Config cfg;
@@ -291,7 +283,7 @@ TEST_CASE ("Cortext C++ stub can be created and used",
 }
 
 TEST_CASE ("Cortext embed-only API returns vectors without storing signals",
-           "[cortext][embed][aist]")
+           "[cortext][embed][gemma2]")
 {
   ScopedTempDb temp_db;
   cortext::Cortext::Config cfg;
@@ -313,7 +305,7 @@ TEST_CASE ("Cortext embed-only API returns vectors without storing signals",
 }
 
 TEST_CASE ("Cortext ephemeral text query retrieves without storing input",
-           "[cortext][retention][aist]")
+           "[cortext][retention][gemma2]")
 {
   ScopedTempDb temp_db;
   cortext::Cortext::Config cfg;
@@ -331,9 +323,8 @@ TEST_CASE ("Cortext ephemeral text query retrieves without storing input",
     REQUIRE (embedder != nullptr);
     REQUIRE_NOTHROW (query_embedding = embedder->EmbedText (query));
   }
-  REQUIRE (query_embedding.size () >= 256);
-  std::vector<float> retrieval_embedding (query_embedding.begin (),
-                                          query_embedding.begin () + 256);
+  REQUIRE (query_embedding.size () == 512);
+  std::vector<float> retrieval_embedding = query_embedding;
   double norm_sq = 0.0;
   for (const float value : retrieval_embedding)
     {
@@ -408,7 +399,7 @@ TEST_CASE ("Cortext ephemeral text query retrieves without storing input",
 }
 
 TEST_CASE ("Cortext ephemeral public query retrieves durable API memory",
-           "[cortext][retention][aist]")
+           "[cortext][retention][gemma2]")
 {
   ScopedTempDb temp_db;
   cortext::Cortext::Config cfg;
@@ -461,7 +452,7 @@ TEST_CASE ("Cortext ephemeral public query retrieves durable API memory",
 }
 
 TEST_CASE ("Engine time never runs behind the signals it holds",
-           "[aist][cortext][clock]")
+           "[gemma2][cortext][clock]")
 {
   // Histories imported with their own timestamps can sit ahead of the
   // engine clock (replays, clock skew, dated imports). A query on the
@@ -496,7 +487,7 @@ TEST_CASE ("Engine time never runs behind the signals it holds",
 }
 
 TEST_CASE ("Retention Natural omits force flags; Durable forces boundary+write",
-           "[cortext][retention][aist]")
+           "[cortext][retention][gemma2]")
 {
   REQUIRE (static_cast<int> (cortext::Retention::Natural) == 0);
   REQUIRE (static_cast<int> (cortext::Retention::Durable) == 1);
@@ -557,7 +548,7 @@ TEST_CASE ("Retention Natural omits force flags; Durable forces boundary+write",
 }
 
 TEST_CASE ("Durable flushes one shared Natural accumulator unit",
-           "[cortext][retention][accumulator][aist]")
+           "[cortext][retention][accumulator][gemma2]")
 {
   cortext::testing::ScopedEnvVar disable_natural_boundary (
       "CORTEXT_BOUNDARY_DISABLE_NATURAL", "1");
@@ -606,7 +597,7 @@ TEST_CASE ("Durable flushes one shared Natural accumulator unit",
 }
 
 TEST_CASE ("Flush closes every open Natural unit",
-           "[cortext][retention][accumulator][flush][aist]")
+           "[cortext][retention][accumulator][flush][gemma2]")
 {
   cortext::testing::ScopedEnvVar disable_natural_boundary (
       "CORTEXT_BOUNDARY_DISABLE_NATURAL", "1");
@@ -661,7 +652,7 @@ TEST_CASE ("Flush closes every open Natural unit",
 }
 
 TEST_CASE ("A failed Flush keeps every open Natural unit for the next Flush",
-           "[cortext][retention][accumulator][flush][rollback][aist]")
+           "[cortext][retention][accumulator][flush][rollback][gemma2]")
 {
   cortext::testing::ScopedEnvVar disable_natural_boundary (
       "CORTEXT_BOUNDARY_DISABLE_NATURAL", "1");
@@ -708,7 +699,7 @@ TEST_CASE ("A failed Flush keeps every open Natural unit for the next Flush",
 }
 
 TEST_CASE ("Cortext recalls durable corrections at default knobs",
-           "[cortext][belief_revision][eval][aist]")
+           "[cortext][belief_revision][eval][gemma2]")
 {
   ScopedTempDb temp_db;
   cortext::Cortext::Config cfg;
@@ -780,7 +771,7 @@ TEST_CASE ("Cortext recalls durable corrections at default knobs",
 }
 
 TEST_CASE ("A retrieved fact brings back its newest restatement after it",
-           "[aist][cortext][retrieval][supersession]")
+           "[gemma2][cortext][retrieval][supersession]")
 {
   ScopedTempDb temp_db;
   cortext::Cortext::Config cfg;
@@ -831,7 +822,7 @@ TEST_CASE ("A retrieved fact brings back its newest restatement after it",
 }
 
 TEST_CASE ("Recalled versions of a fact keep their own signal times",
-           "[aist][cortext][retrieval][supersession][content_timestamps]")
+           "[gemma2][cortext][retrieval][supersession][content_timestamps]")
 {
   // An anchor recalls the older memory it superseded (weeks earlier) and
   // the newest memory that superseded it (a week later). Each blob carries
@@ -901,7 +892,7 @@ TEST_CASE ("Recalled versions of a fact keep their own signal times",
 }
 
 TEST_CASE ("Attached adjacent turns keep their own signal times",
-           "[aist][cortext][retrieval][contiguity][content_timestamps]")
+           "[gemma2][cortext][retrieval][contiguity][content_timestamps]")
 {
   ScopedTempDb temp_db;
   cortext::Cortext::Config cfg;
@@ -947,7 +938,7 @@ TEST_CASE ("Attached adjacent turns keep their own signal times",
 }
 
 TEST_CASE ("internal replay ingress preserves media event timestamps",
-           "[cortext][replay][media][aist]")
+           "[cortext][replay][media][gemma2]")
 {
   ScopedTempDb temp_db;
   cortext::Cortext::Config cfg;
@@ -981,7 +972,7 @@ TEST_CASE ("internal replay ingress preserves media event timestamps",
 }
 
 TEST_CASE ("Cortext media overloads validate source media before encoding",
-           "[cortext][media][aist]")
+           "[cortext][media][gemma2]")
 {
   ScopedTempDb temp_db;
   cortext::Cortext::Config cfg;
@@ -1010,7 +1001,7 @@ TEST_CASE ("Cortext media overloads validate source media before encoding",
 }
 
 TEST_CASE ("Cortext text media payload overrides storage, not embedding",
-           "[cortext][media][text][aist]")
+           "[cortext][media][text][gemma2]")
 {
   const std::string text = "canonical text remains the embedding input";
   const std::vector<unsigned char> text_bytes (text.begin (), text.end ());
@@ -1024,7 +1015,6 @@ TEST_CASE ("Cortext text media payload overrides storage, not embedding",
   {
     std::vector<float> embedding;
     cortext::Cortext::Context::Memory memory;
-    std::vector<long long> keyword_ids;
     long long memory_id = 0;
   };
   const auto ingest = [&] (const std::optional<cortext::Cortext::Media> &media) {
@@ -1046,12 +1036,6 @@ TEST_CASE ("Cortext text media payload overrides storage, not embedding",
       REQUIRE (hydrated.retrieved_memory.size () == 1);
       out.memory = hydrated.retrieved_memory[0];
     }
-    auto store = cortext::SQLiteStore::Create (temp_db.path ().c_str ());
-    for (const auto &row : store->Execute (
-             "SELECT rowid AS memory_id FROM memory_text_fts "
-             "WHERE memory_text_fts MATCH '\"canonical\"'",
-             {}))
-      out.keyword_ids.push_back (AnyToLongLong (row.at ("memory_id")));
     return out;
   };
 
@@ -1059,7 +1043,6 @@ TEST_CASE ("Cortext text media payload overrides storage, not embedding",
   REQUIRE (plain.memory.content.size () == 1);
   REQUIRE (plain.memory.content[0] == text_bytes);
   REQUIRE (plain.memory.mimetype == "text/plain");
-  REQUIRE (plain.keyword_ids == std::vector<long long>{ plain.memory_id });
 
   const auto supplied = ingest (cortext::Cortext::Media{
       supplied_bytes.data (), supplied_bytes.size (),
@@ -1070,19 +1053,16 @@ TEST_CASE ("Cortext text media payload overrides storage, not embedding",
   // Caller media changes only the stored payload; the canonical text still
   // drives the same retrieval embedding as the overload without media.
   REQUIRE (supplied.embedding == plain.embedding);
-  // An opaque (non text/*) payload is never read as text.
-  REQUIRE (supplied.keyword_ids.empty ());
 
   // Empty Media stores the canonical text, like the audio/image overloads.
   const auto empty = ingest (cortext::Cortext::Media{});
   REQUIRE (empty.memory.content.size () == 1);
   REQUIRE (empty.memory.content[0] == text_bytes);
   REQUIRE (empty.memory.mimetype == "text/plain");
-  REQUIRE (empty.keyword_ids == std::vector<long long>{ empty.memory_id });
 }
 
 TEST_CASE ("Cortext text media overload validates media before encoding",
-           "[cortext][media][text][safety][aist]")
+           "[cortext][media][text][safety][gemma2]")
 {
   ScopedTempDb temp_db;
   auto ctx = cortext::Cortext::Create ({}, temp_db.path ());
@@ -1105,7 +1085,7 @@ TEST_CASE ("Cortext text media overload validates media before encoding",
 }
 
 TEST_CASE ("Cortext media ingress validates processing inputs before use",
-           "[cortext][media][safety][aist]")
+           "[cortext][media][safety][gemma2]")
 {
   ScopedTempDb temp_db;
   cortext::Cortext::Config cfg;
@@ -1446,7 +1426,7 @@ TEST_CASE ("encoded modalities and source cardinalities share bounded work",
 }
 
 TEST_CASE ("timestamped replay persists working memory source timestamps",
-           "[cortext][replay][working_memory][aist]")
+           "[cortext][replay][working_memory][gemma2]")
 {
   ScopedTempDb temp_db;
   cortext::Cortext::Config cfg;
@@ -1478,7 +1458,7 @@ TEST_CASE ("timestamped replay persists working memory source timestamps",
 }
 
 TEST_CASE ("internal replay text ingress can skip context hydration",
-           "[cortext][replay][hydration][aist]")
+           "[cortext][replay][hydration][gemma2]")
 {
   ScopedTempDb temp_db;
   cortext::Cortext::Config cfg;
@@ -1527,7 +1507,7 @@ TEST_CASE ("internal replay text ingress can skip context hydration",
 }
 
 TEST_CASE ("working memory persistence does not rewrite clean slot embeddings",
-           "[cortext][replay][working_memory][performance][aist]")
+           "[cortext][replay][working_memory][performance][gemma2]")
 {
   ScopedTempDb temp_db;
   cortext::Cortext::Config cfg;
@@ -1568,7 +1548,7 @@ TEST_CASE ("working memory persistence does not rewrite clean slot embeddings",
 }
 
 TEST_CASE ("replay clock override preserves working memory on reopen",
-           "[cortext][replay][clock][working_memory][aist]")
+           "[cortext][replay][clock][working_memory][gemma2]")
 {
   ScopedTempDb temp_db;
   cortext::Cortext::Config cfg;
@@ -1597,7 +1577,7 @@ TEST_CASE ("replay clock override preserves working memory on reopen",
 }
 
 TEST_CASE ("internal replay consolidation is maintenance that leaves memories unchanged",
-           "[cortext][replay][consolidation][aist]")
+           "[cortext][replay][consolidation][gemma2]")
 {
   ScopedTempDb temp_db;
   cortext::Cortext::Config cfg;
@@ -1689,13 +1669,13 @@ TEST_CASE ("internal replay consolidation is maintenance that leaves memories un
            == edge_count);
 }
 
-TEST_CASE ("Cortext::Create can resolve AIST from env",
-           "[cortext][models][aist]")
+TEST_CASE ("Cortext::Create resolves EmbeddingGemma-2 from env",
+           "[cortext][models][gemma2]")
 {
-  const auto model_path = std::filesystem::path (RepoModelsDir ())
-                          / "AIST-87M-GGUF" / "AIST-87M_q8_0.gguf";
+  const auto model_path = cortext::ResolveEmbeddingGemma2ModelPath ();
+  REQUIRE (model_path.has_value ());
   cortext::testing::ScopedEnvVar model_override (
-      "CORTEXT_AIST_MODEL_PATH", model_path.string ());
+      "CORTEXT_GEMMA2_MODEL_PATH", model_path->string ());
   cortext::Cortext::Config cfg;
   std::unique_ptr<cortext::Cortext> ctx;
   REQUIRE_NOTHROW (ctx = cortext::Cortext::Create (cfg, ":memory:"));
@@ -1703,7 +1683,7 @@ TEST_CASE ("Cortext::Create can resolve AIST from env",
 }
 
 TEST_CASE ("Cortext C ABI stubs return success",
-           "[cortext][capi][stub][aist]")
+           "[cortext][capi][stub][gemma2]")
 {
   cortext_handle h = cortext_create (0.5, 0.5, 0.5, ":memory:");
   REQUIRE (h != nullptr);
@@ -1750,14 +1730,14 @@ TEST_CASE ("Cortext C ABI rejects invalid store callbacks",
 }
 
 TEST_CASE ("Cortext hydrates sqlite-objstore payloads",
-           "[cortext][objstore][hydration][aist]")
+           "[cortext][objstore][hydration][gemma2]")
 {
   ScopedTempDb temp_db;
   const auto &db_path = temp_db.path ();
   auto store = cortext::SQLiteStore::Create (db_path);
 
   // Initialize core schema
-  cortext::testing::InitializeCoreSchema (*store);
+  cortext::testing::InitializeCoreSchema (*store, 512);
 
   struct Sample
   {
@@ -1772,8 +1752,8 @@ TEST_CASE ("Cortext hydrates sqlite-objstore payloads",
     { 43, "video", "video/mp4", SampleMp4Bytes () },
   };
 
-  // Create 256D embedding for vec0 compatibility
-  constexpr int kEmbeddingDim = 256;
+  // Create 512D embedding for vec0 compatibility
+  constexpr int kEmbeddingDim = 512;
   std::vector<float> embedding (kEmbeddingDim, 0.0f);
   embedding[0] = 0.0f;
   embedding[1] = 1.0f;
@@ -1865,12 +1845,12 @@ TEST_CASE ("Cortext hydrates sqlite-objstore payloads",
 
 TEST_CASE ("Fallback hydration keeps a knob-bounded recent slice across "
            "sources and modalities",
-           "[cortext][objstore][hydration][bounded][aist]")
+           "[cortext][objstore][hydration][bounded][gemma2]")
 {
   ScopedTempDb temp_db;
   const auto &db_path = temp_db.path ();
   auto store = cortext::SQLiteStore::Create (db_path);
-  cortext::testing::InitializeCoreSchema (*store);
+  cortext::testing::InitializeCoreSchema (*store, 512);
 
   constexpr double kFocus = 0.5;
   constexpr double kSensitivity = 0.5;
@@ -1969,14 +1949,14 @@ TEST_CASE ("Fallback hydration keeps a knob-bounded recent slice across "
 }
 
 TEST_CASE ("Cortext filters mixed signal blobs to the memory surface",
-           "[cortext][hydration][aist]")
+           "[cortext][hydration][gemma2]")
 {
   ScopedTempDb temp_db;
   const auto &db_path = temp_db.path ();
   auto store = cortext::SQLiteStore::Create (db_path);
-  cortext::testing::InitializeCoreSchema (*store);
+  cortext::testing::InitializeCoreSchema (*store, 512);
 
-  constexpr int kEmbeddingDim = 256;
+  constexpr int kEmbeddingDim = 512;
   std::vector<float> embedding (kEmbeddingDim, 0.0f);
   embedding[0] = 1.0f;
 
@@ -2038,16 +2018,16 @@ TEST_CASE ("Cortext filters mixed signal blobs to the memory surface",
 }
 
 TEST_CASE ("Fallback hydration applies its bound after surface filtering",
-           "[cortext][objstore][hydration][bounded][aist]")
+           "[cortext][objstore][hydration][bounded][gemma2]")
 {
   ScopedTempDb temp_db;
   const auto &db_path = temp_db.path ();
   auto store = cortext::SQLiteStore::Create (db_path);
-  cortext::testing::InitializeCoreSchema (*store);
+  cortext::testing::InitializeCoreSchema (*store, 512);
 
   constexpr long long kMemoryId = 702;
   constexpr int kLimit = 128;
-  std::vector<float> embedding (256, 0.0f);
+  std::vector<float> embedding (512, 0.0f);
   embedding[0] = 1.0f;
   store->Execute (
       "INSERT INTO embeddings (embedding_id, embedding, created_at) "
@@ -2100,14 +2080,14 @@ TEST_CASE ("Fallback hydration applies its bound after surface filtering",
 }
 
 TEST_CASE ("Cortext hides unresolved internal retrieval nodes",
-           "[cortext][hydration][retrieval][aist]")
+           "[cortext][hydration][retrieval][gemma2]")
 {
   ScopedTempDb temp_db;
   const auto &db_path = temp_db.path ();
   auto store = cortext::SQLiteStore::Create (db_path);
-  cortext::testing::InitializeCoreSchema (*store);
+  cortext::testing::InitializeCoreSchema (*store, 512);
 
-  constexpr int kEmbeddingDim = 256;
+  constexpr int kEmbeddingDim = 512;
   std::vector<float> embedding (kEmbeddingDim, 0.0f);
   embedding[0] = 1.0f;
 
@@ -2196,7 +2176,7 @@ TEST_CASE ("C API handles NULL handles without a model",
 }
 
 TEST_CASE ("C API text media wrappers accept NULL media as empty media",
-           "[cortext][capi][media][text][aist]")
+           "[cortext][capi][media][text][gemma2]")
 {
   ScopedTempDb temp_db;
   auto h = cortext_create (0.5, 0.5, 0.5, temp_db.path ().c_str ());
@@ -2234,7 +2214,7 @@ TEST_CASE ("C API text media wrappers accept NULL media as empty media",
 }
 
 TEST_CASE ("C API handles NULL inputs correctly",
-           "[cortext][capi][safety][aist]")
+           "[cortext][capi][safety][gemma2]")
 {
   SECTION ("cortext_version returns a non-empty string")
   {
@@ -2622,14 +2602,19 @@ TEST_CASE ("C API handles NULL inputs correctly",
     REQUIRE (h != nullptr);
     options.retention = CORTEXT_RETENTION_DURABLE;
     options.include_embedding = 0;
-    for (int i = 0; i < 6; ++i)
+    const std::array<std::string, 6> ferry_facts = {
+      "The morning ferry to North Harbor departs from pier four at 6:15.",
+      "Bicycle racks on the lower ferry deck require a five-dollar pass.",
+      "The island ferry cafeteria serves clam chowder and hot coffee.",
+      "Rough winter swells occasionally reroute the ferry to West Cove.",
+      "Return ferry tickets from the island kiosk remain valid all week.",
+      "Dogs are welcome on the upper outdoor ferry deck when leashed.",
+    };
+    for (std::size_t i = 0; i < ferry_facts.size (); ++i)
       {
-        const std::string text = "The ferry to the island leaves at "
-                                 + std::to_string (6 + i)
-                                 + " in the morning from pier four.";
         char *stored = cortext_process_text_json_with_options (
-            h, text.c_str (), ("ferry/" + std::to_string (i)).c_str (),
-            &options);
+            h, ferry_facts[i].c_str (),
+            ("ferry/" + std::to_string (i)).c_str (), &options);
         REQUIRE (stored != nullptr);
         cortext_string_free (stored);
       }
@@ -2702,7 +2687,7 @@ TEST_CASE ("C API handles NULL inputs correctly",
 
 TEST_CASE ("Sparse route growth recommends consolidation and recenters the "
            "route repeatedly on a long stream",
-           "[aist][cortext][consolidation][sparse-route][long]")
+           "[gemma2][cortext][consolidation][sparse-route][long]")
 {
   // F = S = T = 0 gives the smallest route capacity C, so the SQLite
   // sparse route publishes and then outgrows its activation centroid
@@ -2817,7 +2802,7 @@ ContentMimes (const cortext::Cortext::Context::Memory &memory)
 } // namespace
 
 TEST_CASE ("Cortext multi-modality memory keeps and returns every signal",
-           "[cortext][media][aist]")
+           "[cortext][media][gemma2]")
 {
   ScopedTempDb temp_db;
   cortext::Cortext::Config cfg;
@@ -2845,10 +2830,6 @@ TEST_CASE ("Cortext multi-modality memory keeps and returns every signal",
   const auto rows = store->Execute (
       "SELECT modality FROM memories WHERE memory_id = ?", { memory_id });
   REQUIRE (std::any_cast<std::string> (rows[0].at ("modality")) == "mixed");
-  // The text signal is keyword-indexed without making the memory "text".
-  const auto fts = store->Execute (
-      "SELECT rowid FROM memory_text_fts WHERE memory_text_fts MATCH 'garage'");
-  REQUIRE (fts.size () == 1);
 
   auto recalled = ctx->ProcessTextAt ("parking garage level spot",
                                       "query/public", 2000ULL,
@@ -2885,18 +2866,18 @@ namespace
 std::vector<float>
 RetrievalView (std::vector<float> v)
 {
-  v.resize (256);
   double norm = 0.0;
   for (float x : v)
     norm += static_cast<double> (x) * x;
-  for (float &x : v)
-    x = static_cast<float> (x / std::sqrt (norm));
+  if (norm > 1e-12)
+    for (float &x : v)
+      x = static_cast<float> (x / std::sqrt (norm));
   return v;
 }
 } // namespace
 
 TEST_CASE ("Cortext keeps a payload and vector for media-less audio and images",
-           "[cortext][media][aist]")
+           "[cortext][media][gemma2]")
 {
   ScopedTempDb temp_db;
   cortext::Cortext::Config cfg;
@@ -2942,7 +2923,7 @@ TEST_CASE ("Cortext keeps a payload and vector for media-less audio and images",
 }
 
 TEST_CASE ("Cortext recalls memories across modalities in both directions",
-           "[cortext][media][aist]")
+           "[cortext][media][gemma2]")
 {
   // Photos arrive with encoded Media bytes, or as raw pixels only (empty
   // Media): either way each stored signal must keep a searchable vector.
@@ -2955,19 +2936,14 @@ TEST_CASE ("Cortext recalls memories across modalities in both directions",
       cortext::SQLiteStore::Create (temp_db.path ().c_str ()));
   auto clock = std::make_shared<cortext::FixedClock> (1000);
   auto ctx = cortext::Cortext::Create (cfg, store, clock);
-  // The stand-in vector replaces what the signal shows, so its
-  // late-interaction codes (computed from the real payload) are dropped too:
-  // the reranker then sees the member through the stand-in vector alone.
+  // The stand-in vector replaces what the signal shows so cross-modal recall
+  // is tested deterministically in the unified shared space.
   const auto set_vector = [&] (long long memory_id, const std::string &modality,
                                const std::vector<float> &v) {
     store->Execute ("UPDATE memory_signal_vectors SET embedding = ? "
                     "WHERE blob_id IN (SELECT blob_id FROM signals "
                     "WHERE memory_id = ? AND modality = ?)",
                     { v, memory_id, modality });
-    store->Execute ("DELETE FROM memory_signal_li_codes "
-                    "WHERE blob_id IN (SELECT blob_id FROM signals "
-                    "WHERE memory_id = ? AND modality = ?)",
-                    { memory_id, modality });
   };
 
   // Photos (image memories). Their stored vectors stand in for what each
@@ -3044,18 +3020,7 @@ TEST_CASE ("Cortext recalls memories across modalities in both directions",
   auto by_text = ctx->ProcessTextAt ("the red bicycle by the fence",
                                      "query/public", ts,
                                      cortext::Retention::Ephemeral);
-  INFO ("xmodal hits "
-        << by_text.output.operation_ms.at ("GraphRetrieve.cross_modal_hits")
-        << " added "
-        << by_text.output.operation_ms.at ("GraphRetrieve.cross_modal_added")
-        << " vectors "
-        << AnyToLongLong (store->Execute ("SELECT COUNT(*) AS n FROM "
-                                          "memory_signal_vectors")[0]
-                              .at ("n"))
-        << " retrieved " << by_text.retrieved_memory.size ());
   REQUIRE (contains (by_text, bicycle_photo));
-  REQUIRE (by_text.output.operation_ms.at ("GraphRetrieve.cross_modal_hits")
-           >= 1.0);
 
   clock->SetNowMillis (ts += 60000);
   auto by_image = ctx->ProcessImage (query_pixels.data (), 8, 8, 3,
@@ -3066,15 +3031,6 @@ TEST_CASE ("Cortext recalls memories across modalities in both directions",
 
 namespace
 {
-// Contiguity tests pin the engine's own anchor order: without late-interaction
-// codes the reranker keeps every memory in its slot (graph_retrieval
-// RerankLateInteraction), so deferral and attachment decide the packet.
-void
-DropLateInteractionCodes (cortext::Store &store)
-{
-  store.Execute ("DELETE FROM memory_signal_li_codes", {});
-}
-
 // Unrelated turns, each its own stream and hours apart, so a query has more
 // candidates than packet anchors and none of them is anyone's neighbour.
 void
@@ -3140,7 +3096,7 @@ StandingText (const cortext::Cortext::Context::Memory &memory)
 } // namespace
 
 TEST_CASE ("Standing directives join query packets outside the retrieved ranking",
-           "[aist][cortext][retrieval][standing]")
+           "[gemma2][cortext][retrieval][standing]")
 {
   ScopedTempDb temp_db;
   cortext::Cortext::Config cfg;
@@ -3148,9 +3104,11 @@ TEST_CASE ("Standing directives join query packets outside the retrieved ranking
       cortext::SQLiteStore::Create (temp_db.path ().c_str ()));
   auto ctx = cortext::Cortext::Create (cfg, store);
   std::uint64_t ts = 1000;
+  const std::string directive_text
+      = "From now on, always respond in concise bullet points and include "
+        "exact version numbers when I ask about software libraries.";
   const auto directive = ctx->ProcessTextAt (
-      "Always include version numbers when I ask about software libraries.",
-      "chat/rules/1", ts, cortext::Retention::Durable);
+      directive_text, "chat/rules/1", ts, cortext::Retention::Durable);
   REQUIRE (directive.output.stored_memory_id.has_value ());
   ts += 3ULL * 60ULL * 60ULL * 1000ULL;
   // A long turn that mentions "always" is not a standing directive.
@@ -3181,9 +3139,7 @@ TEST_CASE ("Standing directives join query packets outside the retrieved ranking
   REQUIRE (packet.standing_memory.size () == 1);
   REQUIRE (packet.standing_memory.front ().id
            == *directive.output.stored_memory_id);
-  REQUIRE (StandingText (packet.standing_memory.front ())
-           == "Always include version numbers when I ask about software "
-              "libraries.");
+  REQUIRE (StandingText (packet.standing_memory.front ()) == directive_text);
   REQUIRE (packet.output.operation_ms.at ("Cortext.standing_joined") == 1.0);
   for (const auto &memory : packet.standing_memory)
     REQUIRE (memory.id != *long_turn.output.stored_memory_id);
@@ -3205,7 +3161,7 @@ TEST_CASE ("Standing directives join query packets outside the retrieved ranking
 }
 
 TEST_CASE ("The standing block stays within its byte budget",
-           "[aist][cortext][retrieval][standing]")
+           "[gemma2][cortext][retrieval][standing]")
 {
   ScopedTempDb temp_db;
   cortext::Cortext::Config cfg;
@@ -3213,17 +3169,50 @@ TEST_CASE ("The standing block stays within its byte budget",
       cortext::SQLiteStore::Create (temp_db.path ().c_str ()));
   auto ctx = cortext::Cortext::Create (cfg, store);
   std::uint64_t ts = 1000;
-  // Five directives of about 450 bytes: the set holds all five, the block
-  // (2 KiB) only four.
-  for (int i = 0; i < 5; ++i)
+  // Five distinct directives of about 450 bytes: the set holds all five,
+  // the block (2 KiB) only four.
+  const std::array<std::string, 5> directives = {
+    "From now on, always reply in concise bullet points with zero emojis, "
+    "plain direct prose, clear numbered action items, explicit caveats at the "
+    "bottom, and exact version numbers whenever I ask about software "
+    "libraries, frameworks, runtimes, package managers, or command-line tools "
+    "so I can scan technical comparisons quickly without wading through filler "
+    "paragraphs or lengthy marketing intros during reviews. Always keep "
+    "replies under three short sections.",
+    "Going forward, please always format every code snippet with explicit "
+    "language tags, keep functions short and strongly typed, explain edge "
+    "cases in one concise sentence before the block, avoid unnecessary "
+    "third-party packages, and state time and space complexity whenever I ask "
+    "for algorithm, systems, or data structure advice during engineering "
+    "design reviews and architecture discussions with my teammates. Always "
+    "keep replies under three short sections.",
+    "Whenever I ask about travel plans, restaurant recommendations, hotel "
+    "options, or weekend itineraries, please always organize every suggestion "
+    "by neighborhood, list approximate walking times, note vegetarian-friendly "
+    "menu options clearly, keep each entry under two brief sentences, and "
+    "avoid tourist traps or overly formal dining spots so I can plan relaxed "
+    "trips cleanly without extra follow-up questions. Always keep replies "
+    "under three short sections.",
+    "From now on, please never use exclamation marks, hype adjectives, or "
+    "apologetic filler phrases when summarizing meeting notes, project status "
+    "updates, or weekly progress reports; always lead with open blockers "
+    "first, then completed milestones, then next-week owners in compact plain "
+    "bullet points, and keep every response strictly concise and neutral so "
+    "our engineering leads can read it in thirty seconds. Always keep replies "
+    "under three short sections.",
+    "I prefer that you always answer personal finance, household budgeting, "
+    "savings strategy, and tax planning questions in clear structured bullet "
+    "points, state all currency amounts in US dollars with explicit "
+    "assumptions, separate recurring monthly expenses from one-time costs, "
+    "avoid vague generalizations, and keep every explanation concise, direct, "
+    "and free of unsolicited motivational commentary or fluff. Always keep "
+    "replies under three short sections.",
+  };
+  for (std::size_t i = 0; i < directives.size (); ++i)
     {
-      std::string text = "Always mention the library version number "
-                         + std::to_string (i) + " when I ask about it";
-      while (text.size () < 440)
-        text += " and the release date";
-      text += ".";
-      REQUIRE (ctx->ProcessTextAt (text, "chat/rules/" + std::to_string (i),
-                                   ts, cortext::Retention::Durable)
+      REQUIRE (ctx->ProcessTextAt (directives[i],
+                                   "chat/rules/" + std::to_string (i), ts,
+                                   cortext::Retention::Durable)
                    .output.stored_memory_id.has_value ());
       ts += 3ULL * 60ULL * 60ULL * 1000ULL;
     }
@@ -3238,7 +3227,7 @@ TEST_CASE ("The standing block stays within its byte budget",
 }
 
 TEST_CASE ("A directive inside a grouped memory joins query packets alone",
-           "[cortext][retrieval][standing][retention][aist]")
+           "[cortext][retrieval][standing][retention][gemma2]")
 {
   cortext::testing::ScopedEnvVar disable_natural_boundary (
       "CORTEXT_BOUNDARY_DISABLE_NATURAL", "1");
@@ -3260,7 +3249,8 @@ TEST_CASE ("A directive inside a grouped memory joins query packets alone",
   while (after.size () < 2000)
     after += "The delivery van needs new tires next month. ";
   const std::string directive
-      = "Always include version numbers when I ask about software libraries.";
+      = "From now on, always respond in concise bullet points and include "
+        "exact version numbers when I ask about software libraries.";
   for (const std::string &text : std::vector<std::string>{ before, directive, after })
     {
       (void)ctx->ProcessTextAt (text, "chat/unit", ts,
@@ -3295,89 +3285,8 @@ TEST_CASE ("A directive inside a grouped memory joins query packets alone",
   RequireContentTimestampsAligned (packet);
 }
 
-TEST_CASE ("Stores from before the standing set fill it once on open",
-           "[aist][cortext][standing][migration]")
-{
-  ScopedTempDb temp_db;
-  cortext::Cortext::Config cfg;
-  long long directive_id = 0;
-  {
-    auto ctx = cortext::Cortext::Create (cfg, temp_db.path ());
-    const auto directive = ctx->ProcessTextAt (
-        "From now on, answer in French.", "chat/rules/1", 1000ULL,
-        cortext::Retention::Durable);
-    (void)ctx->ProcessTextAt ("I always forget my keys on Mondays.",
-                              "chat/notes/1", 2000ULL,
-                              cortext::Retention::Durable);
-    REQUIRE (directive.output.stored_memory_id.has_value ());
-    directive_id = *directive.output.stored_memory_id;
-    ctx->Flush ();
-  }
-  {
-    // A store written before migration 53: no members, backfill queued.
-    auto store = std::shared_ptr<cortext::Store> (
-        cortext::SQLiteStore::Create (temp_db.path ().c_str ()));
-    store->Execute ("DELETE FROM standing_signals");
-    store->Execute ("INSERT INTO cortext_pending_backfills(name) "
-                    "VALUES ('standing_signals')");
-  }
-  auto store = std::shared_ptr<cortext::Store> (
-      cortext::SQLiteStore::Create (temp_db.path ().c_str ()));
-  auto ctx = cortext::Cortext::Create (cfg, store);
-  (void)ctx->ProcessTextAt ("What language should replies use?",
-                            "query/public", 5000ULL,
-                            cortext::Retention::Ephemeral);
-  const auto members = store->Execute (
-      "SELECT s.memory_id AS memory_id FROM standing_signals ss "
-      "JOIN signals s ON s.signal_id = ss.signal_id");
-  REQUIRE (members.size () == 1);
-  REQUIRE (AnyToLongLong (members[0].at ("memory_id")) == directive_id);
-  REQUIRE (store->Execute ("SELECT 1 FROM cortext_pending_backfills "
-                           "WHERE name = 'standing_signals'")
-               .empty ());
-}
-
-TEST_CASE ("Late interaction reranks text queries and leaves audio queries "
-           "in engine order",
-           "[cortext][retrieval][late_interaction][aist]")
-{
-  ScopedTempDb temp_db;
-  cortext::Cortext::Config cfg;
-  cfg.signal_filter_audio_enabled = false;
-  auto store = std::shared_ptr<cortext::Store> (
-      cortext::SQLiteStore::Create (temp_db.path ().c_str ()));
-  auto ctx = cortext::Cortext::Create (cfg, store);
-  std::uint64_t ts = 1000;
-  AddUnrelatedTurns (*ctx, nullptr, ts);
-  // Stored text signals carry late-interaction codes.
-  REQUIRE (AnyToLongLong (store->Execute ("SELECT COUNT(*) AS n FROM "
-                                          "memory_signal_li_codes")[0]
-                              .at ("n"))
-           > 0);
-  const auto text = ctx->ProcessTextAt ("When is the tax filing due?",
-                                        "query/public", ts + 1000,
-                                        cortext::Retention::Ephemeral);
-  REQUIRE (text.output.operation_ms.count ("GraphRetrieve.li_moved") == 1);
-  // A repeated query reuses its cached query set: same rerank, same packet.
-  const auto again = ctx->ProcessTextAt ("When is the tax filing due?",
-                                         "query/public", ts + 2000,
-                                         cortext::Retention::Ephemeral);
-  REQUIRE (again.output.operation_ms.at ("GraphRetrieve.li_moved")
-           == text.output.operation_ms.at ("GraphRetrieve.li_moved"));
-  REQUIRE (again.retrieved_memory.size () == text.retrieved_memory.size ());
-  for (std::size_t i = 0; i < text.retrieved_memory.size (); ++i)
-    REQUIRE (again.retrieved_memory[i].id == text.retrieved_memory[i].id);
-  // The audio tower has no trained position map: no query vectors, so the
-  // reranker does not run and the engine order stands.
-  std::vector<float> pcm (16000, 0.01F);
-  const auto audio = ctx->ProcessAudio (pcm.data (), pcm.size (),
-                                        "query/audio",
-                                        cortext::Retention::Ephemeral);
-  REQUIRE (audio.output.operation_ms.count ("GraphRetrieve.li_moved") == 0);
-}
-
 TEST_CASE ("Query retrieval defers the adjacent turn of a higher anchor",
-           "[aist][cortext][retrieval][contiguity]")
+           "[gemma2][cortext][retrieval][contiguity]")
 {
   ScopedTempDb temp_db;
   cortext::Cortext::Config cfg;
@@ -3399,7 +3308,6 @@ TEST_CASE ("Query retrieval defers the adjacent turn of a higher anchor",
   REQUIRE (reply.output.stored_memory_id.has_value ());
   ts += 3ULL * 60ULL * 60ULL * 1000ULL;
   AddUnrelatedTurns (*ctx, nullptr, ts);
-  DropLateInteractionCodes (*store);
 
   const auto packet = ctx->ProcessTextAt ("zebra kite festival Marlow beach",
                                           "query/public", ts + 1000,
@@ -3419,7 +3327,7 @@ TEST_CASE ("Query retrieval defers the adjacent turn of a higher anchor",
 }
 
 TEST_CASE ("Attached turns keep the window that covers the query",
-           "[aist][cortext][retrieval][contiguity]")
+           "[gemma2][cortext][retrieval][contiguity]")
 {
   ScopedTempDb temp_db;
   cortext::Cortext::Config cfg;
@@ -3440,7 +3348,6 @@ TEST_CASE ("Attached turns keep the window that covers the query",
                             cortext::Retention::Durable);
   ts += 3ULL * 60ULL * 60ULL * 1000ULL;
   AddUnrelatedTurns (*ctx, nullptr, ts);
-  DropLateInteractionCodes (*store);
 
   const auto packet = ctx->ProcessTextAt ("orchid conservatory tickets",
                                           "query/public", ts + 1000,
@@ -3588,7 +3495,7 @@ OwnBlob (const cortext::Cortext::Context::Memory &m)
 } // namespace
 
 TEST_CASE ("Without an evidence budget a recalled grouped memory comes back whole",
-           "[cortext][retrieval][retention][focus][evidence][aist]")
+           "[cortext][retrieval][retention][focus][evidence][gemma2]")
 {
   cortext::testing::ScopedEnvVar disable_natural_boundary (
       "CORTEXT_BOUNDARY_DISABLE_NATURAL", "1");
@@ -3625,7 +3532,7 @@ TEST_CASE ("Without an evidence budget a recalled grouped memory comes back whol
 }
 
 TEST_CASE ("An evidence budget keeps more memories at their best members",
-           "[cortext][retrieval][retention][focus][evidence][aist]")
+           "[cortext][retrieval][retention][focus][evidence][gemma2]")
 {
   cortext::testing::ScopedEnvVar disable_natural_boundary (
       "CORTEXT_BOUNDARY_DISABLE_NATURAL", "1");
@@ -3722,7 +3629,7 @@ TEST_CASE ("An evidence budget keeps more memories at their best members",
 }
 
 TEST_CASE ("An evidence budget counts the standing block",
-           "[aist][cortext][retrieval][standing][evidence]")
+           "[gemma2][cortext][retrieval][standing][evidence]")
 {
   ScopedTempDb temp_db;
   cortext::Cortext::Config cfg;
@@ -3730,16 +3637,49 @@ TEST_CASE ("An evidence budget counts the standing block",
       cortext::SQLiteStore::Create (temp_db.path ().c_str ()));
   auto ctx = cortext::Cortext::Create (cfg, store);
   std::uint64_t ts = 1000;
-  // Five directives of about 450 bytes.
-  for (int i = 0; i < 5; ++i)
+  // Five distinct directives of about 455 bytes.
+  const std::array<std::string, 5> directives = {
+    "From now on, always reply in concise bullet points with zero emojis, "
+    "plain direct prose, clear numbered action items, explicit caveats at the "
+    "bottom, and exact version numbers whenever I ask about software "
+    "libraries, frameworks, runtimes, package managers, or command-line tools "
+    "so I can scan technical comparisons quickly without wading through filler "
+    "paragraphs or lengthy marketing intros during reviews. Always keep "
+    "replies under three short sections.",
+    "Going forward, please always format every code snippet with explicit "
+    "language tags, keep functions short and strongly typed, explain edge "
+    "cases in one concise sentence before the block, avoid unnecessary "
+    "third-party packages, and state time and space complexity whenever I ask "
+    "for algorithm, systems, or data structure advice during engineering "
+    "design reviews and architecture discussions with my teammates. Always "
+    "keep replies under three short sections.",
+    "Whenever I ask about travel plans, restaurant recommendations, hotel "
+    "options, or weekend itineraries, please always organize every suggestion "
+    "by neighborhood, list approximate walking times, note vegetarian-friendly "
+    "menu options clearly, keep each entry under two brief sentences, and "
+    "avoid tourist traps or overly formal dining spots so I can plan relaxed "
+    "trips cleanly without extra follow-up questions. Always keep replies "
+    "under three short sections.",
+    "From now on, please never use exclamation marks, hype adjectives, or "
+    "apologetic filler phrases when summarizing meeting notes, project status "
+    "updates, or weekly progress reports; always lead with open blockers "
+    "first, then completed milestones, then next-week owners in compact plain "
+    "bullet points, and keep every response strictly concise and neutral so "
+    "our engineering leads can read it in thirty seconds. Always keep replies "
+    "under three short sections.",
+    "I prefer that you always answer personal finance, household budgeting, "
+    "savings strategy, and tax planning questions in clear structured bullet "
+    "points, state all currency amounts in US dollars with explicit "
+    "assumptions, separate recurring monthly expenses from one-time costs, "
+    "avoid vague generalizations, and keep every explanation concise, direct, "
+    "and free of unsolicited motivational commentary or fluff. Always keep "
+    "replies under three short sections.",
+  };
+  for (std::size_t i = 0; i < directives.size (); ++i)
     {
-      std::string text = "Always mention the library version number "
-                         + std::to_string (i) + " when I ask about it";
-      while (text.size () < 440)
-        text += " and the release date";
-      text += ".";
-      REQUIRE (ctx->ProcessTextAt (text, "chat/rules/" + std::to_string (i),
-                                   ts, cortext::Retention::Durable)
+      REQUIRE (ctx->ProcessTextAt (directives[i],
+                                   "chat/rules/" + std::to_string (i), ts,
+                                   cortext::Retention::Durable)
                    .output.stored_memory_id.has_value ());
       ts += 3ULL * 60ULL * 60ULL * 1000ULL;
     }
@@ -3769,7 +3709,7 @@ TEST_CASE ("An evidence budget counts the standing block",
 }
 
 TEST_CASE ("An evidence budget keeps the best member of each modality",
-           "[cortext][retrieval][retention][focus][evidence][media][aist]")
+           "[cortext][retrieval][retention][focus][evidence][media][gemma2]")
 {
   cortext::testing::ScopedEnvVar disable_natural_boundary (
       "CORTEXT_BOUNDARY_DISABLE_NATURAL", "1");
@@ -3839,7 +3779,7 @@ TEST_CASE ("An evidence budget keeps the best member of each modality",
 }
 
 TEST_CASE ("A query finds a grouped memory by its best member",
-           "[cortext][retrieval][retention][focus][aist]")
+           "[cortext][retrieval][retention][focus][gemma2]")
 {
   cortext::testing::ScopedEnvVar disable_natural_boundary (
       "CORTEXT_BOUNDARY_DISABLE_NATURAL", "1");
@@ -3899,7 +3839,7 @@ TEST_CASE ("A query finds a grouped memory by its best member",
 }
 
 TEST_CASE ("A reopened store reads its member vectors at open",
-           "[cortext][retrieval][retention][focus][aist]")
+           "[cortext][retrieval][retention][focus][gemma2]")
 {
   cortext::testing::ScopedEnvVar disable_natural_boundary (
       "CORTEXT_BOUNDARY_DISABLE_NATURAL", "1");
@@ -3942,7 +3882,7 @@ TEST_CASE ("A reopened store reads its member vectors at open",
 }
 
 TEST_CASE ("Contiguity attaches adjacent turns of any modality",
-           "[aist][cortext][retrieval][contiguity][media]")
+           "[gemma2][cortext][retrieval][contiguity][media]")
 {
   ScopedTempDb temp_db;
   cortext::Cortext::Config cfg;
@@ -3998,7 +3938,7 @@ TEST_CASE ("Contiguity attaches adjacent turns of any modality",
 }
 
 TEST_CASE ("Query reference time reaches retrieval through the public API",
-           "[aist][cortext][retrieval][reference_time]")
+           "[gemma2][cortext][retrieval][reference_time]")
 {
   ScopedTempDb temp_db;
   cortext::Cortext::Config cfg;
@@ -4087,7 +4027,7 @@ TEST_CASE ("C API JSON options carry a query reference time",
 }
 
 TEST_CASE ("C API as-of reference time hides later memories",
-           "[aist][cortext][capi][reference_time]")
+           "[gemma2][cortext][capi][reference_time]")
 {
   ScopedTempDb temp_db;
   auto h = cortext_create (0.5, 0.5, 0.5, temp_db.path ().c_str ());

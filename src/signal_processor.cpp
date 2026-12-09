@@ -21,7 +21,6 @@
 #include "operations/bounded_activation_shadow_internal.hpp"
 #include "operations/consolidation_epoch_profile_internal.hpp"
 #include "operations/consolidation_throughput_state_internal.hpp"
-#include "operations/cross_modal_index_internal.hpp"
 #include "operations/historical_surface_search_cache_internal.hpp"
 #include "operations/member_vector_index_internal.hpp"
 #include "operations/modality_agnostic_config_internal.hpp"
@@ -33,7 +32,6 @@
 #include "working_memory_time_internal.hpp"
 #include "store/mutation_audit_internal.hpp"
 #include "store/commit_profile_internal.hpp"
-#include "store/memory_text_index_internal.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -894,7 +892,6 @@ void
 InvalidateCustomOperationCaches (ProcessorContext &context)
 {
   operations::historical_surface_search_cache_internal::Erase (context);
-  operations::cross_modal_index_internal::Erase (context);
   ClearDbDerivedProcessorCaches (context);
   context.member_vector_index
       = std::make_shared<internal::MemberVectorIndex> ();
@@ -2743,8 +2740,6 @@ SignalProcessor::SignalProcessor (const Config &config,
         {
           object_store_ = std::make_shared<SqlObjectStore> (store_);
         }
-      store::memory_text_index_internal::RunPendingBackfill (
-          *store_, object_store_.get ());
 
       // Load persisted state for algorithm resumption (v2 schema)
       loaded_state = LoadState (*store_, *context_, config_);      // Unified state
@@ -2781,7 +2776,6 @@ SignalProcessor::~SignalProcessor ()
       // Erasing it prevents a later allocation at the same address from
       // inheriting state from this processor or store.
       operations::historical_surface_search_cache_internal::Erase (*context_);
-      operations::cross_modal_index_internal::Erase (*context_);
       operations::bounded_activation_shadow_internal::Erase (*context_);
       operations::consolidation_throughput_state_internal::Erase (*context_);
       operations::consolidation_epoch_profile_internal::Erase (*context_);
@@ -2971,7 +2965,6 @@ SignalProcessor::Process (const Signal &signal)
   };
   auto restore_context_snapshot = [&] {
     operations::historical_surface_search_cache_internal::Erase (*context_);
-    operations::cross_modal_index_internal::Erase (*context_);
     signal_record_journal.RestoreRecordsInto (rollback_snapshot.context);
     *context_ = std::move (rollback_snapshot.context);
     operations::consolidation_throughput_state_internal::Reset (

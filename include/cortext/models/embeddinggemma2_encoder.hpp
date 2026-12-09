@@ -137,30 +137,6 @@ public:
                     std::vector<float> &out_embedding,
                     EncodeRole role = EncodeRole::Document) override;
 
-  void EncodeTextPositions (const std::string &text,
-                            std::vector<float> &out_embedding,
-                            EncoderPositions &out_positions) override;
-  void EncodeTextPositions (const std::string &text,
-                            std::vector<float> &out_embedding,
-                            EncoderPositions &out_positions,
-                            EncodeRole role) override;
-
-  void EncodeImagePositions (const std::uint8_t *data, int width, int height,
-                             int channels, std::vector<float> &out_embedding,
-                             EncoderPositions &out_positions) override;
-  void EncodeImagePositions (const std::uint8_t *data, int width, int height,
-                             int channels, std::vector<float> &out_embedding,
-                             EncoderPositions &out_positions,
-                             EncodeRole role) override;
-
-  void EncodeAudioPositions (const float *pcm, std::size_t num_samples,
-                             std::vector<float> &out_embedding,
-                             EncoderPositions &out_positions) override;
-  void EncodeAudioPositions (const float *pcm, std::size_t num_samples,
-                             std::vector<float> &out_embedding,
-                             EncoderPositions &out_positions,
-                             EncodeRole role) override;
-
 private:
   struct Impl;
   std::unique_ptr<Impl> impl_;

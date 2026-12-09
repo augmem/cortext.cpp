@@ -195,21 +195,15 @@ TEST_CASE ("ApplyMigrations creates dynamic vec0 tables for arbitrary dimensions
           {});
       REQUIRE (ddl_rows.size () == 1);
       const auto ddl = std::any_cast<std::string> (ddl_rows[0].at ("sql"));
-      if (dim == 256)
-        {
-          REQUIRE (ddl.find ("chunk_size=128") == std::string::npos);
-        }
-      else
-        {
-          REQUIRE (ddl.find ("chunk_size=128") != std::string::npos);
-        }
+      REQUIRE (ddl.find ("chunk_size=128") != std::string::npos);
     }
 }
 
-TEST_CASE ("Centroids safely handle embeddings whose dimension differs from 256",
+TEST_CASE ("Centroids safely handle embeddings whose dimension differs from 512",
            "[centroids][gemma2][unit]")
 {
   const auto centroids = cortext::data::GetEmbeddedCentroids ();
+  REQUIRE (centroids.affect.valence_positive.size () == 512);
   Eigen::VectorXf v768 = Eigen::VectorXf::Zero (768);
   v768[0] = 1.0f;
 
@@ -411,7 +405,6 @@ TEST_CASE ("EmbeddingGemma2Encoder native inference, MRL, lazy mmproj, and "
 
   // End-to-end Cortext default 512d ingest + ephemeral retrieval + blob LRU cache.
   {
-    cortext::testing::ScopedEnvVar enc_var ("CORTEXT_ENCODER", "gemma2");
     cortext::testing::ScopedEnvVar mod_var ("CORTEXT_GEMMA2_MODEL_PATH",
                                             model_path.string ());
     cortext::testing::ScopedEnvVar dim_var ("CORTEXT_EMBEDDING_DIM");
@@ -455,7 +448,6 @@ TEST_CASE ("EmbeddingGemma2Encoder native inference, MRL, lazy mmproj, and "
 
   // End-to-end Cortext explicit 768d override ingest + ephemeral retrieval.
   {
-    cortext::testing::ScopedEnvVar enc_var ("CORTEXT_ENCODER", "gemma2");
     cortext::testing::ScopedEnvVar mod_var ("CORTEXT_GEMMA2_MODEL_PATH",
                                             model_path.string ());
     cortext::testing::ScopedEnvVar dim_var ("CORTEXT_EMBEDDING_DIM", "768");
@@ -508,12 +500,10 @@ TEST_CASE ("EmbeddingGemma2 modality-agnostic end-to-end: unified centroids, "
   // 1. Unified Gemma-2 affect & emotion centroids work across 256d, 512d, 768d.
   for (const int dim : { 256, 512, 768 })
     {
-      cortext::testing::ScopedEnvVar enc_var ("CORTEXT_ENCODER", "gemma2");
       cortext::testing::ScopedEnvVar mod_var ("CORTEXT_GEMMA2_MODEL_PATH",
                                               model_path.string ());
       cortext::testing::ScopedEnvVar dim_var ("CORTEXT_EMBEDDING_DIM",
                                               std::to_string (dim));
-      cortext::testing::ScopedEnvVar ma_var ("CORTEXT_MODALITY_AGNOSTIC", "1");
 
       auto store = std::shared_ptr<Store> (SQLiteStore::Create (":memory:"));
       Cortext::Config cfg;
@@ -539,16 +529,12 @@ TEST_CASE ("EmbeddingGemma2 modality-agnostic end-to-end: unified centroids, "
       REQUIRE (angry.output.arousal > calm.output.arousal);
     }
 
-  // 2. Full modality-agnostic pipeline at 768d: FTS5 bypassed, cross-modal
-  //    scan bypassed, embedding-space standing directives work on text + audio.
+  // 2. Full modality-agnostic pipeline at 768d: zero FTS5 table, embedding-space
+  //    standing directives work on multilingual text + spoken audio.
   {
-    cortext::testing::ScopedEnvVar enc_var ("CORTEXT_ENCODER", "gemma2");
     cortext::testing::ScopedEnvVar mod_var ("CORTEXT_GEMMA2_MODEL_PATH",
                                             model_path.string ());
     cortext::testing::ScopedEnvVar dim_var ("CORTEXT_EMBEDDING_DIM", "768");
-    cortext::testing::ScopedEnvVar ma_var ("CORTEXT_MODALITY_AGNOSTIC", "1");
-    cortext::testing::ScopedEnvVar sm_var ("CORTEXT_STANDING_MODE",
-                                           "embedding");
 
     auto store = std::shared_ptr<Store> (SQLiteStore::Create (":memory:"));
     Cortext::Config cfg;
@@ -577,11 +563,10 @@ TEST_CASE ("EmbeddingGemma2 modality-agnostic end-to-end: unified centroids, "
     REQUIRE (store::AnyToLongLong (standing_after_es[0].at ("n")).value_or (0)
              >= 1);
 
-    // Verify FTS5 table stayed completely empty.
-    const auto fts_rows = store->Execute (
-        "SELECT rowid FROM memory_text_fts WHERE memory_text_fts MATCH 'apples'",
-        {});
-    REQUIRE (fts_rows.empty ());
+    // Verify FTS5 table does not exist in v3 schema.
+    const auto fts_tables = store->Execute (
+        "SELECT name FROM sqlite_master WHERE name = 'memory_text_fts'", {});
+    REQUIRE (fts_tables.empty ());
 
     // Real spoken audio directive vs non-directive test when macOS say + ffmpeg exist.
     const auto tmp_dir = std::filesystem::temp_directory_path ()
@@ -652,13 +637,10 @@ TEST_CASE ("EmbeddingGemma2 modality-agnostic end-to-end: unified centroids, "
       }
     std::filesystem::remove_all (tmp_dir);
 
-    // Ephemeral query retrieves standing directive via pure dense cosine and
-    // confirms lexical & cross-modal channels were bypassed.
+    // Ephemeral query retrieves standing directive via pure dense/ZCA cosine.
     const auto q = engine->ProcessText (
         "How should you format your replies going forward?", "conv/query",
         Retention::Ephemeral);
-    REQUIRE (q.output.operation_ms.at ("GraphRetrieve.lexical_hits") == 0.0);
-    REQUIRE (q.output.operation_ms.at ("GraphRetrieve.cross_modal_hits") == 0.0);
     REQUIRE_FALSE (q.standing_memory.empty ());
   }
 }

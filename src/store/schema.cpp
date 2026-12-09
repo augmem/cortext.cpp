@@ -95,12 +95,7 @@ BaselineStatements (int embedding_dim)
           "BaselineStatements requires embedding_dim > 0");
     }
   const std::string dim_str = std::to_string (embedding_dim);
-  // Keep 256d baseline DDL identical to the legacy migration chain (tested by
-  // tests/schema_baseline.test.cpp). Non-256d stores (e.g. 512d/768d) use a
-  // smaller 128-row vec0 chunk so small/medium DBs avoid a 4-6 MiB empty floor.
-  const std::string vec_chunk_opt
-      = embedding_dim == 256 ? std::string ()
-                             : std::string (", chunk_size=128");
+  const std::string vec_chunk_opt = ", chunk_size=128";
   return {
       // ------------------------------------------------------------------
       // Object store payloads (sqlite-objstore) and episodes
@@ -478,25 +473,8 @@ BaselineStatements (int embedding_dim)
       "LIMIT 128",
 
       // ------------------------------------------------------------------
-      // Keyword index over LONG_TERM memory text (FTS5, contentless).
-      // rowid = memory_id; text stays in the object store.
-      // ------------------------------------------------------------------
-      "CREATE VIRTUAL TABLE memory_text_fts USING fts5("
-      "  text, content='', contentless_delete=1,"
-      "  tokenize='porter unicode61 remove_diacritics 2')",
-      "CREATE TRIGGER memories_text_fts_delete "
-      "AFTER DELETE ON memories WHEN old.kind = 'LONG_TERM' "
-      "BEGIN DELETE FROM memory_text_fts WHERE rowid = old.memory_id; "
-      "END",
-      // Upgraded stores queue one-time C++ backfills here
-      // (memory_text_index_internal::RunPendingBackfill). A fresh store
-      // holds no memories, so it queues none.
-      "CREATE TABLE cortext_pending_backfills ("
-      "  name TEXT PRIMARY KEY)",
-
-      // ------------------------------------------------------------------
-      // Shared-space vectors and late-interaction reranker codes per
-      // stored signal payload, keyed by content id (objstore BLAKE3 id).
+      // Shared-space vectors per stored signal payload, keyed by content id
+      // (objstore BLAKE3 id).
       // ------------------------------------------------------------------
       "CREATE TABLE memory_signal_vectors ("
       "  blob_id BLOB PRIMARY KEY,"
@@ -509,25 +487,14 @@ BaselineStatements (int embedding_dim)
       "BEGIN DELETE FROM memory_signal_vectors "
       "WHERE blob_id = old.blob_id AND NOT EXISTS ("
       "  SELECT 1 FROM signals WHERE blob_id = old.blob_id); END",
-      // Codes live in their own rowid table so vector reads do not pull
-      // them (models/aist_late_interaction.hpp Serialize format).
-      "CREATE TABLE memory_signal_li_codes ("
-      "  blob_id BLOB NOT NULL UNIQUE,"
-      "  codes BLOB NOT NULL)",
-      "CREATE TRIGGER signals_li_codes_delete "
-      "AFTER DELETE ON signals WHEN old.blob_id IS NOT NULL "
-      "BEGIN DELETE FROM memory_signal_li_codes "
-      "WHERE blob_id = old.blob_id AND NOT EXISTS ("
-      "  SELECT 1 FROM signals WHERE blob_id = old.blob_id); END",
 
       // ------------------------------------------------------------------
-      // Standing set: stored signals that state a lasting directive
-      // (operations/standing_memory_internal.hpp). terms: word stems.
+      // Standing set: stored signals that state a lasting directive in the
+      // unified embedding space (operations/standing_memory_internal.hpp).
       // ------------------------------------------------------------------
       "CREATE TABLE standing_signals ("
       "  signal_id INTEGER PRIMARY KEY,"
-      "  start_ts INTEGER NOT NULL,"
-      "  terms TEXT NOT NULL DEFAULT '')",
+      "  start_ts INTEGER NOT NULL)",
       "CREATE TRIGGER signals_standing_delete "
       "AFTER DELETE ON signals "
       "BEGIN DELETE FROM standing_signals "
@@ -602,7 +569,7 @@ enum class SchemaPath
 
 void
 ApplyMigrationsThrough (Store &store, int64_t maximum_id, SchemaPath path,
-                        int embedding_dim = 256)
+                        int embedding_dim = 512)
 {
   if (embedding_dim <= 0)
     {
@@ -652,27 +619,6 @@ ApplyMigrationsThrough (Store &store, int64_t maximum_id, SchemaPath path,
           ApplySingleMigrationInTransaction (store, m);
         }
 
-      const auto memory_text_fts = store.Execute (
-          "SELECT 1 FROM sqlite_master "
-          "WHERE type = 'table' AND name = 'memory_text_fts' LIMIT 1");
-      if (!memory_text_fts.empty ())
-        {
-          // Connection-local helpers for keyword queries: a scratch FTS5
-          // table with the index's tokenizer maps query words to index terms,
-          // and vocabularies give those terms' document frequencies
-          // (memory_text_index_internal::Search).
-          store.Execute (
-              "CREATE VIRTUAL TABLE IF NOT EXISTS temp.memory_query_terms "
-              "USING fts5(text, content='',"
-              "  tokenize='porter unicode61 remove_diacritics 2')");
-          store.Execute (
-              "CREATE VIRTUAL TABLE IF NOT EXISTS temp.memory_query_term_stems "
-              "USING fts5vocab(temp, memory_query_terms, 'instance')");
-          store.Execute (
-              "CREATE VIRTUAL TABLE IF NOT EXISTS temp.memory_text_vocab "
-              "USING fts5vocab(main, memory_text_fts, 'row')");
-        }
-
       store.Execute ("COMMIT");
       committed = true;
     }
@@ -717,7 +663,7 @@ DebugApplyLegacyMigrationChainThroughForTest (Store &store,
 std::vector<std::string>
 DebugBaselineStatementsForTest ()
 {
-  return BaselineStatements (256);
+  return BaselineStatements (512);
 }
 #endif
 

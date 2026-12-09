@@ -1,27 +1,14 @@
 #pragma once
 
-// Runtime configuration for modality-agnostic mode and per-channel ablation
-// switches.
-//
-// When CORTEXT_MODALITY_AGNOSTIC=1 (or true/yes/on):
-//   - FTS5 lexical write indexing and query search are disabled (unless
-//     explicitly overridden via CORTEXT_DISABLE_LEXICAL_SEEDS=0).
-//   - Cross-modal brute-force scan (cross_modal_index_internal) is disabled
-//     (unless explicitly overridden via CORTEXT_DISABLE_CROSS_MODAL_SEEDS=0).
-//   - Standing directives default to `embedding` mode (modality-agnostic
-//     embedding-space directive detector + pure dense cosine ranking, zero
-//     English regex or BM25), overridable via CORTEXT_STANDING_MODE=off|embedding|text.
+// Runtime numeric tuning overrides for Cortext's unified modality-agnostic
+// retrieval geometry:
 //   - Rank-1 store-wide anisotropy projection (P = I - beta * mu_hat * mu_hat^T)
-//     defaults to enabled (overridable via CORTEXT_ANISOTROPY_BETA in [0.0, 1.0];
-//     0.0 disables).
-//
-// When CORTEXT_MODALITY_AGNOSTIC is unset or 0:
-//   - Legacy defaults hold (FTS5 enabled, cross-modal seeds enabled, standing
-//     directives in `text` mode, anisotropy projection beta=0.0) so existing
-//     AIST behavior and tests are unchanged, while each channel remains
-//     individually controllable via CORTEXT_DISABLE_LEXICAL_SEEDS,
-//     CORTEXT_DISABLE_CROSS_MODAL_SEEDS, CORTEXT_STANDING_MODE, and
-//     CORTEXT_ANISOTROPY_BETA.
+//     defaults to beta = 0.70 (overridable via CORTEXT_ANISOTROPY_BETA in
+//     [0.0, 1.0]; 0.0 disables).
+//   - Closed-form regularized ZCA whitening on top of Rank-1 projection
+//     defaults to enabled whenever beta > 0.0 (overridable via
+//     CORTEXT_ZCA_ENABLED=0|1, CORTEXT_ZCA_EPS, CORTEXT_ZCA_ADAPT_C, and
+//     CORTEXT_ZCA_POWER).
 
 #include <algorithm>
 #include <cctype>
@@ -32,13 +19,6 @@
 
 namespace cortext::operations::modality_agnostic_internal
 {
-
-enum class StandingMode
-{
-  Off,
-  Embedding,
-  Text,
-};
 
 namespace detail
 {
@@ -105,100 +85,24 @@ ParseEnvDouble (const char *name)
 
 } // namespace detail
 
-inline bool
-ModalityAgnosticEnabled ()
-{
-  return detail::ParseEnvBool ("CORTEXT_MODALITY_AGNOSTIC").value_or (false);
-}
-
-inline bool
-LexicalChannelEnabled ()
-{
-  if (const auto disable = detail::ParseEnvBool ("CORTEXT_DISABLE_LEXICAL_SEEDS"))
-    {
-      return !*disable;
-    }
-  if (ModalityAgnosticEnabled ())
-    {
-      return false;
-    }
-  return true;
-}
-
-inline bool
-CrossModalChannelEnabled ()
-{
-  if (const auto disable
-      = detail::ParseEnvBool ("CORTEXT_DISABLE_CROSS_MODAL_SEEDS"))
-    {
-      return !*disable;
-    }
-  if (ModalityAgnosticEnabled ())
-    {
-      return false;
-    }
-  return true;
-}
-
-inline StandingMode
-ActiveStandingMode ()
-{
-  if (const auto mode = detail::GetEnvLower ("CORTEXT_STANDING_MODE"))
-    {
-      if (*mode == "off" || *mode == "none" || *mode == "0"
-          || *mode == "false")
-        {
-          return StandingMode::Off;
-        }
-      if (*mode == "embedding" || *mode == "emb" || *mode == "vector"
-          || *mode == "agnostic")
-        {
-          return StandingMode::Embedding;
-        }
-      if (*mode == "text" || *mode == "legacy" || *mode == "regex")
-        {
-          return StandingMode::Text;
-        }
-    }
-  return ModalityAgnosticEnabled () ? StandingMode::Embedding
-                                    : StandingMode::Text;
-}
-
-inline const char *
-StandingModeName (StandingMode mode)
-{
-  switch (mode)
-    {
-    case StandingMode::Off:
-      return "off";
-    case StandingMode::Embedding:
-      return "embedding";
-    case StandingMode::Text:
-      return "text";
-    }
-  return "text";
-}
-
 /// Rank-1 unified anisotropy projection strength beta in [0.0, 1.0].
-/// Reads CORTEXT_ANISOTROPY_BETA when set (0.0 disables); otherwise defaults
-/// to 0.70 when CORTEXT_MODALITY_AGNOSTIC=1 and 0.0 when off.
+/// Defaults unconditionally to 0.70; reads CORTEXT_ANISOTROPY_BETA when set
+/// (0.0 disables).
 inline double
 AnisotropyProjectionBeta ()
 {
-  constexpr double kDefaultModalityAgnosticBeta = 0.70;
+  constexpr double kDefaultAnisotropyBeta = 0.70;
   if (const auto override_beta
       = detail::ParseEnvDouble ("CORTEXT_ANISOTROPY_BETA"))
     {
       return std::clamp (*override_beta, 0.0, 1.0);
     }
-  return ModalityAgnosticEnabled () ? kDefaultModalityAgnosticBeta : 0.0;
+  return kDefaultAnisotropyBeta;
 }
 
 /// Closed-form regularized ZCA whitening toggle on top of Rank-1 projection.
-/// Reads CORTEXT_ZCA_ENABLED (0|1) when set; otherwise enabled by default when
-/// CORTEXT_MODALITY_AGNOSTIC=1 and AnisotropyProjectionBeta() > 0.0, and
-/// disabled when CORTEXT_MODALITY_AGNOSTIC is off so legacy AIST stays
-/// bit-identical.
+/// Enabled by default whenever AnisotropyProjectionBeta() > 0.0; reads
+/// CORTEXT_ZCA_ENABLED (0|1) when explicitly set.
 inline bool
 ZcaWhiteningEnabled ()
 {
@@ -206,7 +110,7 @@ ZcaWhiteningEnabled ()
     {
       return *enabled;
     }
-  return ModalityAgnosticEnabled () && AnisotropyProjectionBeta () > 0.0;
+  return AnisotropyProjectionBeta () > 0.0;
 }
 
 /// Base trace-scaled regularization floor eps0 for ZCA whitening

@@ -4,7 +4,7 @@
 #include "cortext/store/store.hpp"
 #include "cortext/processor.hpp"
 #include "cortext/encoder/encoder.hpp"
-#include "cortext/models/aist_gguf_encoder.hpp"
+#include "cortext/models/embeddinggemma2_encoder.hpp"
 #include "cortext/models/embedding_model_pin.hpp"
 #include <Eigen/Dense>
 #include <atomic>
@@ -68,6 +68,12 @@ private:
 class TestEncoder : public Encoder
 {
 public:
+  int
+  EmbeddingDim () const override
+  {
+    return 256;
+  }
+
   void
   EncodeText (const std::string & /*text*/,
               std::vector<float> &out_embedding) override
@@ -267,19 +273,16 @@ SeedSignalV2 (Store &store, long long signal_id, long long embedding_id,
 /// the active encoder's fingerprint, exactly as Cortext::Create does;
 /// otherwise the pin check correctly refuses to start on the seeded store.
 inline void
-StampEmbeddingModelPin (Store &store)
+StampEmbeddingModelPin (Store &store, int dim = 512)
 {
-  namespace fs = std::filesystem;
-  const fs::path asset_root
-      = fs::path (__FILE__).parent_path ().parent_path () / "models";
-  const auto aist = cortext::ResolveAistGgufModelPath (asset_root);
-  if (!aist)
+  const auto model = cortext::ResolveEmbeddingGemma2ModelPath ();
+  if (!model)
     {
       return; // No model on this machine; engine creation fails earlier.
     }
   const std::string pin
-      = cortext::models::ComputeEmbeddingModelPin ("AIST-87M-GGUF", *aist,
-                                                   256);
+      = cortext::models::ComputeEmbeddingModelPin ("EmbeddingGemma-2", *model,
+                                                   dim);
   store.Execute ("CREATE TABLE IF NOT EXISTS cortext_embedding_model_pin ("
                  "  id INTEGER PRIMARY KEY CHECK (id = 1),"
                  "  fingerprint TEXT NOT NULL"
@@ -291,12 +294,13 @@ StampEmbeddingModelPin (Store &store)
 }
 
 /// @brief Initialize the core schema on a store using ApplyMigrations.
-/// This ensures tests use the same schema as production code.
+/// Synthetic unit tests default to 256d (matching TestEncoder); engine tests
+/// pass 512 (matching EmbeddingGemma2Encoder's default MRL dimension).
 inline void
-InitializeCoreSchema (Store &store)
+InitializeCoreSchema (Store &store, int embedding_dim = 256)
 {
-  cortext::store::ApplyMigrations (store);
-  StampEmbeddingModelPin (store);
+  cortext::store::ApplyMigrations (store, embedding_dim);
+  StampEmbeddingModelPin (store, embedding_dim);
 }
 
 /// @brief A no-op transaction for tests that don't need actual database writes.

@@ -12,10 +12,7 @@
 #include <Eigen/Dense>
 #include <algorithm>
 #include <array>
-#include <cctype>
 #include <cmath>
-#include <string>
-#include <string_view>
 
 namespace cortext::data
 {
@@ -23,6 +20,7 @@ namespace
 {
 
 constexpr int kGemma2CentroidDim = 768;
+constexpr int kDefaultCentroidDim = 512;
 
 Eigen::VectorXf
 SliceAndNormalize (const std::array<float, kGemma2CentroidDim> &src, int dim)
@@ -39,20 +37,6 @@ SliceAndNormalize (const std::array<float, kGemma2CentroidDim> &src, int dim)
       v /= norm;
     }
   return v;
-}
-
-bool
-IsEmbeddingGemma2Backend (std::string_view backend_name)
-{
-  std::string lower;
-  lower.reserve (backend_name.size ());
-  for (char ch : backend_name)
-    {
-      lower.push_back (
-          static_cast<char> (std::tolower (static_cast<unsigned char> (ch))));
-    }
-  return lower == "embeddinggemma-2" || lower == "embeddinggemma2"
-         || lower == "gemma2";
 }
 
 alignas(16) static const std::array<float, kGemma2CentroidDim> kGemma2ValencePositive = {
@@ -1444,13 +1428,9 @@ alignas(16) static const std::array<float, kGemma2CentroidDim> kGemma2Surprise =
 } // namespace
 
 Centroids
-GetEmbeddedCentroidsForDim (std::string_view backend_name, int dim)
+GetEmbeddedCentroidsForDim (int dim)
 {
-  if (!IsEmbeddingGemma2Backend (backend_name))
-    {
-      return GetEmbeddedCentroids ();
-    }
-  const int target_dim = dim > 0 ? dim : kGemma2CentroidDim;
+  const int target_dim = dim > 0 ? dim : kDefaultCentroidDim;
   Centroids c;
   c.affect.valence_positive = SliceAndNormalize (kGemma2ValencePositive, target_dim);
   c.affect.valence_negative = SliceAndNormalize (kGemma2ValenceNegative, target_dim);
@@ -1467,8 +1447,13 @@ GetEmbeddedCentroidsForDim (std::string_view backend_name, int dim)
   c.emotion_centroids.push_back (SliceAndNormalize (kGemma2Love, target_dim));
   c.emotion_centroids.push_back (SliceAndNormalize (kGemma2Sadness, target_dim));
   c.emotion_centroids.push_back (SliceAndNormalize (kGemma2Surprise, target_dim));
-  // Unified multimodal space: no split audio_emotion_centroids.
   return c;
+}
+
+Centroids
+GetEmbeddedCentroids ()
+{
+  return GetEmbeddedCentroidsForDim (kDefaultCentroidDim);
 }
 
 } // namespace cortext::data

@@ -2,10 +2,8 @@
 #include "cortext/internal/text_payload.hpp"
 
 #include "constructive_recall_internal.hpp"
-#include "cross_modal_index_internal.hpp"
 #include "historical_surface_search_cache_internal.hpp"
 #include "family_embedding_features_internal.hpp"
-#include "../store/memory_text_index_internal.hpp"
 #include "retrieval_trace_state.hpp"
 #include "member_vector_index_internal.hpp"
 #include "modality_agnostic_config_internal.hpp"
@@ -20,7 +18,6 @@
 #include "cortext/telemetry/telemetry.hpp"
 #include "../contiguity_internal.hpp"
 #include "../experimental_env.hpp"
-#include "../models/aist_late_interaction.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1688,44 +1685,6 @@ SortCandidates (std::vector<Candidate> &ranked)
   });
 }
 
-struct LexicalSeedConfig
-{
-  bool enabled = true;
-  std::size_t limit = 20;
-  store::memory_text_index_internal::SearchParams search;
-  double rrf_k = 60.0;
-  double weight = 1.0;
-};
-
-// Experiment hooks only (CORTEXT_EXPERIMENT_HOOKS builds); release builds use
-// the defaults.
-LexicalSeedConfig
-LoadLexicalSeedConfig ()
-{
-  namespace env = internal::experimental_env;
-  LexicalSeedConfig cfg;
-  cfg.enabled = modality_agnostic_internal::LexicalChannelEnabled ()
-                && env::Int ("CORTEXT_LEXICAL_SEEDS").value_or (1) != 0;
-  cfg.limit = static_cast<std::size_t> (
-      std::max (0, env::Int ("CORTEXT_LEXICAL_LIMIT").value_or (20)));
-  cfg.search.max_terms = static_cast<std::size_t> (std::max (
-      1, env::Int ("CORTEXT_LEXICAL_MAX_TERMS")
-             .value_or (static_cast<int> (cfg.search.max_terms))));
-  cfg.search.max_df_ratio
-      = env::Int ("CORTEXT_LEXICAL_MAX_DF_PERMILLE")
-            .value_or (static_cast<int> (cfg.search.max_df_ratio * 1000))
-        / 1000.0;
-  cfg.search.max_df_floor = static_cast<std::size_t> (std::max (
-      0, env::Int ("CORTEXT_LEXICAL_MAX_DF_FLOOR")
-             .value_or (static_cast<int> (cfg.search.max_df_floor))));
-  // Over-fetch: hits at or after the exclusion time are not seeds.
-  cfg.search.limit = cfg.limit * 2 + 4;
-  cfg.rrf_k = env::Int ("CORTEXT_LEXICAL_RRF_K").value_or (60);
-  cfg.weight = env::Int ("CORTEXT_LEXICAL_WEIGHT_PERMILLE").value_or (1000)
-               / 1000.0;
-  return cfg;
-}
-
 // Temporal seed channel for queries with a reference time
 // (temporal_seed_internal.hpp). Experiment hooks only (CORTEXT_EXPERIMENT_HOOKS
 // builds); release builds use the defaults.
@@ -1733,6 +1692,7 @@ struct TemporalSeedConfig
 {
   std::size_t limit = operations::temporal_seed_internal::kLimit;
   double weight = operations::temporal_seed_internal::kWeight;
+  double rrf_k = 60.0;
 };
 
 TemporalSeedConfig
@@ -1745,43 +1705,6 @@ LoadTemporalSeedConfig ()
              .value_or (static_cast<int> (cfg.limit))));
   cfg.weight = env::Int ("CORTEXT_TEMPORAL_WEIGHT_PERMILLE")
                    .value_or (static_cast<int> (cfg.weight * 1000))
-               / 1000.0;
-  return cfg;
-}
-
-// Cross-modal seed channel: a query of one modality against the stored
-// signal vectors of every other modality in the shared space (text query ->
-// image/audio signals, image query -> text/audio signals, ...). Cosines
-// across modalities sit far below those within one (the modality gap: a
-// matching image scores about as high as unrelated text), so each stored
-// modality is ranked in its own list, gated by a per-query z-score over all
-// of that modality's vectors, and fused by reciprocal rank like the lexical
-// channel instead of competing on raw cosine. Same-modality recall stays
-// with dense seeding over memory vectors.
-struct CrossModalSeedConfig
-{
-  bool enabled = true;
-  std::size_t limit = 3;  // per stored modality
-  double min_z = 1.5;
-  double rrf_k = 60.0;
-  double weight = 1.0;
-  std::size_t min_population = 3;
-};
-
-// Experiment hooks only (CORTEXT_EXPERIMENT_HOOKS builds); release builds use
-// the defaults.
-CrossModalSeedConfig
-LoadCrossModalSeedConfig ()
-{
-  namespace env = internal::experimental_env;
-  CrossModalSeedConfig cfg;
-  cfg.enabled = modality_agnostic_internal::CrossModalChannelEnabled ()
-                && env::Int ("CORTEXT_XMODAL_SEEDS").value_or (1) != 0;
-  cfg.limit = static_cast<std::size_t> (
-      std::max (0, env::Int ("CORTEXT_XMODAL_LIMIT").value_or (3)));
-  cfg.min_z = env::Int ("CORTEXT_XMODAL_MIN_Z_PERMILLE").value_or (1500)
-              / 1000.0;
-  cfg.weight = env::Int ("CORTEXT_XMODAL_WEIGHT_PERMILLE").value_or (1000)
                / 1000.0;
   return cfg;
 }
@@ -1887,74 +1810,6 @@ SearchMemberVectors (ProcessorContext &p_ctx, Transaction &tx,
   return out;
 }
 
-struct CrossModalHit
-{
-  long long memory_id = 0;
-  double z = 0.0;
-};
-
-// Per stored modality other than the query's: memories whose signals match
-// the query, best first (per memory, its best signal's z-score among all
-// vectors of that modality, kept when >= min_z).
-std::map<std::string, std::vector<CrossModalHit>>
-SearchCrossModalVectors (const ProcessorContext &p_ctx, Transaction &tx,
-                         const Eigen::VectorXf &query,
-                         const std::string &query_modality,
-                         const CrossModalSeedConfig &cfg)
-{
-  // The engine's signal modalities; each other one is scored from its
-  // resident population (cross_modal_index_internal.hpp), so a query never
-  // scans its own modality's vectors and reads from SQLite only the rows
-  // stored since the previous query.
-  static const char *const kModalities[] = { "text", "image", "audio" };
-  std::map<std::string, std::vector<std::pair<long long, double>>> scored;
-  for (const char *modality : kModalities)
-    {
-      if (query_modality == modality)
-        continue;
-      std::vector<std::pair<long long, double>> list;
-      cross_modal_index_internal::ScoreModality (p_ctx, tx, modality, query,
-                                                 list);
-      if (!list.empty ())
-        scored[modality] = std::move (list);
-    }
-  std::map<std::string, std::vector<CrossModalHit>> out;
-  for (const auto &[modality, list] : scored)
-    {
-      // A z-score needs a population of that modality.
-      if (list.size () < cfg.min_population)
-        continue;
-      double mean = 0.0;
-      for (const auto &[id, c] : list)
-        mean += c;
-      mean /= static_cast<double> (list.size ());
-      double var = 0.0;
-      for (const auto &[id, c] : list)
-        var += (c - mean) * (c - mean);
-      const double sd = std::sqrt (var / static_cast<double> (list.size ()));
-      if (sd <= 1e-9)
-        continue;
-      std::unordered_map<long long, double> best;
-      for (const auto &[id, c] : list)
-        {
-          const double z = (c - mean) / sd;
-          if (z < cfg.min_z)
-            continue;
-          auto [it, inserted] = best.emplace (id, z);
-          if (!inserted && z > it->second)
-            it->second = z;
-        }
-      auto &hits = out[modality];
-      for (const auto &[id, z] : best)
-        hits.push_back ({ id, z });
-      std::sort (hits.begin (), hits.end (),
-                 [] (const CrossModalHit &a, const CrossModalHit &b) {
-                   return a.z != b.z ? a.z > b.z : a.memory_id > b.memory_id;
-                 });
-    }
-  return out;
-}
-
 // Ranked candidates minus the turns context hydration attaches to a
 // higher-ranked pick anyway. Hydration's contiguity completion
 // (contiguity_internal.hpp) attaches the adjacent turn on each side of every
@@ -2024,12 +1879,12 @@ DeferAttachedNeighbours (const ProcessorContext &p_ctx, Transaction &tx,
   return moved;
 }
 
-// Resolves a lexical hit to a seed-eligible candidate under the same rules as
+// Resolves a memory id to a seed-eligible candidate under the same rules as
 // dense seeding: a LONG_TERM vector surface written before the exclusion time.
 std::optional<Candidate>
-LexicalCandidate (const ProcessorContext &p_ctx, Transaction &tx,
-                  long long memory_id, long long exclusion_ts,
-                  int embedding_dim)
+ResolveSeedCandidate (const ProcessorContext &p_ctx, Transaction &tx,
+                      long long memory_id, long long exclusion_ts,
+                      int embedding_dim)
 {
   Candidate candidate;
   const auto it = p_ctx.retrieval_surface_index.find (memory_id);
@@ -2076,27 +1931,21 @@ LexicalCandidate (const ProcessorContext &p_ctx, Transaction &tx,
 
 // The standing signals (standing_memory_internal.hpp) a query packet joins:
 // the set's members whose memory is a seed-eligible LONG_TERM surface older
-// than the query, ranked within the set by reciprocal-rank fusion of cosine
-// to the query (the signal's stored shared-space vector, else its memory's)
-// and, for text queries, BM25 of the members' stored terms with document
-// frequencies from the set itself (store-wide frequencies would drop the
-// topic words that tell directives apart). Best first, at most
-// kPacketMembers. Cost follows the bounded set: one row scan, one vector
-// lookup per member.
+// than the query, ranked purely in the unified embedding space (ZCA-whitened
+// or Rank-1 centered cosine to the query, falling back to raw cosine). Best
+// first, at most kPacketMembers. Cost follows the bounded set: one row scan,
+// one vector lookup per member.
 std::vector<retrieval_trace::StandingPick>
 SelectStandingSignals (const ProcessorContext &p_ctx, Transaction &tx,
                        const Signal &signal, long long exclusion_ts,
-                       int embedding_dim, double rrf_k,
-                       modality_agnostic_internal::StandingMode mode,
+                       int embedding_dim,
                        const Rank1AnisotropyProjection *anisotropy = nullptr,
                        const zca_whitening_internal::QueryProjection *zca = nullptr,
                        double *zca_rescore_ms = nullptr)
 {
   namespace standing = standing_memory_internal;
-  if (mode == modality_agnostic_internal::StandingMode::Off)
-    return {};
   const auto rows = tx.Execute (
-      "SELECT ss.signal_id AS signal_id, ss.terms AS terms, "
+      "SELECT ss.signal_id AS signal_id, "
       "       s.memory_id AS memory_id, v.embedding AS embedding "
       "FROM standing_signals ss "
       "JOIN signals s ON s.signal_id = ss.signal_id "
@@ -2104,18 +1953,11 @@ SelectStandingSignals (const ProcessorContext &p_ctx, Transaction &tx,
       "WHERE ss.start_ts < ?",
       { exclusion_ts });
   std::vector<std::pair<long long, double> > dense;
-  std::vector<std::pair<long long, std::string> > members;
   std::unordered_map<long long, long long> memory_of;
   dense.reserve (rows.size ());
-  members.reserve (rows.size ());
   Eigen::VectorXf vec;
-  const bool use_zca
-      = mode == modality_agnostic_internal::StandingMode::Embedding
-        && zca != nullptr;
-  const bool use_centered
-      = !use_zca
-        && mode == modality_agnostic_internal::StandingMode::Embedding
-        && anisotropy != nullptr;
+  const bool use_zca = zca != nullptr;
+  const bool use_centered = !use_zca && anisotropy != nullptr;
   std::vector<Eigen::VectorXf> zca_vecs;
   if (use_zca)
     zca_vecs.reserve (rows.size ());
@@ -2124,7 +1966,7 @@ SelectStandingSignals (const ProcessorContext &p_ctx, Transaction &tx,
       const long long signal_id = AnyLongLong (row, "signal_id");
       const long long memory_id = AnyLongLong (row, "memory_id");
       const auto candidate
-          = LexicalCandidate (p_ctx, tx, memory_id, exclusion_ts, embedding_dim);
+          = ResolveSeedCandidate (p_ctx, tx, memory_id, exclusion_ts, embedding_dim);
       if (!candidate)
         continue;
       const auto emb = row.find ("embedding");
@@ -2144,15 +1986,6 @@ SelectStandingSignals (const ProcessorContext &p_ctx, Transaction &tx,
           dense.emplace_back (signal_id, score);
         }
       memory_of[signal_id] = memory_id;
-      if (mode == modality_agnostic_internal::StandingMode::Text)
-        {
-          const auto terms = row.find ("terms");
-          members.emplace_back (
-              signal_id,
-              terms != row.end () && terms->second.type () == typeid (std::string)
-                  ? std::any_cast<std::string> (terms->second)
-                  : std::string ());
-        }
     }
   if (use_zca && !zca_vecs.empty ())
     {
@@ -2178,44 +2011,8 @@ SelectStandingSignals (const ProcessorContext &p_ctx, Transaction &tx,
       return a.second > b.second;
     return a.first > b.first;
   });
-  if (mode == modality_agnostic_internal::StandingMode::Embedding)
-    {
-      // Modality-agnostic mode: rank standing members purely by dense cosine
-      // in the unified embedding space with zero BM25 or lexical tokenization.
-      std::vector<retrieval_trace::StandingPick> picked;
-      for (const auto &[signal_id, score] : dense)
-        {
-          (void)score;
-          if (picked.size () >= standing::kPacketMembers)
-            break;
-          picked.push_back ({ memory_of[signal_id], signal_id });
-        }
-      return picked;
-    }
-  std::unordered_map<long long, double> fused;
-  for (std::size_t rank = 0; rank < dense.size (); ++rank)
-    fused[dense[rank].first] = 1.0 / (rrf_k + static_cast<double> (rank + 1));
-  if (::cortext::internal::IsTextPayload (signal.modality, signal.mimetype) && signal.payload
-      && !signal.payload->empty ())
-    {
-      const auto lexical = standing::RankByTerms (
-          std::string_view (
-              reinterpret_cast<const char *> (signal.payload->data ()),
-              signal.payload->size ()),
-          members);
-      for (std::size_t rank = 0; rank < lexical.size (); ++rank)
-        fused[lexical[rank].first]
-            += 1.0 / (rrf_k + static_cast<double> (rank + 1));
-    }
-  std::vector<std::pair<long long, double> > ranked (fused.begin (),
-                                                     fused.end ());
-  std::sort (ranked.begin (), ranked.end (), [] (const auto &a, const auto &b) {
-    if (a.second != b.second)
-      return a.second > b.second;
-    return a.first > b.first;
-  });
   std::vector<retrieval_trace::StandingPick> picked;
-  for (const auto &[signal_id, score] : ranked)
+  for (const auto &[signal_id, score] : dense)
     {
       (void)score;
       if (picked.size () >= standing::kPacketMembers)
@@ -2223,104 +2020,6 @@ SelectStandingSignals (const ProcessorContext &p_ctx, Transaction &tx,
       picked.push_back ({ memory_of[signal_id], signal_id });
     }
   return picked;
-}
-
-// Learned late-interaction rerank of the head of a query's candidate pool
-// (models/aist_late_interaction.hpp). Members load in serial order with their
-// stored retrieval vector and late-interaction codes. A memory none of whose
-// members has codes (a tower without a trained position map, or a signal
-// stored before codes existed) keeps its slot: one global vector cannot
-// compete with code sets, so moving it would bias against that modality. The
-// memories with codes are reordered among the remaining slots. Returns how many
-// of the head candidates changed position.
-std::size_t
-RerankLateInteraction (const internal::LateInteractionModel &model,
-                       const Signal &signal, Transaction &tx,
-                       std::vector<Candidate> &ranked_all)
-{
-  const std::size_t depth = std::min<std::size_t> (
-      ranked_all.size (), static_cast<std::size_t> (std::max (0, model.Depth ())));
-  if (depth < 2)
-    return 0;
-  std::unordered_map<long long, std::size_t> slot;
-  slot.reserve (depth);
-  std::string placeholders;
-  std::vector<std::any> params;
-  params.reserve (depth);
-  for (std::size_t i = 0; i < depth; ++i)
-    {
-      slot.emplace (ranked_all[i].memory_id, i);
-      placeholders += (i == 0 ? "?" : ",?");
-      params.emplace_back (ranked_all[i].memory_id);
-    }
-  const auto rows = tx.Execute (
-      "SELECT s.memory_id AS memory_id, v.embedding AS embedding, "
-      "       c.codes AS li_codes "
-      "FROM signals s "
-      "LEFT JOIN memory_signal_vectors v ON v.blob_id = s.blob_id "
-      "LEFT JOIN memory_signal_li_codes c ON c.blob_id = s.blob_id "
-      "WHERE s.memory_id IN (" + placeholders + ") "
-      "ORDER BY s.memory_id, s.serial_position, s.signal_id",
-      params);
-  std::vector<std::vector<internal::LateInteractionModel::Member> > members (
-      depth);
-  const auto cap = static_cast<std::size_t> (std::max (1, model.MaxMembers ()));
-  for (const auto &row : rows)
-    {
-      const auto it = slot.find (AnyLongLong (row, "memory_id"));
-      if (it == slot.end () || members[it->second].size () >= cap)
-        continue;
-      internal::LateInteractionModel::Member member;
-      const auto emb = row.find ("embedding");
-      if (emb != row.end () && emb->second.has_value ())
-        (void)AnyToEmbedding (emb->second, static_cast<int> (
-                                               signal.embedding.size ()),
-                              member.global);
-      const auto codes = row.find ("li_codes");
-      if (codes != row.end () && codes->second.type () == typeid (std::vector<char>))
-        {
-          const auto &blob = std::any_cast<const std::vector<char> &> (codes->second);
-          (void)internal::LateInteractionModel::Deserialize (
-              reinterpret_cast<const unsigned char *> (blob.data ()), blob.size (),
-              member.codes);
-        }
-      if (member.global.size () == 0 && member.codes.count == 0)
-        continue;
-      members[it->second].push_back (std::move (member));
-    }
-  const std::vector<float> scores
-      = model.Score (signal.late_interaction, signal.embedding, members);
-  std::vector<std::size_t> movable;
-  movable.reserve (depth);
-  for (std::size_t i = 0; i < depth; ++i)
-    {
-      const bool coded = std::any_of (
-          members[i].begin (), members[i].end (),
-          [] (const internal::LateInteractionModel::Member &m) {
-            return m.codes.count > 0;
-          });
-      if (coded)
-        movable.push_back (i);
-    }
-  std::vector<std::size_t> reordered = movable;
-  std::stable_sort (reordered.begin (), reordered.end (),
-                    [&scores] (std::size_t a, std::size_t b) {
-                      return scores[a] > scores[b];
-                    });
-  std::vector<std::size_t> order (depth);
-  std::iota (order.begin (), order.end (), std::size_t{ 0 });
-  for (std::size_t k = 0; k < movable.size (); ++k)
-    order[movable[k]] = reordered[k];
-  std::vector<Candidate> head;
-  head.reserve (depth);
-  std::size_t moved = 0;
-  for (std::size_t i = 0; i < depth; ++i)
-    {
-      moved += order[i] != i ? 1 : 0;
-      head.push_back (std::move (ranked_all[order[i]]));
-    }
-  std::move (head.begin (), head.end (), ranked_all.begin ());
-  return moved;
 }
 } // namespace
 
@@ -2981,7 +2680,7 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
                     }
                   continue;
                 }
-              auto candidate = LexicalCandidate (
+              auto candidate = ResolveSeedCandidate (
                   p_ctx, tx, memory_id, static_cast<long long> (exclusion_ts),
                   embedding_dim);
               if (!candidate)
@@ -3056,137 +2755,11 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
       InsertOrBoost (candidates, candidate);
     }
 
-  // Lexical seed channel for queries: FTS5 BM25 over memory text, fused
-  // with the dense seed ranking by reciprocal rank. Dense seeding alone
-  // misses turns that share the query's rare words (names, numbers) but not
-  // its embedding. Ingest-time retrieval stays dense-only: lexical seeds
-  // there cost per-turn time without improving recall (hc_bm25 sweep1).
-  start_profile_timing ();
-  const LexicalSeedConfig lexical_cfg = LoadLexicalSeedConfig ();
   std::unordered_map<long long, double> fused_scores;
-  std::size_t lexical_hits = 0;
-  std::size_t lexical_added = 0;
-  if (lexical_cfg.enabled && lexical_cfg.limit > 0
-      && signal.retention == Retention::Ephemeral
-      && ::cortext::internal::IsTextPayload (signal.modality, signal.mimetype)
-      && signal.payload && !signal.payload->empty () && embedding_dim > 0)
-    {
-      std::vector<store::memory_text_index_internal::Hit> hits;
-      try
-        {
-          hits = store::memory_text_index_internal::Search (
-              tx,
-              std::string_view (
-                  reinterpret_cast<const char *> (signal.payload->data ()),
-                  signal.payload->size ()),
-              p_ctx.retrieval_surface_cache.size (), lexical_cfg.search);
-        }
-      catch (const std::exception &e)
-        {
-          telemetry::LogWarn (
-              "cortext.graph_retrieval.lexical_unavailable",
-              { telemetry::Attribute::String ("error", e.what ()) });
-        }
-      lexical_hits = hits.size ();
-      if (!hits.empty ())
-        for (std::size_t rank = 0; rank < seeded.size (); ++rank)
-          fused_scores[seeded[rank].memory_id]
-              += 1.0 / (lexical_cfg.rrf_k + static_cast<double> (rank + 1));
-      std::size_t lexical_rank = 0;
-      for (const auto &hit : hits)
-        {
-          if (lexical_rank >= lexical_cfg.limit)
-            break;
-          auto candidate = LexicalCandidate (
-              p_ctx, tx, hit.memory_id,
-              static_cast<long long> (exclusion_ts), embedding_dim);
-          if (!candidate)
-            continue;
-          ++lexical_rank;
-          fused_scores[hit.memory_id]
-              += lexical_cfg.weight
-                 / (lexical_cfg.rrf_k + static_cast<double> (lexical_rank));
-          if (candidates.count (hit.memory_id) != 0)
-            continue;
-          candidate->seed_score = core::Map01 (
-              score_cosine (candidate->embedding));
-          candidate->score = core::Clamp (candidate->seed_score, 0.0, 1.0);
-          InsertOrBoost (candidates, std::move (*candidate));
-          ++lexical_added;
-        }
-    }
-  profile_timing ("GraphRetrieve.lexical_seeds", section_start);
-  context.AddOperationTiming ("GraphRetrieve.lexical_hits",
-                              static_cast<double> (lexical_hits));
-  context.AddOperationTiming ("GraphRetrieve.lexical_added",
-                              static_cast<double> (lexical_added));
-
-  // Cross-modal channel for queries of any modality (see
-  // CrossModalSeedConfig): one gap-corrected list per other stored modality,
-  // fused by reciprocal rank.
-  start_profile_timing ();
-  const CrossModalSeedConfig xmodal_cfg = LoadCrossModalSeedConfig ();
-  std::size_t xmodal_hits = 0;
-  std::size_t xmodal_added = 0;
-  if (xmodal_cfg.enabled && xmodal_cfg.limit > 0
-      && signal.retention == Retention::Ephemeral && embedding_dim > 0
-      && !signal.modality.empty ())
-    {
-      std::map<std::string, std::vector<CrossModalHit>> lists;
-      try
-        {
-          lists = SearchCrossModalVectors (p_ctx, tx, signal.embedding,
-                                           signal.modality, xmodal_cfg);
-        }
-      catch (const std::exception &e)
-        {
-          telemetry::LogWarn (
-              "cortext.graph_retrieval.cross_modal_unavailable",
-              { telemetry::Attribute::String ("error", e.what ()) });
-        }
-      for (const auto &[modality, hits] : lists)
-        {
-          (void)modality;
-          xmodal_hits += hits.size ();
-          if (!hits.empty () && fused_scores.empty ())
-            for (std::size_t rank = 0; rank < seeded.size (); ++rank)
-              fused_scores[seeded[rank].memory_id]
-                  += 1.0 / (xmodal_cfg.rrf_k + static_cast<double> (rank + 1));
-          std::size_t list_rank = 0;
-          for (const auto &hit : hits)
-            {
-              if (list_rank >= xmodal_cfg.limit)
-                break;
-              auto candidate = LexicalCandidate (
-                  p_ctx, tx, hit.memory_id,
-                  static_cast<long long> (exclusion_ts), embedding_dim);
-              if (!candidate)
-                continue;
-              ++list_rank;
-              fused_scores[hit.memory_id]
-                  += xmodal_cfg.weight
-                     / (xmodal_cfg.rrf_k + static_cast<double> (list_rank));
-              if (candidates.count (hit.memory_id) != 0)
-                continue;
-              candidate->seed_score = core::Map01 (
-                  score_cosine (candidate->embedding));
-              candidate->score = core::Clamp (candidate->seed_score, 0.0, 1.0);
-              InsertOrBoost (candidates, std::move (*candidate));
-              ++xmodal_added;
-            }
-        }
-    }
-  profile_timing ("GraphRetrieve.cross_modal_seeds", section_start);
-  context.AddOperationTiming ("GraphRetrieve.cross_modal_hits",
-                              static_cast<double> (xmodal_hits));
-  context.AddOperationTiming ("GraphRetrieve.cross_modal_added",
-                              static_cast<double> (xmodal_added));
 
   // Temporal channel for queries with a reference time: the long-term
-  // memories nearest it in time (either direction), fused by reciprocal rank
-  // like the keyword channel. It only adds candidates and rank mass; the
-  // dense and keyword lists keep theirs. Time is stored signal metadata, so
-  // every query modality uses it alike.
+  // memories nearest it in time (either direction), fused by reciprocal rank.
+  // Time is stored signal metadata, so every query modality uses it alike.
   if (reference_query && embedding_dim > 0)
     {
       start_profile_timing ();
@@ -3214,12 +2787,12 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
       if (!hits.empty () && fused_scores.empty ())
         for (std::size_t rank = 0; rank < seeded.size (); ++rank)
           fused_scores[seeded[rank].memory_id]
-              += 1.0 / (lexical_cfg.rrf_k + static_cast<double> (rank + 1));
+              += 1.0 / (temporal_cfg.rrf_k + static_cast<double> (rank + 1));
       for (const auto &hit : hits)
         {
           if (temporal_rank >= temporal_cfg.limit)
             break;
-          auto candidate = LexicalCandidate (
+          auto candidate = ResolveSeedCandidate (
               p_ctx, tx, hit.memory_id, static_cast<long long> (exclusion_ts),
               embedding_dim);
           if (!candidate)
@@ -3227,7 +2800,7 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
           ++temporal_rank;
           fused_scores[hit.memory_id]
               += temporal_cfg.weight
-                 / (lexical_cfg.rrf_k + static_cast<double> (temporal_rank));
+                 / (temporal_cfg.rrf_k + static_cast<double> (temporal_rank));
           if (candidates.count (hit.memory_id) != 0)
             continue;
           candidate->seed_score
@@ -3284,67 +2857,22 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
   context.AddOperationTiming ("GraphRetrieve.neighbours_deferred",
                               static_cast<double> (neighbours_deferred));
 
-  // Queries only: the learned late-interaction reranker reorders the head of
-  // the pool after neighbour deferral and before the output cut, so the
-  // packet follows its order. It runs after deferral on purpose: deferring
-  // the neighbours of its picks lowered Eval1 packet gold-turn recall from
-  // 0.938 to 0.892; deferral still orders memories it does not move.
-  // A query whose tower has no trained position map (no query vectors, e.g.
-  // audio today) keeps the engine order: the model never learned to rank
-  // from a lone global vector.
-  if (signal.retention == Retention::Ephemeral
-      && context.GetConfig ().late_interaction != nullptr
-      && signal.late_interaction.count > 0)
-    {
-      const auto li_start = std::chrono::steady_clock::now ();
-      telemetry::ScopedSpan li_span ("cortext.retrieval.late_interaction");
-      std::size_t li_moved = 0;
-      try
-        {
-          li_moved = RerankLateInteraction (
-              *context.GetConfig ().late_interaction, signal, tx, ranked_all);
-          li_span.SetAttribute ("cortext.li.moved",
-                                static_cast<std::int64_t> (li_moved));
-          li_span.SetStatusOk ();
-        }
-      catch (const std::exception &e)
-        {
-          telemetry::LogWarn (
-              "cortext.graph_retrieval.late_interaction_unavailable",
-              { telemetry::Attribute::String ("error", e.what ()) });
-        }
-      context.AddOperationTiming ("GraphRetrieve.li_moved",
-                                  static_cast<double> (li_moved));
-      context.AddOperationTiming (
-          "GraphRetrieve.late_interaction_ms",
-          std::chrono::duration<double, std::milli> (
-              std::chrono::steady_clock::now () - li_start)
-              .count ());
-    }
-
-
   // Standing memories join query packets whatever their rank here.
   if (signal.retention == Retention::Ephemeral && embedding_dim > 0)
     {
       start_profile_timing ();
-      const auto standing_mode
-          = modality_agnostic_internal::ActiveStandingMode ();
       std::vector<retrieval_trace::StandingPick> standing_ids;
-      if (standing_mode != modality_agnostic_internal::StandingMode::Off)
+      try
         {
-          try
-            {
-              standing_ids = SelectStandingSignals (
-                  p_ctx, tx, signal, static_cast<long long> (exclusion_ts),
-                  embedding_dim, lexical_cfg.rrf_k, standing_mode,
-                  anisotropy_ptr, zca_ptr, &zca_rescore_ms);
-            }
-          catch (const std::exception &e)
-            {
-              telemetry::LogWarn (
-                  "cortext.graph_retrieval.standing_unavailable",
-                  { telemetry::Attribute::String ("error", e.what ()) });
-            }
+          standing_ids = SelectStandingSignals (
+              p_ctx, tx, signal, static_cast<long long> (exclusion_ts),
+              embedding_dim, anisotropy_ptr, zca_ptr, &zca_rescore_ms);
+        }
+      catch (const std::exception &e)
+        {
+          telemetry::LogWarn (
+              "cortext.graph_retrieval.standing_unavailable",
+              { telemetry::Attribute::String ("error", e.what ()) });
         }
       context.AddOperationTiming ("GraphRetrieve.standing_selected",
                                   static_cast<double> (standing_ids.size ()));

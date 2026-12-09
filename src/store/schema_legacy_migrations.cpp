@@ -163,7 +163,7 @@ LegacyMigrations ()
               "CREATE VIRTUAL TABLE IF NOT EXISTS embeddings USING vec0("
               "embedding_id INTEGER PRIMARY KEY,"
               "embedding float[256],"
-              "+created_at integer"
+              "+created_at integer, chunk_size=128"
               ")",
 
               // ------------------------------------------------------------------
@@ -514,7 +514,7 @@ LegacyMigrations ()
               "memory_id INTEGER PRIMARY KEY,"
               "embedding float[256],"
               "+embedding_id INTEGER,"
-              "+created_at INTEGER"
+              "+created_at INTEGER, chunk_size=128"
               ")",
               "DELETE FROM current_memory_embeddings",
               "INSERT INTO current_memory_embeddings("
@@ -944,26 +944,8 @@ LegacyMigrations ()
       },
       {
           49,
-          "Keyword index over LONG_TERM memory text (FTS5, contentless)",
-          {
-              // rowid = memory_id. Text stays in the object store; the
-              // index keeps only inverted lists (porter-stemmed unicode61).
-              "CREATE VIRTUAL TABLE IF NOT EXISTS memory_text_fts USING fts5("
-              "  text, content='', contentless_delete=1,"
-              "  tokenize='porter unicode61 remove_diacritics 2')",
-              "CREATE TRIGGER IF NOT EXISTS memories_text_fts_delete "
-              "AFTER DELETE ON memories WHEN old.kind = 'LONG_TERM' "
-              "BEGIN DELETE FROM memory_text_fts WHERE rowid = old.memory_id; "
-              "END",
-              // Object payloads may live outside this database, so stores
-              // that already hold memories are indexed from C++ once
-              // (memory_text_index_internal::RunPendingBackfill).
-              "CREATE TABLE IF NOT EXISTS cortext_pending_backfills ("
-              "  name TEXT PRIMARY KEY)",
-              "INSERT OR IGNORE INTO cortext_pending_backfills(name) "
-              "SELECT 'memory_text_fts' WHERE EXISTS ("
-              "  SELECT 1 FROM memories WHERE kind = 'LONG_TERM')",
-          },
+          "Retired lexical keyword index (removed in v3.0.0)",
+          {},
       },
       {
           50,
@@ -990,28 +972,8 @@ LegacyMigrations ()
       },
       {
           51,
-          "Standing memories: bounded set of lasting directives",
-          {
-              // Memories that state a lasting directive or preference
-              // (operations/standing_memory_internal.hpp). Queries rank
-              // this set on its own, so its members reach packets whatever
-              // their rank among all memories.
-              // terms: the member's word stems (TermsOf), so queries rank
-              // the set without reading member text or the store-wide index.
-              "CREATE TABLE IF NOT EXISTS standing_memories ("
-              "  memory_id INTEGER PRIMARY KEY,"
-              "  start_ts INTEGER NOT NULL,"
-              "  terms TEXT NOT NULL DEFAULT '')",
-              "CREATE TRIGGER IF NOT EXISTS memories_standing_delete "
-              "AFTER DELETE ON memories "
-              "BEGIN DELETE FROM standing_memories "
-              "WHERE memory_id = old.memory_id; END",
-              // Memories stored before this migration join the set once,
-              // from C++ (memory_text_index_internal::RunPendingBackfill).
-              "INSERT OR IGNORE INTO cortext_pending_backfills(name) "
-              "SELECT 'standing_memories' WHERE EXISTS ("
-              "  SELECT 1 FROM memories WHERE kind = 'LONG_TERM')",
-          },
+          "Retired memory-level standing directives (superseded by migration 53)",
+          {},
       },
       {
           52,
@@ -1031,51 +993,21 @@ LegacyMigrations ()
           53,
           "Standing set per stored signal",
           {
-              // Membership moves from the memory to the stored signal that
-              // states the directive: a memory grouped from several signals
-              // (a Natural unit) is far longer than any directive, so a
-              // memory-level check never admits it, and a query packet
-              // joins the directive itself, not the whole unit.
-              // terms: the signal's word stems (TermsOf).
-              "DROP TRIGGER IF EXISTS memories_standing_delete",
-              "DROP TABLE IF EXISTS standing_memories",
-              "DELETE FROM cortext_pending_backfills "
-              "WHERE name = 'standing_memories'",
+              // Stored signals stating a lasting directive in the unified
+              // embedding space (operations/standing_memory_internal.hpp).
               "CREATE TABLE IF NOT EXISTS standing_signals ("
               "  signal_id INTEGER PRIMARY KEY,"
-              "  start_ts INTEGER NOT NULL,"
-              "  terms TEXT NOT NULL DEFAULT '')",
+              "  start_ts INTEGER NOT NULL)",
               "CREATE TRIGGER IF NOT EXISTS signals_standing_delete "
               "AFTER DELETE ON signals "
               "BEGIN DELETE FROM standing_signals "
               "WHERE signal_id = old.signal_id; END",
-              // Signals stored before this migration join the set once,
-              // from C++ (memory_text_index_internal::RunPendingBackfill).
-              "INSERT OR IGNORE INTO cortext_pending_backfills(name) "
-              "SELECT 'standing_signals' WHERE EXISTS ("
-              "  SELECT 1 FROM memories WHERE kind = 'LONG_TERM')",
           },
       },
       {
           54,
-          "Late-interaction reranker codes per stored signal payload",
-          {
-              // codes: k-means codes of the payload's AIST position features
-              // in the reranker's late-interaction space
-              // (models/aist_late_interaction.hpp Serialize format). Keyed
-              // like memory_signal_vectors (content id), in their own rowid
-              // table: a ~1 KB code blob beside the 1 KB vector would hold
-              // one vector row per page and make every vector read pull it.
-              // Queries rerank the head of the candidate pool with them.
-              "CREATE TABLE IF NOT EXISTS memory_signal_li_codes ("
-              "  blob_id BLOB NOT NULL UNIQUE,"
-              "  codes BLOB NOT NULL)",
-              "CREATE TRIGGER IF NOT EXISTS signals_li_codes_delete "
-              "AFTER DELETE ON signals WHEN old.blob_id IS NOT NULL "
-              "BEGIN DELETE FROM memory_signal_li_codes "
-              "WHERE blob_id = old.blob_id AND NOT EXISTS ("
-              "  SELECT 1 FROM signals WHERE blob_id = old.blob_id); END",
-          },
+          "Retired late-interaction reranker codes (removed in v3.0.0)",
+          {},
       },
       {
           55,

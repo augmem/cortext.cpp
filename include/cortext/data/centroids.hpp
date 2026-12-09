@@ -12,17 +12,17 @@ namespace cortext::data
 
 /// @brief Affect centroids for valence, arousal, goal alignment, and violations.
 ///
-/// All centroids are 256-dimensional L2-normalized vectors.
+/// All centroids are L2-normalized vectors in the active MRL embedding space.
 struct AffectCentroids
 {
-  Eigen::VectorXf valence_positive;  ///< Positive valence centroid (256-dim)
-  Eigen::VectorXf valence_negative;  ///< Negative valence centroid (256-dim)
-  Eigen::VectorXf arousal_high;      ///< High arousal centroid (256-dim)
-  Eigen::VectorXf arousal_low;       ///< Low arousal centroid (256-dim)
-  Eigen::VectorXf goal_aligned;      ///< Goal-aligned centroid (256-dim)
-  Eigen::VectorXf goal_unaligned;    ///< Goal-unaligned centroid (256-dim)
-  Eigen::VectorXf violation_high;    ///< High violation centroid (256-dim)
-  Eigen::VectorXf violation_low;     ///< Low violation centroid (256-dim)
+  Eigen::VectorXf valence_positive;  ///< Positive valence centroid
+  Eigen::VectorXf valence_negative;  ///< Negative valence centroid
+  Eigen::VectorXf arousal_high;      ///< High arousal centroid
+  Eigen::VectorXf arousal_low;       ///< Low arousal centroid
+  Eigen::VectorXf goal_aligned;      ///< Goal-aligned centroid
+  Eigen::VectorXf goal_unaligned;    ///< Goal-unaligned centroid
+  Eigen::VectorXf violation_high;    ///< High violation centroid
+  Eigen::VectorXf violation_low;     ///< Low violation centroid
 
   /// @brief Compute valence score in [-1, 1].
   /// @param emb Input embedding (256-dim, L2-normalized)
@@ -76,15 +76,15 @@ struct EmotionCentroids
 /// @brief Unified centroids bundle for operations.
 ///
 /// Contains affect centroids and the fixed-order emotion centroids used by
-/// Algorithm 4 in operations::UpdateSensitivity.
+/// Algorithm 4 in operations::UpdateSensitivity across all modalities.
 struct Centroids
 {
   AffectCentroids affect;
-  std::vector<Eigen::VectorXf> emotion_centroids;       ///< 6-emotion fixed order
-  std::vector<Eigen::VectorXf> audio_emotion_centroids; ///< 7-emotion for audio
+  std::vector<Eigen::VectorXf> emotion_centroids; ///< 6-emotion fixed order
 };
 
-/// @brief Load baked centroid vectors compiled into the library.
+/// @brief Load baked unified EmbeddingGemma-2 centroid vectors at the default
+/// 512-d MRL dimensionality.
 ///
 /// The returned centroids contain:
 /// - Affect centroids (8 vectors)
@@ -93,14 +93,9 @@ struct Centroids
 /// @return Centroid vectors copied into owning Eigen containers.
 Centroids GetEmbeddedCentroids ();
 
-/// @brief Load baked centroid vectors matched to the active encoder backend and
-/// embedding dimensionality.
-///
-/// For `EmbeddingGemma-2`, slices the unified 768-d multimodal centroid set to
-/// @p dim (e.g. 128, 256, 512, 768) and L2-normalizes each vector (with no
-/// split audio-only emotion centroids). For AIST and other backends, returns
-/// the 256-d AIST centroid set from @ref GetEmbeddedCentroids.
-Centroids GetEmbeddedCentroidsForDim (std::string_view backend_name, int dim);
+/// @brief Load baked unified EmbeddingGemma-2 centroid vectors sliced and
+/// L2-normalized to @p dim (e.g. 128, 256, 512, 768; defaults to 512 when <= 0).
+Centroids GetEmbeddedCentroidsForDim (int dim);
 
 } // namespace cortext::data
 

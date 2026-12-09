@@ -7,7 +7,7 @@ include(FetchContent)
 block(SCOPE_FOR VARIABLES)
   set(BUILD_TESTING OFF)
   set(CATCH_BUILD_TESTING OFF)
-  
+
   FetchContent_Declare(
     Catch2
     GIT_REPOSITORY https://github.com/catchorg/Catch2.git
@@ -25,7 +25,6 @@ add_executable(cortext_tests
   data.test.cpp
   operations_centroids.test.cpp
   store.test.cpp
-  cross_modal_index.test.cpp
   member_vector_index.test.cpp
   store_extensions.test.cpp
   object_store.test.cpp
@@ -52,15 +51,12 @@ add_executable(cortext_tests
   operations_interrupt_gate.test.cpp
   operations_working_memory.test.cpp
   operations_embedding_prediction_error.test.cpp
-
   operations_graph_retrieval.test.cpp
   operations_reference_time.test.cpp
-  memory_text_index.test.cpp
   standing_memory.test.cpp
   modality_agnostic.test.cpp
-
   operations_consolidation.test.cpp
-	  operations_write_gate.test.cpp
+  operations_write_gate.test.cpp
   operations_memory_storage.test.cpp
   operations_detect_memory_usage.test.cpp
   operations_streaming_pacing.test.cpp
@@ -68,39 +64,22 @@ add_executable(cortext_tests
   operations_pipeline_tail.test.cpp
   migration_core.test.cpp
   schema_baseline.test.cpp
-  cortext.test.cpp
   signal_processor.test.cpp
   signal_filter.test.cpp
   operations_adherence_fixes.test.cpp
-  # memory_feedback_insert.test.cpp removed - v1 table no longer exists
   state_persistence.test.cpp
   implicit_feedback.test.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/telemetry_noop_by_default.test.cpp
   formula_validation.test.cpp
   regression_behavior.test.cpp
-  aist_gguf_encoder.test.cpp
   embeddinggemma2_encoder.test.cpp
 )
 
-# Asset- and submodule-dependent tests are gated at configure time: a test
-# is either compiled in (and must pass) or absent. No runtime skips.
-
-# AIST encoder integration needs the model under models/ and the default
-# tri-modal build contract.
-if((CORTEXT_FETCH_AIST_MODEL OR EXISTS ${CMAKE_SOURCE_DIR}/models/AIST-87M-GGUF)
-   AND CORTEXT_ENABLE_AUDIO
-   AND CORTEXT_ENABLE_IMAGE)
-  target_sources(cortext_tests PRIVATE
-    aist_gguf_encoder_integration.test.cpp
-    aist_late_interaction.test.cpp
-    aist_tokenizer_locale.test.cpp
-  )
-  target_compile_definitions(cortext_tests PRIVATE CORTEXT_TESTS_HAVE_AIST_MODEL=1
-                             CORTEXT_TEST_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
-endif()
-
 target_link_libraries(cortext_tests PRIVATE cortext Catch2::Catch2 nlohmann_json::nlohmann_json)
-target_compile_definitions(cortext_tests PRIVATE CORTEXT_TESTING=1)
+target_compile_definitions(cortext_tests PRIVATE
+  CORTEXT_TESTING=1
+  CORTEXT_TEST_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
 
 include(Catch)
 

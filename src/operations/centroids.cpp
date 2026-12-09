@@ -23,16 +23,16 @@ InitializeEmbeddedCentroids::Execute (OperationContext &context, Transaction &tx
     }
   const auto *encoder = context.GetConfig ().encoder;
   const std::string_view backend
-      = encoder ? encoder->BackendName () : std::string_view ("AIST-87M-GGUF");
+      = encoder ? encoder->BackendName () : std::string_view ("EmbeddingGemma-2");
   const int dim = encoder ? encoder->EmbeddingDim ()
                           : static_cast<int> (context.GetSignal ().embedding.size ());
-  p_ctx.centroids = cortext::data::GetEmbeddedCentroidsForDim (
-      backend, dim > 0 ? dim : 256);
+  const int resolved_dim = dim > 0 ? dim : 512;
+  p_ctx.centroids = cortext::data::GetEmbeddedCentroidsForDim (resolved_dim);
 
   telemetry::LogDebug("cortext.initialize_embedded_centroids", {
     telemetry::Attribute::Bool("has_centroids", p_ctx.centroids.has_value()),
     telemetry::Attribute::String("backend", std::string (backend)),
-    telemetry::Attribute::Int64("dim", static_cast<int64_t>(dim > 0 ? dim : 256)),
+    telemetry::Attribute::Int64("dim", static_cast<int64_t>(resolved_dim)),
     telemetry::Attribute::Int64("centroid_count", p_ctx.centroids.has_value() ? static_cast<int64_t>(p_ctx.centroids->emotion_centroids.size()) : 0)
   });
 }
