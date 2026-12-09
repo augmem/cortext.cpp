@@ -46,7 +46,7 @@ const path = require("node:path");
 
 const packageRoot = process.env.CORTEXT_BENCH_PACKAGE_ROOT;
 const dbPath = process.env.CORTEXT_BENCH_DB_PATH;
-const modelPath = process.env.CORTEXT_AIST_MODEL_PATH;
+const modelPath = process.env.CORTEXT_GEMMA2_MODEL_PATH;
 if (!packageRoot || !dbPath || !modelPath) {
   throw new Error("benchmark worker is missing package, database, or model path");
 }
@@ -277,12 +277,12 @@ def verified_tree_patch_sha256(source_root: Path, base: str, tree: str) -> str:
 
 
 def resolve_model_path() -> Path:
-    configured = os.environ.get("CORTEXT_AIST_MODEL_PATH")
+    configured = os.environ.get("CORTEXT_GEMMA2_MODEL_PATH")
     if configured:
         path = Path(configured).expanduser().resolve()
         if path.is_file():
             return path
-        raise RuntimeError(f"CORTEXT_AIST_MODEL_PATH is not a file: {path}")
+        raise RuntimeError(f"CORTEXT_GEMMA2_MODEL_PATH is not a file: {path}")
 
     cache = (
         Path.home()
@@ -291,12 +291,12 @@ def resolve_model_path() -> Path:
         / "augmem"
         / "cortext"
         / "models"
-        / "AIST-87M-GGUF"
-        / "AIST-87M_q8_0.gguf"
+        / "embeddinggemma-2-GGUF"
+        / "embeddinggemma-2-Q8_0.gguf"
     )
     if cache.is_file():
         return cache
-    raise RuntimeError("set CORTEXT_AIST_MODEL_PATH to the verified benchmark model")
+    raise RuntimeError("set CORTEXT_GEMMA2_MODEL_PATH to the verified benchmark model")
 
 
 def resolve_addon(package_root: Path, addon: str | None) -> Path:
@@ -445,7 +445,7 @@ def run_sample(
                 "CORTEXT_BENCH_PACKAGE_ROOT": str(package_root),
                 "CORTEXT_BENCH_DB_PATH": str(db_path),
                 "CORTEXT_NODE_ADDON_PATH": str(addon),
-                "CORTEXT_AIST_MODEL_PATH": str(model),
+                "CORTEXT_GEMMA2_MODEL_PATH": str(model),
             }
         )
         result = subprocess.run(

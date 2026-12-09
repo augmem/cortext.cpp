@@ -1,56 +1,16 @@
 {
-  "dataset": "RAVDESS",
-  "embedding_dim": 256,
-  "encoder": "AIST/ES-AIST via cortext_aist_audio_embedder",
-  "generated_by": "tools/centroid_vectors/build_aist_sliced_centroids.py",
-  "labels": {
-    "anger": {
-      "file": "anger_256.npy",
-      "source_count": 192
-    },
-    "fear": {
-      "file": "fear_256.npy",
-      "source_count": 192
-    },
-    "joy": {
-      "file": "joy_256.npy",
-      "source_count": 192
-    },
-    "love": {
-      "file": "love_256.npy",
-      "source_count": 0
-    },
-    "neutral": {
-      "file": "neutral_256.npy",
-      "source_count": 96
-    },
-    "sadness": {
-      "file": "sadness_256.npy",
-      "source_count": 192
-    },
-    "surprise": {
-      "file": "surprise_256.npy",
-      "source_count": 192
-    }
-  },
-  "model_assets_meta": {
-    "bytes": 275931120,
-    "exists": true,
-    "files": 12,
-    "path": "models/AIST-87M-GGUF",
-    "sha256": "ff9493cfd78527c4cb352eb664889c716b139117f25c2264a3bff41d075a7945"
-  },
-  "slice": [
-    0,
-    256
+  "status": "superseded_by_unified_multimodal_centroids",
+  "embedding_dim": 768,
+  "mrl_dims": [
+    768,
+    512,
+    256,
+    128
   ],
-  "source": "data/ravdess",
-  "source_meta": {
-    "bytes": 590349330,
-    "exists": true,
-    "files": 1440,
-    "path": "data/ravdess",
-    "sha256": "9a33114a3cdc2ae77bfd35d748bf8e793315f4468b784d7d148f85ad8e869a8e"
-  },
-  "timestamp": "2026-06-26T03:45:22Z"
+  "encoder": "EmbeddingGemma-2 (ggml-org/embeddinggemma-2-GGUF)",
+  "generated_by": "tools/centroid_vectors/build_gemma2_centroids.py",
+  "baked_output": "src/data/gemma2_centroid_vectors.cpp",
+  "model_manifest": "models/manifest.json",
+  "model_path": "models/embeddinggemma-2-GGUF/embeddinggemma-2-Q8_0.gguf",
+  "note": "EmbeddingGemma-2 maps text, images, and audio into one unified 768-d MRL space; split audio-only emotion centroids are no longer used."
 }

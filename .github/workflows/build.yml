@@ -6,9 +6,12 @@ on:
   pull_request:
     branches: [ main ]
 
+permissions:
+  contents: read
+
 jobs:
   ubuntu-native:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     steps:
       - uses: actions/checkout@v4
@@ -51,7 +54,7 @@ jobs:
         run: ./build/tests/cortext_tests '~[gemma2]' --reporter compact
 
   arch-native:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     steps:
       - uses: actions/checkout@v4
@@ -70,7 +73,7 @@ jobs:
           '
 
   ubuntu-sanitizers:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     steps:
       - uses: actions/checkout@v4
@@ -98,7 +101,7 @@ jobs:
         run: ./build-sanitizers/tests/cortext_tests '~[gemma2]' --reporter compact
 
   ubuntu-gemma2-integration:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     steps:
       - uses: actions/checkout@v4
@@ -137,23 +140,45 @@ jobs:
           ./build-gemma2/tests/cortext_tests '[gemma2][integration]' --reporter compact
 
   model-manifest-check:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Validate tracked models/manifest.json and shard roundtrip
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Byte-compile Python scripts
+        run: |
+          python3 -m py_compile \
+            scripts/download_model.py \
+            scripts/shard_model.py \
+            scripts/build_release_assets.py \
+            tools/centroid_vectors/build_gemma2_centroids.py \
+            tools/centroid_vectors/build_gemma2_standing_prototypes.py \
+            tests/python/test_model_scripts.py
+
+      - name: Run Python script unit tests
+        run: python3 -m unittest discover -s tests/python -v
+
+      - name: Validate tracked models/manifest.json, SSOT drift, and deterministic shard roundtrip
         run: |
           python3 - <<'PY'
           import hashlib
           import json
-          import os
           import subprocess
           import sys
           import tempfile
           from pathlib import Path
 
-          manifest = json.loads(Path("models/manifest.json").read_text(encoding="utf-8"))
+          sys.path.insert(0, str(Path("scripts").resolve()))
+          import download_model
+          import shard_model
+
+          manifest_path = Path("models/manifest.json")
+          manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
           assert manifest["schema"] == "augmem.cortext.models.v2", manifest["schema"]
           assert manifest["model_family"] == "embeddinggemma-2", manifest["model_family"]
           assert manifest["source_repo"] == "ggml-org/embeddinggemma-2-GGUF", manifest["source_repo"]
@@ -177,7 +202,19 @@ jobs:
           assert len(mmproj["chunks"]) == 12
           assert sum(c["size"] for c in mmproj["chunks"]) == mmproj["size"]
 
-          # Synthetic roundtrip verification of scripts/shard_model.py without downloading 825 MB.
+          # Verify zero drift between models/manifest.json and download_model.py / shard_model.py.
+          dl_manifest = download_model.load_manifest(manifest_path)
+          sh_manifest = shard_model.load_manifest(manifest_path)
+          assert dl_manifest.source_repo == manifest["source_repo"]
+          assert sh_manifest.source_repo == manifest["source_repo"]
+          assert [(a.rel_filename, a.size, a.sha256) for a in dl_manifest.assets] == [
+              (a["filename"], a["size"], a["sha256"]) for a in manifest["assets"]
+          ]
+          assert [(a.rel_filename, a.size, a.sha256) for a in sh_manifest.assets] == [
+              (a["filename"], a["size"], a["sha256"]) for a in manifest["assets"]
+          ]
+
+          # Deterministic synthetic roundtrip verification of scripts/shard_model.py.
           with tempfile.TemporaryDirectory(prefix="cortext-shard-check-") as tmp:
               tmp_path = Path(tmp)
               src = tmp_path / "src"
@@ -185,8 +222,8 @@ jobs:
               reassembled = tmp_path / "reassembled"
               src.mkdir()
 
-              payload_a = os.urandom(90_000)
-              payload_b = os.urandom(110_000)
+              payload_a = bytes((i * 31 + 7) % 256 for i in range(90_000))
+              payload_b = bytes((i * 37 + 13) % 256 for i in range(110_000))
               (src / "embeddinggemma-2-Q8_0.gguf").write_bytes(payload_a)
               (src / "mmproj-embeddinggemma-2-Q8_0.gguf").write_bytes(payload_b)
 

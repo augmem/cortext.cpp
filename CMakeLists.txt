@@ -42,7 +42,9 @@ option(CORTEXT_ENABLE_IMAGE "Build Cortext image ingestion and embedding support
 option(CORTEXT_ALLOW_UNSUPPORTED_TEXT_ONLY_BUILD
        "Allow unsupported builds with Cortext audio or image support disabled" OFF)
 set(CORTEXT_LLAMA_CPP_PREFIX "" CACHE PATH
-    "Optional prefix for prebuilt llama.cpp >= v1.1.0 (libllama + libmtmd + ggml); probes standard prefixes and falls back to FetchContent v1.1.0 when unset")
+    "Optional prefix for prebuilt llama.cpp >= v1.1.0 (libllama + libmtmd + ggml); uses pinned FetchContent v1.1.0 when unset")
+option(CORTEXT_USE_SYSTEM_LLAMA_CPP
+       "Opt-in probe of standard system prefixes for prebuilt llama.cpp >= v1.1.0 when CORTEXT_LLAMA_CPP_PREFIX is unset" OFF)
 option(CORTEXT_DISABLE_OPENTELEMETRY "Disable OpenTelemetry integration" OFF)
 option(CORTEXT_OPENTELEMETRY_EXPORTERS
        "Build optional OpenTelemetry exporter dependencies" OFF)
@@ -50,8 +52,6 @@ option(CORTEXT_EXPERIMENT_HOOKS
        "Enable experimental environment-variable ablation hooks" OFF)
 set(CORTEXT_WASM_PRELOAD_MODEL_ASSETS_DIR "" CACHE PATH
     "Optional model asset root to embed into the browser WASM bundle at /models")
-set(CORTEXT_MODEL_ASSETS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/models" CACHE PATH
-    "Directory where Cortext build-time model assets are stored")
 
 if(DEFINED CORTEXT_DISABLE_AUDIO AND CORTEXT_DISABLE_AUDIO)
   set(CORTEXT_ENABLE_AUDIO OFF CACHE BOOL
@@ -433,7 +433,7 @@ if(NOT EMSCRIPTEN)
         "to fetch and build llama.cpp v1.1.0 automatically via FetchContent.")
     endif()
     set(_cortext_llama_matched_prefix "${CORTEXT_LLAMA_CPP_PREFIX}")
-  else()
+  elseif(CORTEXT_USE_SYSTEM_LLAMA_CPP)
     set(_cortext_standard_llama_prefixes
       /opt/homebrew/opt/llama.cpp
       /usr/local/opt/llama.cpp
@@ -469,8 +469,12 @@ if(NOT EMSCRIPTEN)
 
   if(_cortext_llama_prebuilt_ok)
     get_filename_component(_cortext_llama_lib_dir "${_cortext_llama_lib}" DIRECTORY)
+    set(_cortext_ggml_cmake_paths "${_cortext_llama_matched_prefix}")
+    if(CORTEXT_USE_SYSTEM_LLAMA_CPP AND NOT CORTEXT_LLAMA_CPP_PREFIX)
+      list(APPEND _cortext_ggml_cmake_paths /opt/homebrew/opt/ggml /usr/local/opt/ggml)
+    endif()
     find_package(ggml CONFIG QUIET
-      PATHS "${_cortext_llama_matched_prefix}" /opt/homebrew/opt/ggml /usr/local/opt/ggml
+      PATHS ${_cortext_ggml_cmake_paths}
       PATH_SUFFIXES lib/cmake/ggml lib64/cmake/ggml
       NO_DEFAULT_PATH
     )
@@ -567,8 +571,8 @@ if(NOT EMSCRIPTEN)
     FetchContent_Declare(
       llama_cpp
       GIT_REPOSITORY https://github.com/ggml-org/llama.cpp.git
-      GIT_TAG v1.1.0
-      GIT_SHALLOW TRUE
+      # ggml-org/llama.cpp v1.1.0
+      GIT_TAG 171527522610996f5f0acf12334e185156ca8f44
     )
     FetchContent_MakeAvailable(llama_cpp)
 

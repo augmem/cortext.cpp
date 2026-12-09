@@ -23,7 +23,8 @@ Layout written under `--output` (default `dist/release-assets`):
     embeddinggemma-2-GGUF/chunks/embeddinggemma-2-Q8_0.gguf.part-*
     embeddinggemma-2-GGUF/chunks/mmproj-embeddinggemma-2-Q8_0.gguf.part-*
 
-Also writes a versioned tarball + checksum next to the tree (unless `--skip-tarball`):
+Also writes a reproducible versioned tarball + checksum next to the tree
+(unless `--skip-tarball`):
 
   dist/cortext-assets-<version>.tar.gz
   dist/cortext-assets-<version>.tar.gz.sha256
@@ -40,6 +41,7 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import json
 import os
@@ -49,20 +51,26 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_OUTPUT = REPO_ROOT / "dist" / "release-assets"
 DEFAULT_BUILD_ROOT = REPO_ROOT / "build" / "release-assets" / "cmake"
 DEFAULT_CHUNK_SIZE = 48 * 1024 * 1024  # 48 MiB
+MAX_MANIFEST_BYTES = 4 * 1024 * 1024
 SCHEMA_NATIVE = "augmem.cortext.native.v2"
 SCHEMA_RELEASE = "augmem.cortext.release_assets.v2"
 BUILD_SYSTEM = "cmake"
+VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$")
 
 
 @dataclass(frozen=True, slots=True)
 class PlatformSpec:
+    """Platform packaging specification for a Cortext shared library."""
+
     package_tag: str
     artifact_name: str
     search_names: tuple[str, ...]
@@ -91,29 +99,104 @@ PLATFORMS: dict[str, PlatformSpec] = {
 
 
 def run(cmd: list[str], *, cwd: Path = REPO_ROOT) -> None:
-    print("+ " + " ".join(cmd), flush=True)
+    """Run a subprocess command, logging the command line to stderr."""
+    print("+ " + " ".join(cmd), file=sys.stderr, flush=True)
     subprocess.run(cmd, cwd=cwd, check=True)
 
 
 def digest_file(path: Path) -> str:
-    h = hashlib.sha256()
+    """Return the lowercase SHA-256 hex digest of `path`."""
+    hasher = hashlib.sha256()
     with path.open("rb") as handle:
         for block in iter(lambda: handle.read(1024 * 1024), b""):
-            h.update(block)
-    return h.hexdigest()
+            hasher.update(block)
+    return hasher.hexdigest()
+
+
+def read_json_bounded(path: Path) -> dict[str, Any]:
+    """Read and parse a JSON object from `path` with a 4 MiB size cap."""
+    resolved = path.expanduser().resolve()
+    if not resolved.is_file():
+        raise FileNotFoundError(f"JSON file not found: {resolved}")
+    with resolved.open("rb") as handle:
+        raw_bytes = handle.read(MAX_MANIFEST_BYTES + 1)
+    if len(raw_bytes) > MAX_MANIFEST_BYTES:
+        raise ValueError(
+            f"JSON file exceeds maximum size of {MAX_MANIFEST_BYTES} bytes: {resolved}"
+        )
+    try:
+        payload = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"failed to parse JSON file {resolved}: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise ValueError(f"JSON root must be an object: {resolved}")
+    return payload
+
+
+def write_text_atomic(*, path: Path, text: str) -> None:
+    """Atomically write UTF-8 `text` to `path` via a secure temporary file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    replaced = False
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(text)
+        os.replace(tmp_path, path)
+        replaced = True
+    finally:
+        if not replaced and tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError as exc:
+                print(
+                    f"warning: failed to remove temp file {tmp_path}: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+
+def validate_version(raw: str) -> str:
+    """Strip an optional leading `v` and strictly validate semver-like syntax."""
+    if not isinstance(raw, str) or not raw:
+        raise ValueError(f"invalid version string: {raw!r}")
+    version = raw[1:] if raw.startswith("v") else raw
+    if "/" in version or "\\" in version or ".." in version or not VERSION_RE.fullmatch(version):
+        raise ValueError(
+            f"invalid version string {raw!r}; expected semver matching {VERSION_RE.pattern}"
+        )
+    return version
+
+
+def resolve_default_tarball_path(*, version: str, dist_dir: Path | None = None) -> Path:
+    """Resolve `dist/cortext-assets-<version>.tar.gz` and assert containment inside `dist/`."""
+    validated = validate_version(version)
+    dist_root = (dist_dir if dist_dir is not None else (REPO_ROOT / "dist")).resolve()
+    tarball = (dist_root / f"cortext-assets-{validated}.tar.gz").resolve()
+    if tarball == dist_root or not tarball.is_relative_to(dist_root):
+        raise ValueError(f"unsafe default tarball path outside {dist_root}: {tarball}")
+    return tarball
 
 
 def detect_version(explicit: str | None) -> str:
-    if explicit:
-        return explicit.lstrip("v")
+    """Resolve and validate the version from CLI override, CMakeLists.txt, or git tags."""
+    if explicit is not None:
+        return validate_version(explicit)
     cmake = REPO_ROOT / "CMakeLists.txt"
     if cmake.is_file():
         text = cmake.read_text(encoding="utf-8")
-        m = re.search(
+        match = re.search(
             r"project\s*\(\s*cortext[^)]*VERSION\s+([0-9.]+)", text, re.I | re.S
         )
-        if m:
-            return m.group(1)
+        if match:
+            return validate_version(match.group(1))
     try:
         out = subprocess.check_output(
             ["git", "describe", "--tags", "--abbrev=0"],
@@ -122,13 +205,14 @@ def detect_version(explicit: str | None) -> str:
             stderr=subprocess.DEVNULL,
         ).strip()
         if out:
-            return out.lstrip("v")
+            return validate_version(out)
     except (subprocess.CalledProcessError, FileNotFoundError):
         pass
     return "0.0.0-dev"
 
 
 def detect_host_tag() -> str:
+    """Detect the canonical `<os>-<arch>` package tag for the current host."""
     sys_name = platform.system().lower()
     machine = platform.machine().lower()
 
@@ -137,7 +221,7 @@ def detect_host_tag() -> str:
     elif machine in ("arm64", "aarch64"):
         arch = "aarch64"
     else:
-        raise SystemExit(f"unsupported host CPU architecture: {machine!r}")
+        raise RuntimeError(f"unsupported host CPU architecture: {machine!r}")
 
     if sys_name == "darwin":
         os_tag = "macos"
@@ -146,15 +230,21 @@ def detect_host_tag() -> str:
     elif sys_name == "windows":
         os_tag = "windows"
     else:
-        raise SystemExit(f"unsupported host operating system: {sys_name!r}")
+        raise RuntimeError(f"unsupported host operating system: {sys_name!r}")
 
     tag = f"{os_tag}-{arch}"
     if tag not in PLATFORMS:
-        raise SystemExit(f"unsupported host platform tag: {tag!r}")
+        raise RuntimeError(f"unsupported host platform tag: {tag!r}")
     return tag
 
 
-def find_built_shared_library(build_dir: Path, spec: PlatformSpec, build_type: str) -> Path:
+def find_built_shared_library(
+    *,
+    build_dir: Path,
+    spec: PlatformSpec,
+    build_type: str,
+) -> Path:
+    """Locate the built Cortext shared library inside a CMake build directory."""
     candidates: list[Path] = []
     search_dirs = [
         build_dir,
@@ -183,11 +273,12 @@ def build_host_native(
     build_type: str,
     llama_cpp_prefix: Path | None,
 ) -> tuple[str, Path]:
+    """Configure and build the current host's Cortext shared library via CMake."""
     tag = detect_host_tag()
     spec = PLATFORMS[tag]
     cmake_bin = shutil.which("cmake")
     if not cmake_bin:
-        raise SystemExit("cmake not found in PATH")
+        raise RuntimeError("cmake not found in PATH")
 
     target_build_dir = build_dir.expanduser().resolve() / tag
     target_build_dir.mkdir(parents=True, exist_ok=True)
@@ -222,32 +313,38 @@ def build_host_native(
     ]
     run(build_cmd)
 
-    artifact = find_built_shared_library(target_build_dir, spec, build_type)
+    artifact = find_built_shared_library(
+        build_dir=target_build_dir,
+        spec=spec,
+        build_type=build_type,
+    )
     return tag, artifact
 
 
 def parse_import_spec(raw: str) -> tuple[str, Path]:
+    """Parse and validate a `--import-native TAG=PATH` CLI argument."""
     if "=" not in raw:
-        raise SystemExit(
+        raise ValueError(
             f"invalid --import-native value {raw!r}; expected <platform-tag>=<path>"
         )
     tag, path_str = raw.split("=", 1)
     tag = tag.strip()
     if tag not in PLATFORMS:
         supported = ", ".join(sorted(PLATFORMS))
-        raise SystemExit(f"unknown platform tag {tag!r}; supported: {supported}")
+        raise ValueError(f"unknown platform tag {tag!r}; supported: {supported}")
     src = Path(path_str).expanduser().resolve()
     if not src.is_file():
-        raise SystemExit(f"imported native binary does not exist: {src}")
+        raise FileNotFoundError(f"imported native binary does not exist: {src}")
     return tag, src
 
 
 def install_natives(
+    *,
     output: Path,
     native_map: dict[str, Path],
-    *,
     build_type: str,
 ) -> dict[str, object]:
+    """Stage platform shared libraries under `output/native` and emit `native/manifest.json`."""
     native_root = output / "native"
     if native_root.exists():
         shutil.rmtree(native_root)
@@ -265,6 +362,7 @@ def install_natives(
         sha = digest_file(dest)
         print(
             f"native {tag}: {dest} ({size / (1024 * 1024):.2f} MiB) {sha}",
+            file=sys.stderr,
             flush=True,
         )
         manifest_entries.append(
@@ -276,27 +374,29 @@ def install_natives(
             }
         )
 
-    manifest = {
+    manifest: dict[str, object] = {
         "schema": SCHEMA_NATIVE,
         "build_system": BUILD_SYSTEM,
         "build_type": build_type,
         "targets": manifest_entries,
     }
-    (native_root / "manifest.json").write_text(
-        json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+    write_text_atomic(
+        path=native_root / "manifest.json",
+        text=json.dumps(manifest, indent=2) + "\n",
     )
     return manifest
 
 
 def shard_models(
-    output: Path,
     *,
+    output: Path,
     version: str,
     chunk_size: int,
     model_dir: Path | None,
 ) -> None:
+    """Invoke `scripts/shard_model.py` to populate `output/models`."""
     if chunk_size <= 0:
-        raise SystemExit(f"--chunk-size must be a positive integer (got {chunk_size})")
+        raise ValueError(f"--chunk-size must be a positive integer (got {chunk_size})")
     models_root = output / "models"
     if models_root.exists():
         shutil.rmtree(models_root)
@@ -315,16 +415,17 @@ def shard_models(
     run(cmd)
 
 
-def write_top_manifest(output: Path, version: str) -> None:
+def write_top_manifest(*, output: Path, version: str) -> None:
+    """Combine `native/manifest.json` and `models/manifest.json` into top-level `manifest.json`."""
     native_manifest_path = output / "native" / "manifest.json"
     models_manifest_path = output / "models" / "manifest.json"
     if not native_manifest_path.is_file():
-        raise SystemExit(f"missing native manifest: {native_manifest_path}")
+        raise FileNotFoundError(f"missing native manifest: {native_manifest_path}")
     if not models_manifest_path.is_file():
-        raise SystemExit(f"missing models manifest: {models_manifest_path}")
+        raise FileNotFoundError(f"missing models manifest: {models_manifest_path}")
 
-    native_manifest = json.loads(native_manifest_path.read_text(encoding="utf-8"))
-    models_manifest = json.loads(models_manifest_path.read_text(encoding="utf-8"))
+    native_manifest = read_json_bounded(native_manifest_path)
+    models_manifest = read_json_bounded(models_manifest_path)
     payload = {
         "schema": SCHEMA_RELEASE,
         "cortext_version": version,
@@ -336,40 +437,96 @@ def write_top_manifest(output: Path, version: str) -> None:
         "native": native_manifest,
         "models": models_manifest,
     }
-    (output / "manifest.json").write_text(
-        json.dumps(payload, indent=2) + "\n", encoding="utf-8"
+    write_text_atomic(
+        path=output / "manifest.json",
+        text=json.dumps(payload, indent=2) + "\n",
     )
 
 
-def write_tarball(output: Path, tarball: Path) -> None:
-    tarball = tarball.expanduser().resolve()
-    tarball.parent.mkdir(parents=True, exist_ok=True)
-    tmp = tarball.parent / f".{tarball.name}.tmp.{os.getpid()}"
-    skip_paths = {tarball, Path(str(tarball) + ".sha256"), tmp}
+def _normalize_tarinfo(info: tarfile.TarInfo) -> tarfile.TarInfo:
+    """Normalize archive entry metadata so tarball output is byte-reproducible."""
+    info.mtime = 0
+    info.uid = 0
+    info.gid = 0
+    info.uname = ""
+    info.gname = ""
+    return info
+
+
+def write_tarball(*, output: Path, tarball: Path) -> None:
+    """Create a reproducible, symlink-free `.tar.gz` archive of `output` at `tarball`."""
+    output_root = output.expanduser().resolve()
+    tarball_path = tarball.expanduser().resolve()
+    tarball_path.parent.mkdir(parents=True, exist_ok=True)
+
+    tmp_path: Path | None = None
+    replaced = False
     try:
-        # Q8_0 weights are high-entropy; compresslevel=1 keeps tarball creation
-        # fast in CI while still compressing native libraries and JSON manifests.
-        with tarfile.open(tmp, "w:gz", compresslevel=1) as tar:
-            for path in sorted(output.rglob("*")):
-                if not path.is_file():
-                    continue
-                if path.resolve() in skip_paths:
-                    continue
-                tar.add(path, arcname=path.relative_to(output).as_posix())
-        os.replace(tmp, tarball)
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=tarball_path.parent,
+            prefix=f".{tarball_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as raw_handle:
+            tmp_path = Path(raw_handle.name)
+            skip_paths = {tarball_path, Path(f"{tarball_path}.sha256"), tmp_path}
+            # Q8_0 weights are high-entropy; compresslevel=1 keeps tarball creation
+            # fast in CI while still compressing native libraries and JSON manifests.
+            # Fixed filename="" and mtime=0 make gzip headers deterministic.
+            with gzip.GzipFile(
+                filename="",
+                mode="wb",
+                fileobj=raw_handle,
+                compresslevel=1,
+                mtime=0,
+            ) as gz_handle:
+                with tarfile.open(fileobj=gz_handle, mode="w") as tar:
+                    for path in sorted(output_root.rglob("*")):
+                        if path.is_symlink():
+                            raise ValueError(
+                                f"refusing to include symlink in release tarball: {path}"
+                            )
+                        if path.is_dir():
+                            continue
+                        if not path.is_file():
+                            continue
+                        resolved = path.resolve()
+                        if not resolved.is_relative_to(output_root):
+                            raise ValueError(
+                                f"refusing to include path outside output tree: {path}"
+                            )
+                        if resolved in skip_paths:
+                            continue
+                        tar.add(
+                            path,
+                            arcname=path.relative_to(output_root).as_posix(),
+                            recursive=False,
+                            filter=_normalize_tarinfo,
+                        )
+        if tmp_path is None:
+            raise RuntimeError("internal error: tarball temp file was not created")
+        os.replace(tmp_path, tarball_path)
+        replaced = True
     finally:
-        if tmp.exists():
+        if not replaced and tmp_path is not None:
             try:
-                tmp.unlink()
-            except OSError:
-                pass
+                tmp_path.unlink(missing_ok=True)
+            except OSError as exc:
+                print(
+                    f"warning: failed to remove temp tarball {tmp_path}: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
     print(
-        f"wrote {tarball} ({tarball.stat().st_size / (1024 * 1024):.2f} MiB)",
+        f"wrote {tarball_path} ({tarball_path.stat().st_size / (1024 * 1024):.2f} MiB)",
+        file=sys.stderr,
         flush=True,
     )
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse CLI arguments for release asset packaging."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--output",
@@ -452,64 +609,82 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint for building and packaging Cortext release assets."""
     args = parse_args(argv)
-    version = detect_version(args.version)
-    output = args.output.expanduser().resolve()
-    output.mkdir(parents=True, exist_ok=True)
-    print(f"version={version}", flush=True)
-    print(f"output={output}", flush=True)
+    try:
+        version = detect_version(args.version)
+        output = args.output.expanduser().resolve()
+        output.mkdir(parents=True, exist_ok=True)
+        print(f"version={version}", file=sys.stderr, flush=True)
+        print(f"output={output}", file=sys.stderr, flush=True)
 
-    if args.chunk_size <= 0:
-        raise SystemExit(f"--chunk-size must be a positive integer (got {args.chunk_size})")
-
-    if not args.skip_natives:
-        native_map: dict[str, Path] = {}
-        for spec_str in args.import_native:
-            tag, path = parse_import_spec(spec_str)
-            if tag in native_map:
-                raise SystemExit(f"duplicate --import-native entry for tag {tag!r}")
-            native_map[tag] = path
-
-        should_build_host = args.build_host or not native_map
-        if should_build_host:
-            host_tag, host_artifact = build_host_native(
-                build_dir=args.build_dir,
-                build_type=args.build_type,
-                llama_cpp_prefix=args.llama_cpp_prefix,
+        if args.chunk_size <= 0:
+            raise ValueError(
+                f"--chunk-size must be a positive integer (got {args.chunk_size})"
             )
-            native_map[host_tag] = host_artifact
 
-        if not native_map:
-            raise SystemExit("no native libraries built or imported")
+        if not args.skip_natives:
+            native_map: dict[str, Path] = {}
+            for spec_str in args.import_native:
+                tag, path = parse_import_spec(spec_str)
+                if tag in native_map:
+                    raise ValueError(f"duplicate --import-native entry for tag {tag!r}")
+                native_map[tag] = path
 
-        install_natives(output, native_map, build_type=args.build_type)
-    elif not (output / "native" / "manifest.json").is_file():
-        raise SystemExit("--skip-natives requires an existing native tree under --output")
+            should_build_host = args.build_host or not native_map
+            if should_build_host:
+                host_tag, host_artifact = build_host_native(
+                    build_dir=args.build_dir,
+                    build_type=args.build_type,
+                    llama_cpp_prefix=args.llama_cpp_prefix,
+                )
+                native_map[host_tag] = host_artifact
 
-    if not args.skip_models:
-        shard_models(
-            output,
-            version=version,
-            chunk_size=args.chunk_size,
-            model_dir=args.model_dir,
-        )
-    elif not (output / "models" / "manifest.json").is_file():
-        raise SystemExit("--skip-models requires an existing models tree under --output")
+            if not native_map:
+                raise RuntimeError("no native libraries built or imported")
 
-    write_top_manifest(output, version)
+            install_natives(
+                output=output,
+                native_map=native_map,
+                build_type=args.build_type,
+            )
+        elif not (output / "native" / "manifest.json").is_file():
+            raise FileNotFoundError(
+                "--skip-natives requires an existing native tree under --output"
+            )
 
-    if not args.skip_tarball:
-        tarball = (
-            args.tarball.expanduser().resolve()
-            if args.tarball is not None
-            else (REPO_ROOT / "dist" / f"cortext-assets-{version}.tar.gz")
-        )
-        write_tarball(output, tarball)
-        sums = Path(str(tarball) + ".sha256")
-        sums.write_text(f"{digest_file(tarball)}  {tarball.name}\n", encoding="utf-8")
-        print(f"wrote {sums}", flush=True)
+        if not args.skip_models:
+            shard_models(
+                output=output,
+                version=version,
+                chunk_size=args.chunk_size,
+                model_dir=args.model_dir,
+            )
+        elif not (output / "models" / "manifest.json").is_file():
+            raise FileNotFoundError(
+                "--skip-models requires an existing models tree under --output"
+            )
 
-    print("release assets ready", flush=True)
+        write_top_manifest(output=output, version=version)
+
+        if not args.skip_tarball:
+            tarball = (
+                args.tarball.expanduser().resolve()
+                if args.tarball is not None
+                else resolve_default_tarball_path(version=version)
+            )
+            write_tarball(output=output, tarball=tarball)
+            sums = Path(f"{tarball}.sha256")
+            write_text_atomic(
+                path=sums,
+                text=f"{digest_file(tarball)}  {tarball.name}\n",
+            )
+            print(f"wrote {sums}", file=sys.stderr, flush=True)
+
+        print("release assets ready", file=sys.stderr, flush=True)
+    except (ValueError, FileNotFoundError, RuntimeError, OSError, subprocess.CalledProcessError) as exc:
+        print(f"error: {exc}", file=sys.stderr, flush=True)
+        return 1
     return 0
 
 

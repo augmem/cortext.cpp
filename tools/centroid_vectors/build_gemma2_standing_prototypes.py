@@ -1,4 +1,10 @@
 #!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.10"
+# dependencies = [
+#   "numpy>=1.26,<3",
+# ]
+# ///
 """Build and calibrate 768-d EmbeddingGemma-2 standing-directive prototypes.
 
 Uses:
@@ -22,11 +28,39 @@ import math
 import os
 import random
 import subprocess
+import sys
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Tuple
 
 import numpy as np
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_MODEL_PATH = REPO_ROOT / "models" / "embeddinggemma-2-GGUF" / "embeddinggemma-2-Q8_0.gguf"
+DEFAULT_OUT_CPP = REPO_ROOT / "src" / "operations" / "gemma2_standing_prototypes.cpp"
+MAX_OASST_LINES = 200_000
+MAX_OASST_BYTES = 128 * 1024 * 1024
+
+
+@dataclass(frozen=True, slots=True)
+class TestRow:
+    """Held-out directive evaluation sample."""
+
+    text: str
+    label: int
+    lang: str
+
+
+@dataclass(frozen=True, slots=True)
+class PrototypeCandidateResult:
+    """Calibrated prototype pair and per-dimension thresholds."""
+
+    name: str
+    score: float
+    pos_proto: np.ndarray
+    neg_proto: np.ndarray
+    thresholds: dict[int, float]
+    dim_stats: dict[int, dict[str, float]]
 
 
 def l2_normalize(v: np.ndarray) -> np.ndarray:
@@ -47,7 +81,8 @@ def slice_norm_vec(v: np.ndarray, dim: int) -> np.ndarray:
     return l2_normalize(v[:dim].astype(np.float32))
 
 
-def embed_texts(embedder: Path, model_path: Path, texts: List[str]) -> np.ndarray:
+def embed_texts(*, embedder: Path, model_path: Path, texts: list[str]) -> np.ndarray:
+    """Invoke `cortext_text_embedder` to encode `texts` into 768-d vectors."""
     with tempfile.TemporaryDirectory(prefix="gemma2_standing_") as tmp:
         tmp_dir = Path(tmp)
         in_path = tmp_dir / "in.txt"
@@ -63,13 +98,17 @@ def embed_texts(embedder: Path, model_path: Path, texts: List[str]) -> np.ndarra
         env["CORTEXT_GEMMA2_MODEL_PATH"] = str(model_path)
         env["CORTEXT_EMBEDDING_DIM"] = "768"
         env["CORTEXT_GEMMA2_PROMPT_MODE"] = "doc"
-        subprocess.run(
+        result = subprocess.run(
             [str(embedder), f"--input={in_path}", f"--out={out_path}"],
             env=env,
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
         )
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"embedder exited with code {result.returncode}: {result.stderr.strip()}"
+            )
         rows = []
         with out_path.open("r", encoding="utf-8") as f:
             for line in f:
@@ -82,12 +121,18 @@ def embed_texts(embedder: Path, model_path: Path, texts: List[str]) -> np.ndarra
 
 
 def load_rows_splits(
-    rows_path: Path, max_train_pos: int, max_train_neg: int, max_test: int, seed: int
-) -> Tuple[List[str], List[str], List[dict]]:
+    rows_path: Path,
+    *,
+    max_train_pos: int,
+    max_train_neg: int,
+    max_test: int,
+    seed: int,
+) -> tuple[list[str], list[str], list[TestRow]]:
+    """Load language-balanced train splits and held-out test rows from `rows.jsonl`."""
     rng = random.Random(seed)
-    train_pos_by_lang: Dict[str, List[str]] = {}
-    train_neg_by_lang: Dict[str, List[str]] = {}
-    test_rows: List[dict] = []
+    train_pos_by_lang: dict[str, list[str]] = {}
+    train_neg_by_lang: dict[str, list[str]] = {}
+    test_rows: list[TestRow] = []
 
     with rows_path.open("r", encoding="utf-8") as f:
         for line in f:
@@ -95,7 +140,7 @@ def load_rows_splits(
                 continue
             row = json.loads(line)
             split = row.get("split")
-            lang = row.get("lang", "en")
+            lang = str(row.get("lang", "en"))
             label = int(row.get("label", 0))
             text = str(row.get("raw") or row.get("text") or "").strip()
             if not text:
@@ -106,12 +151,12 @@ def load_rows_splits(
                 else:
                     train_neg_by_lang.setdefault(lang, []).append(text)
             elif split == "test":
-                test_rows.append({"text": text, "label": label, "lang": lang})
+                test_rows.append(TestRow(text=text, label=label, lang=lang))
 
-    def balanced_sample(by_lang: Dict[str, List[str]], total: int) -> List[str]:
+    def balanced_sample(by_lang: dict[str, list[str]], total: int) -> list[str]:
         langs = sorted(by_lang.keys())
         per_lang = max(1, total // max(1, len(langs)))
-        out: List[str] = []
+        out: list[str] = []
         for lang in langs:
             pool = by_lang[lang]
             rng.shuffle(pool)
@@ -124,11 +169,28 @@ def load_rows_splits(
     return train_pos, train_neg, test_rows[:max_test]
 
 
-def load_oasst1_negatives(oasst_gz: Path, count: int, seed: int) -> List[str]:
+def load_oasst1_negatives(
+    oasst_gz: Path,
+    *,
+    count: int,
+    seed: int,
+    max_lines: int = MAX_OASST_LINES,
+    max_bytes: int = MAX_OASST_BYTES,
+) -> list[str]:
+    """Reservoir-sample non-directive OASST1 turns with bounded line and byte caps."""
+    if count <= 0:
+        return []
     rng = random.Random(seed + 17)
-    pool: List[str] = []
+    reservoir: list[str] = []
+    seen = 0
+    bytes_read = 0
     with gzip.open(oasst_gz, "rt", encoding="utf-8") as f:
-        for line in f:
+        for line_idx, line in enumerate(f):
+            if line_idx >= max_lines:
+                break
+            bytes_read += len(line.encode("utf-8"))
+            if bytes_read > max_bytes:
+                break
             if not line.strip():
                 continue
             row = json.loads(line)
@@ -139,8 +201,8 @@ def load_oasst1_negatives(oasst_gz: Path, count: int, seed: int) -> List[str]:
                 continue
             low = text.lower()
             if any(
-                m in low
-                for m in (
+                marker in low
+                for marker in (
                     "from now on",
                     "going forward",
                     "always reply",
@@ -151,14 +213,22 @@ def load_oasst1_negatives(oasst_gz: Path, count: int, seed: int) -> List[str]:
                 )
             ):
                 continue
-            pool.append(text)
-    rng.shuffle(pool)
-    return pool[:count]
+            seen += 1
+            if len(reservoir) < count:
+                reservoir.append(text)
+            else:
+                slot = rng.randrange(seen)
+                if slot < count:
+                    reservoir[slot] = text
+    return reservoir
 
 
-def load_chat_corpus_negatives(repo_root: Path, count: int, seed: int) -> List[str]:
+def load_chat_corpus_negatives(
+    repo_root: Path, *, count: int, seed: int
+) -> list[str]:
+    """Sample real conversational negatives from repo chat datasets."""
     rng = random.Random(seed + 29)
-    pool: List[str] = []
+    pool: list[str] = []
     for rel in ("data/topical_chat/train.jsonl", "data/personachat/train.jsonl"):
         p = repo_root / rel
         if not p.exists():
@@ -179,9 +249,10 @@ def load_chat_corpus_negatives(repo_root: Path, count: int, seed: int) -> List[s
     return pool[:count]
 
 
-def load_beam_gold(beam_path: Path) -> Tuple[List[str], List[str]]:
-    instr: List[str] = []
-    pref: List[str] = []
+def load_beam_gold(beam_path: Path) -> tuple[list[str], list[str]]:
+    """Load BEAM gold instruction-following and preference-following utterances."""
+    instr: list[str] = []
+    pref: list[str] = []
     with beam_path.open("r", encoding="utf-8") as f:
         for line in f:
             if not line.strip():
@@ -198,9 +269,10 @@ def load_beam_gold(beam_path: Path) -> Tuple[List[str], List[str]]:
     return instr, pref
 
 
-def load_stream_sample(texts_path: Path, count: int, seed: int) -> List[str]:
+def load_stream_sample(texts_path: Path, *, count: int, seed: int) -> list[str]:
+    """Reservoir-sample real replay stream utterances to calibrate the FP cap."""
     rng = random.Random(seed + 31)
-    reservoir: List[str] = []
+    reservoir: list[str] = []
     seen = 0
     with texts_path.open("r", encoding="utf-8") as f:
         for line in f:
@@ -224,7 +296,7 @@ def load_stream_sample(texts_path: Path, count: int, seed: int) -> List[str]:
 
 def fit_ridge_direction(
     pos_embs: np.ndarray, neg_embs: np.ndarray, reg: float = 5.0
-) -> Tuple[np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray]:
     """Fit L2-regularized linear discriminant direction w and represent it as
     antipodal unit prototypes (+w, -w) so score(x) = dot(x, pos) - dot(x, neg) = 2*dot(x, w)."""
     X = np.concatenate([pos_embs, neg_embs], axis=0).astype(np.float64)
@@ -249,16 +321,18 @@ def fit_ridge_direction(
 
 
 def eval_scores(
+    *,
     pos_proto: np.ndarray,
     neg_proto: np.ndarray,
     test_embs: np.ndarray,
     test_labels: np.ndarray,
-    test_langs: List[str],
+    test_langs: list[str],
     beam_instr_embs: np.ndarray,
     beam_pref_embs: np.ndarray,
     stream_embs: np.ndarray,
     dim: int,
-) -> dict:
+) -> dict[str, float]:
+    """Select the calibrated threshold for MRL dimension `dim` under a <=1% stream FP cap."""
     p = slice_norm_vec(pos_proto, dim)
     n = slice_norm_vec(neg_proto, dim)
     dvec = p - n
@@ -269,9 +343,9 @@ def eval_scores(
     s_stream = slice_norm_rows(stream_embs, dim) @ dvec
 
     # Pick threshold with strict <= 1.0% real-stream FP cap while maximizing BEAM + test F1.
-    best_tau = 0.0
     best_obj = -1e9
-    best_stats = {}
+    best_stats: dict[str, float] = {}
+    en_mask = np.array([lang == "en" for lang in test_langs])
     for q in np.linspace(0.985, 0.998, 60):
         tau = float(np.quantile(s_stream, q))
         stream_rate = float(np.mean(s_stream >= tau))
@@ -285,7 +359,6 @@ def eval_scores(
         rec = tp / max(1, tp + fn)
         f1 = 2 * prec * rec / max(1e-9, prec + rec)
 
-        en_mask = np.array([l == "en" for l in test_langs])
         en_tp = int(np.sum(preds & en_mask & (test_labels == 1)))
         en_fp = int(np.sum(preds & en_mask & (test_labels == 0)))
         en_fn = int(np.sum((~preds) & en_mask & (test_labels == 1)))
@@ -298,7 +371,6 @@ def eval_scores(
         obj = 0.45 * instr_rec + 0.15 * pref_rec + 0.40 * f1 - penalty
         if obj > best_obj:
             best_obj = obj
-            best_tau = tau
             best_stats = {
                 "tau": tau,
                 "stream_fp_rate": stream_rate,
@@ -324,7 +396,7 @@ def format_floats(values: np.ndarray, per_line: int = 8) -> str:
 def render_cpp(
     pos_proto: np.ndarray,
     neg_proto: np.ndarray,
-    thresholds: Dict[int, float],
+    thresholds: dict[int, float],
     summary_comment: str,
 ) -> str:
     return "\n".join(
@@ -426,35 +498,104 @@ def render_cpp(
     )
 
 
-def main() -> int:
+def evaluate_prototype_candidates(
+    *,
+    candidates: list[tuple[str, np.ndarray, np.ndarray]],
+    emb_test: np.ndarray,
+    test_labels: np.ndarray,
+    test_langs: list[str],
+    emb_beam_instr: np.ndarray,
+    emb_beam_pref: np.ndarray,
+    emb_stream: np.ndarray,
+) -> list[PrototypeCandidateResult]:
+    """Evaluate all candidate ridge prototype pairs across MRL dimensions."""
+    results: list[PrototypeCandidateResult] = []
+    for name, pos_p, neg_p in candidates:
+        dim_stats: dict[int, dict[str, float]] = {}
+        agg = 0.0
+        for d in (768, 512, 256, 128):
+            st = eval_scores(
+                pos_proto=pos_p,
+                neg_proto=neg_p,
+                test_embs=emb_test,
+                test_labels=test_labels,
+                test_langs=test_langs,
+                beam_instr_embs=emb_beam_instr,
+                beam_pref_embs=emb_beam_pref,
+                stream_embs=emb_stream,
+                dim=d,
+            )
+            dim_stats[d] = st
+            if d in (768, 512, 256):
+                agg += (
+                    0.45 * st["beam_instr_recall"]
+                    + 0.15 * st["beam_pref_recall"]
+                    + 0.40 * st["test_f1"]
+                    - 5.0 * max(0.0, st["stream_fp_rate"] - 0.01)
+                )
+        thresholds = {d: dim_stats[d]["tau"] for d in (768, 512, 256, 128)}
+        results.append(
+            PrototypeCandidateResult(
+                name=name,
+                score=agg,
+                pos_proto=pos_p,
+                neg_proto=neg_p,
+                thresholds=thresholds,
+                dim_stats=dim_stats,
+            )
+        )
+    return results
+
+
+def select_best_candidate(
+    results: list[PrototypeCandidateResult],
+) -> PrototypeCandidateResult:
+    """Select the highest-scoring calibrated standing prototype candidate."""
+    if not results:
+        raise RuntimeError("No standing prototype candidates were evaluated")
+    return max(results, key=lambda item: item.score)
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse CLI arguments for standing-directive prototype calibration."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--embedder",
         type=Path,
-        default=Path("/Volumes/Build/cortext/gemma2-agnostic/rel/tools/text_embedder/cortext_text_embedder"),
+        required=True,
+        help="Path to the built `cortext_text_embedder` executable.",
     )
     parser.add_argument(
         "--model",
         type=Path,
-        default=Path("/Volumes/Build/cortext/gemma2-ab/models/embeddinggemma-2-Q8_0.gguf"),
+        default=DEFAULT_MODEL_PATH,
+        help="Path to `embeddinggemma-2-Q8_0.gguf` (default: models/embeddinggemma-2-GGUF/embeddinggemma-2-Q8_0.gguf).",
     )
     parser.add_argument(
         "--directive-root",
         type=Path,
-        default=Path("/Volumes/Build/cortext/directive-head"),
+        required=True,
+        help="Root directory containing `data/rows.jsonl`, `data/oasst1/`, and `streams/`.",
     )
     parser.add_argument(
         "--out-cpp",
         type=Path,
-        default=Path(__file__).resolve().parents[2]
-        / "src"
-        / "operations"
-        / "gemma2_standing_prototypes.cpp",
+        default=DEFAULT_OUT_CPP,
+        help="Destination C++ source file (default: src/operations/gemma2_standing_prototypes.cpp).",
     )
-    parser.add_argument("--seed", type=int, default=42)
-    args = parser.parse_args()
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Deterministic PRNG seed for dataset sampling (default: 42).",
+    )
+    return parser.parse_args(argv)
 
-    repo_root = Path(__file__).resolve().parents[2]
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint: embed datasets, calibrate standing prototypes, and emit C++."""
+    args = parse_args(argv)
+
     train_pos, train_neg_synth, test_rows = load_rows_splits(
         args.directive_root / "data" / "rows.jsonl",
         max_train_pos=1000,
@@ -468,7 +609,7 @@ def main() -> int:
         seed=args.seed,
     )
     train_neg_chat = load_chat_corpus_negatives(
-        repo_root, count=800, seed=args.seed
+        REPO_ROOT, count=800, seed=args.seed
     )
     beam_instr, beam_pref = load_beam_gold(
         args.directive_root / "streams" / "beam_gold.jsonl"
@@ -482,7 +623,9 @@ def main() -> int:
         f"Loaded: train_pos={len(train_pos)}, train_neg_synth={len(train_neg_synth)}, "
         f"train_neg_oasst={len(train_neg_oasst)}, train_neg_chat={len(train_neg_chat)}, "
         f"test={len(test_rows)}, beam_instr={len(beam_instr)}, beam_pref={len(beam_pref)}, "
-        f"stream={len(stream_sample)}"
+        f"stream={len(stream_sample)}",
+        file=sys.stderr,
+        flush=True,
     )
 
     all_texts = (
@@ -490,15 +633,24 @@ def main() -> int:
         + train_neg_synth
         + train_neg_oasst
         + train_neg_chat
-        + [r["text"] for r in test_rows]
+        + [r.text for r in test_rows]
         + beam_instr
         + beam_pref
         + stream_sample
     )
-    print(f"Embedding {len(all_texts)} texts with EmbeddingGemma-2 (768-d)...")
-    all_embs = embed_texts(args.embedder, args.model, all_texts)
+    print(
+        f"Embedding {len(all_texts)} texts with EmbeddingGemma-2 (768-d)...",
+        file=sys.stderr,
+        flush=True,
+    )
+    all_embs = embed_texts(
+        embedder=args.embedder,
+        model_path=args.model,
+        texts=all_texts,
+    )
 
     idx = 0
+
     def take(n: int) -> np.ndarray:
         nonlocal idx
         sl = all_embs[idx : idx + n]
@@ -517,8 +669,8 @@ def main() -> int:
     emb_train_neg = np.concatenate(
         [emb_train_neg_synth, emb_train_neg_oasst, emb_train_neg_chat], axis=0
     )
-    test_labels = np.array([r["label"] for r in test_rows], dtype=np.int32)
-    test_langs = [r["lang"] for r in test_rows]
+    test_labels = np.array([r.label for r in test_rows], dtype=np.int32)
+    test_langs = [r.lang for r in test_rows]
 
     candidates = [
         ("ridge_reg0.2", *fit_ridge_direction(emb_train_pos, emb_train_neg, reg=0.2)),
@@ -527,40 +679,39 @@ def main() -> int:
         ("ridge_reg2.0", *fit_ridge_direction(emb_train_pos, emb_train_neg, reg=2.0)),
     ]
 
-    best_name = ""
-    best_score = -1e9
-    best_pair = None
-    best_thresholds: Dict[int, float] = {}
-
-    for name, pos_p, neg_p in candidates:
-        print(f"\n=== Candidate: {name} ===")
-        dim_stats = {}
-        agg = 0.0
+    evaluated = evaluate_prototype_candidates(
+        candidates=candidates,
+        emb_test=emb_test,
+        test_labels=test_labels,
+        test_langs=test_langs,
+        emb_beam_instr=emb_beam_instr,
+        emb_beam_pref=emb_beam_pref,
+        emb_stream=emb_stream,
+    )
+    for result in evaluated:
+        print(f"\n=== Candidate: {result.name} ===", file=sys.stderr, flush=True)
         for d in (768, 512, 256, 128):
-            st = eval_scores(
-                pos_p, neg_p, emb_test, test_labels, test_langs,
-                emb_beam_instr, emb_beam_pref, emb_stream, d,
-            )
-            dim_stats[d] = st
+            st = result.dim_stats[d]
             print(
                 f"  dim={d:3d}: tau={st['tau']:+.4f} | stream_fp={st['stream_fp_rate']*100:.2f}% | "
                 f"beam_instr={st['beam_instr_recall']:.3f} | beam_pref={st['beam_pref_recall']:.3f} | "
-                f"test_P={st['test_prec']:.3f} R={st['test_rec']:.3f} F1={st['test_f1']:.3f} (en_F1={st['en_f1']:.3f})"
+                f"test_P={st['test_prec']:.3f} R={st['test_rec']:.3f} F1={st['test_f1']:.3f} (en_F1={st['en_f1']:.3f})",
+                file=sys.stderr,
+                flush=True,
             )
-            if d in (768, 512, 256):
-                agg += 0.45 * st["beam_instr_recall"] + 0.15 * st["beam_pref_recall"] + 0.40 * st["test_f1"] - 5.0 * max(0.0, st["stream_fp_rate"] - 0.01)
-        if agg > best_score:
-            best_score = agg
-            best_name = name
-            best_pair = (pos_p, neg_p)
-            best_thresholds = {d: dim_stats[d]["tau"] for d in (768, 512, 256, 128)}
 
-    assert best_pair is not None
-    print(f"\nSelected standing prototype candidate: {best_name} (agg={best_score:.4f})")
-    cpp = render_cpp(best_pair[0], best_pair[1], best_thresholds, f"selected={best_name}")
+    best = select_best_candidate(evaluated)
+    print(
+        f"\nSelected standing prototype candidate: {best.name} (agg={best.score:.4f})",
+        file=sys.stderr,
+        flush=True,
+    )
+    cpp = render_cpp(
+        best.pos_proto, best.neg_proto, best.thresholds, f"selected={best.name}"
+    )
     args.out_cpp.parent.mkdir(parents=True, exist_ok=True)
     args.out_cpp.write_text(cpp, encoding="utf-8")
-    print(f"Wrote {args.out_cpp}")
+    print(f"Wrote {args.out_cpp}", file=sys.stderr, flush=True)
     return 0
 
 
