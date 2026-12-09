@@ -90,7 +90,7 @@ three-knob (F, S, T) bio-inspired specification, through the `v2.0.0` (engine
 v5) pruned hybrid/late-interaction design, to the current **`v3.0.0` pure
 modality-agnostic engine**. Long-horizon ablation showed the bio-inspired
 lifecycle mechanisms did not earn their place (@sec-negative), and the `v3.0.0`
-cutover (`-14,588` lines) showed that a unified multimodal encoder paired with
+modality-agnostic cutover showed that a unified multimodal encoder paired with
 store-wide Rank-1 anisotropy projection and closed-form Regularized ZCA
 Whitening outperforms the previous AIST-87M + FTS5 + trained late-interaction
 stack across text, image, and audio retrieval — 100% zero-shot.

@@ -246,7 +246,9 @@ Important CMake options:
 
 - `CORTEXT_LLAMA_CPP_PREFIX=""`: optional prefix containing prebuilt
   `llama.cpp >= v1.1.0` (`libllama`, `libmtmd`, `libggml`). When unset, CMake
-  probes standard prefixes and falls back to `FetchContent` (`llama.cpp v1.1.0`).
+  goes directly to pinned `FetchContent` (`llama.cpp v1.1.0`, commit
+  `171527522610996f5f0acf12334e185156ca8f44`) by default; ambient system-prefix
+  probing requires opt-in `-DCORTEXT_USE_SYSTEM_LLAMA_CPP=ON`.
 - `CORTEXT_BUILD_TOOLS=ON`: build command-line tools (`cortext_cli`).
 - `CORTEXT_BUILD_EXAMPLES=ON`: build examples and benchmark demos.
 - `CORTEXT_BUILD_NODE_BINDINGS=ON`: build optional N-API addon (`ffi/node/`).
@@ -540,9 +542,12 @@ Apache-2.0) natively in-process through `llama.cpp v1.1.0` (`libllama` +
 Model resolution order:
 
 1. `CORTEXT_GEMMA2_MODEL_PATH` (explicit `.gguf` file path)
-2. On-disk search roots: `$CORTEXT_MODEL_DIR`, `models/embeddinggemma-2-GGUF`,
-   `../models/embeddinggemma-2-GGUF`, `../../models/embeddinggemma-2-GGUF`, and
-   `~/.cache/cortext/models/embeddinggemma-2-GGUF` (or `%LOCALAPPDATA%/cortext/models/embeddinggemma-2-GGUF` on Windows)
+2. On-disk search roots (in order): `$CORTEXT_MODEL_DIR`,
+   `$XDG_CACHE_HOME/cortext/models/embeddinggemma-2-GGUF` /
+   `~/.cache/cortext/models/embeddinggemma-2-GGUF` (or
+   `%LOCALAPPDATA%/cortext/models/embeddinggemma-2-GGUF` on Windows), then
+   repo-local `models/embeddinggemma-2-GGUF` (and `../models/embeddinggemma-2-GGUF`,
+   `../../models/embeddinggemma-2-GGUF`)
 3. Companion multimodal projector (`mmproj-embeddinggemma-2-Q8_0.gguf`): resolved
    from `CORTEXT_GEMMA2_MMPROJ_PATH` or auto-detected as a sibling
    `mmproj-*.gguf` beside the text backbone. Loaded lazily on the first image or
@@ -573,14 +578,16 @@ Environment variables:
 - `CORTEXT_MODEL_DIR`: root directory searched for `embeddinggemma-2-GGUF/`.
 - `CORTEXT_EMBEDDING_DIM`: MRL output dimension (`128`, `256`, `512` default, `768`).
 - `CORTEXT_GEMMA2_GPU_LAYERS`: transformer layers offloaded to GPU (default `99`).
-- `CORTEXT_GEMMA2_THREADS`: worker thread count (`0` = automatic).
+- `CORTEXT_GEMMA2_THREADS`: worker thread count (`>= 1`; unset = automatic, clamped to `[1, max(64, 2*hw)]`).
 - `CORTEXT_GEMMA2_CTX`: initial context length in tokens (default `512`).
 - `CORTEXT_GEMMA2_IMAGE_MAX_TOKENS`: vision soft-token budget upper bound (default `70`).
 - `CORTEXT_GEMMA2_LAZY_MMPROJ`: defer loading `mmproj` until first image/audio call (`1` default, `0` eager).
 - `CORTEXT_GEMMA2_PROMPT_MODE`: text prefix policy (`asymmetric` default, `doc`, `raw`).
+- `CORTEXT_GGML_LOG_LEVEL`: `llama.cpp`/GGML log verbosity (`none`, `error`, `warn`, `info`, `debug`).
+- `CORTEXT_BLOB_CACHE_BYTES`: hydration BLAKE3 `BlobLruCache` byte capacity, bounded to `[0, min(4 GiB, SIZE_MAX)]` (default `64 MiB`).
 - `CORTEXT_ANISOTROPY_BETA`: Rank-1 anisotropy projection strength in `[0.0, 1.0]` (default `0.70`; `0.0` disables).
 - `CORTEXT_ZCA_ENABLED`: closed-form Regularized ZCA Whitening toggle (`1` default whenever `beta > 0`, `0` disables).
-- `CORTEXT_ZCA_EPS`, `CORTEXT_ZCA_ADAPT_C`, `CORTEXT_ZCA_POWER`: ZCA regularization floor (`0.05`), adaptive scaling (`15.0`), and power (`0.50`).
+- `CORTEXT_ZCA_EPS`, `CORTEXT_ZCA_ADAPT_C`, `CORTEXT_ZCA_POWER`: ZCA regularization floor (`0.05`, clamped to `[1e-6, 100.0]`), adaptive scaling (`15.0`, clamped to `[0.0, 1e6]`), and power (`0.50`, clamped to `[0.0, 2.0]`). Out-of-range finite `CORTEXT_ANISOTROPY_BETA` / `CORTEXT_ZCA_*` values are clamped to safe bounds, while malformed strings (and non-finite values) fail fast with `std::invalid_argument`.
 - `CORTEXT_SQLITE_*`, `CORTEXT_OBJSTORE_*`: storage tuning for packagers and profiling.
 
 ## Storage

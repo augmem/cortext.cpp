@@ -13,15 +13,26 @@ the tag or publish the release.
   (`include/cortext/cortext.hpp` and `include/cortext/capi.h`) are
   **byte-for-byte unchanged** from `v2.0.0`. Lower-level internal/extension
   C++ headers installed under `include/cortext/` carry breaking `v3.0.0`
-  changes (`include/cortext/encoder/encoder.hpp`, removal of
+  changes: `include/cortext/encoder/encoder.hpp`, removal of
   `include/cortext/models/aist_gguf_encoder.hpp` replaced by
   `include/cortext/models/embeddinggemma2_encoder.hpp`,
+  `include/cortext/models/embedding_model_pin.hpp` (extended
+  `ComputeEmbeddingModelPin` ABI signature with `prompt_mode` and `mmproj_path`
+  parameters and breaking pin fingerprint format appending
+  `:pm=<prompt_mode>:mmproj=<b3-16hex|none>`),
   `include/cortext/data/centroids.hpp`, `include/cortext/signal.hpp`,
-  `include/cortext/processor.hpp`,
+  `include/cortext/processor.hpp` (including
+  `SignalProcessor::Config::retrieval_geometry` for boundary-parsed Rank-1/ZCA
+  config), `include/cortext/processor/operation_context.hpp` (ABI class layout
+  change adding `query_anisotropy_projection_` and
+  `SetQueryAnisotropyProjection` / `GetQueryAnisotropyProjection`),
   `include/cortext/processor/accumulator_state.hpp`,
   `include/cortext/processor/processor_context.hpp`, and
-  `include/cortext/store/schema.hpp` where `ApplyMigrations` default dimension
-  changed from `256` to `512`).
+  `include/cortext/store/schema.hpp` (where `ApplyMigrations` default dimension
+  changed from `256` to `512` and `ApplyMigrationsWithPostHook` supports atomic
+  single-transaction migration + model-pin verification). In addition,
+  `include/cortext/telemetry/telemetry.hpp` adds a backwards-compatible
+  `AddCounter` overload accepting structured low-cardinality attributes.
 - Release source: the integrated commit that the annotated `v3.0.0` tag points
   to. The GitHub release and shared native assets are rebuilt from that exact
   commit.
@@ -116,16 +127,25 @@ the tag or publish the release.
   headers under `include/cortext/` must update for the `v3.0.0` breaking
   changes listed under Release State (`encoder/encoder.hpp`,
   `models/aist_gguf_encoder.hpp` -> `models/embeddinggemma2_encoder.hpp`,
-  `data/centroids.hpp`, `signal.hpp`, `processor.hpp`,
+  `models/embedding_model_pin.hpp` ABI signature extended with `prompt_mode` &
+  `mmproj_path` plus `:pm=<prompt_mode>:mmproj=<b3-16hex|none>` pin fingerprint
+  format, `data/centroids.hpp`, `signal.hpp`, `processor.hpp` including
+  `SignalProcessor::Config::retrieval_geometry`,
+  `processor/operation_context.hpp` ABI class layout change adding
+  `query_anisotropy_projection_` + `Set/GetQueryAnisotropyProjection`,
   `processor/accumulator_state.hpp`, `processor/processor_context.hpp`, and
-  `store/schema.hpp` `ApplyMigrations` default dim `256 -> 512`).
+  `store/schema.hpp` `ApplyMigrations` default dim `256 -> 512` plus
+  `ApplyMigrationsWithPostHook`).
+  `telemetry/telemetry.hpp` also carries a backwards-compatible additive
+  `AddCounter` overload accepting structured low-cardinality attributes.
 
 ## Verification
 
 - GitHub Actions CI (`.github/workflows/build.yml`) covers:
   - `ubuntu-native`, `macos-native` (embedded Metal), `arch-native`, and
-    `ubuntu-sanitizers` (ASan + UBSan) running the model-free gate
-    `./build/tests/cortext_tests '~[gemma2]' --reporter compact`.
+    `ubuntu-sanitizers` (ASan + halting UBSan) running the model-free gate
+    `./build/tests/cortext_tests '~[gemma2]' --reporter compact` (plus
+    `'[gemma2][unit]'` under sanitizers).
   - `ubuntu-gemma2-integration` downloading verified EmbeddingGemma-2 Q8_0
     weights and running `[gemma2]` and `[gemma2][integration]` tests.
   - `model-manifest-check` validating `models/manifest.json` (`augmem.cortext.models.v2`)

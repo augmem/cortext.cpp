@@ -44,7 +44,7 @@ cortext is the memory engine powering augmem.ai for augmenting human and LLM mem
 - Node.js headers / N-API v8 - optional Node addon build path in `CMakeLists.txt` and `ffi/node/addon.cpp`.
 ## Configuration
 - Build toggles are controlled through CMake options in `CMakeLists.txt` and presets in `CMakePresets.json`.
-- Runtime model discovery is handled by encoder/backend resolution in `src/encoder/text_encoder_factory.hpp`, using `CORTEXT_GEMMA2_MODEL_PATH`, `$CORTEXT_MODEL_DIR`, `models/embeddinggemma-2-GGUF/`, or `~/.cache/cortext/models/embeddinggemma-2-GGUF/` (plus sibling `mmproj-embeddinggemma-2-Q8_0.gguf` or `CORTEXT_GEMMA2_MMPROJ_PATH`).
+- Runtime model discovery is handled by encoder/backend resolution in `src/encoder/text_encoder_factory.hpp` and `src/models/embeddinggemma2_encoder.cpp`, searching `CORTEXT_GEMMA2_MODEL_PATH`, then `$CORTEXT_MODEL_DIR`, then `$XDG_CACHE_HOME` / `~/.cache/cortext/models/embeddinggemma-2-GGUF/` (or `%LOCALAPPDATA%/cortext/models/embeddinggemma-2-GGUF/` on Windows), then repo-local `models/embeddinggemma-2-GGUF/` (plus sibling `mmproj-embeddinggemma-2-Q8_0.gguf` or `CORTEXT_GEMMA2_MMPROJ_PATH`).
 - Important runtime overrides are read from environment variables in:
 - `.env` files: not detected by filename in the repo root during this scan.
 - Root build graph: `CMakeLists.txt`

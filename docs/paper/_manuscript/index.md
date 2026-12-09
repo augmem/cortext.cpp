@@ -94,7 +94,7 @@ earlier three-knob (F, S, T) bio-inspired specification, through the
 current **`v3.0.0` pure modality-agnostic engine**. Long-horizon
 ablation showed the bio-inspired lifecycle mechanisms did not earn their
 place (<a href="#sec-negative" class="quarto-xref">Section 14</a>), and
-the `v3.0.0` cutover (`-14,588` lines) showed that a unified multimodal
+the `v3.0.0` modality-agnostic cutover showed that a unified multimodal
 encoder paired with store-wide Rank-1 anisotropy projection and
 closed-form Regularized ZCA Whitening outperforms the previous
 AIST-87M + FTS5 + trained late-interaction stack across text, image, and
@@ -537,9 +537,9 @@ was stored. Every removal left packets byte-identical:
     `sequential_edges_enabled` configuration flags;
 -   ten always-default `Context::Memory` metric fields.
 
-The `v3.0.0` modality-agnostic cutover (`-14,588` lines, commit
-`e06b4cf4`) then removed every modality-specific, lexical, or
-trained-reranker subsystem from the `v2.0.0` engine:
+The `v3.0.0` modality-agnostic cutover then removed every
+modality-specific, lexical, or trained-reranker subsystem from the
+`v2.0.0` engine:
 
 -   the AIST-87M GGUF encoder and split 256-dim text/audio affect
     centroids;
@@ -1611,7 +1611,7 @@ regex and stem-BM25 ranker of `v2.0.0`:
 
 Cortext `v2.0.0` (engine v5, built on 256-dim AIST-87M) used three
 auxiliary retrieval mechanisms that were deleted in the `v3.0.0` hard
-cutover (commit `e06b4cf4`, `-14,588` lines):
+cutover:
 
 1.  **FTS5 BM25 keyword channel (`memory_text_fts`,
     `cortext_bm25_topk`).** Indexed porter-stemmed `unicode61` tokens
@@ -8047,43 +8047,6 @@ ephemeral retrieval executes:
     `AttachedContent`, 64 MiB BLAKE3 `BlobLruCache`) and evidence
     fitting.
 
-The paragraphs immediately below preserve the historical `v2.0.0`
-(engine v5, AIST-87M) stage-by-stage implementation notes for the FTS5
-keyword channel, reference-time channel, late-interaction reranker,
-regex standing detector, member scoring, and evidence fitting. The FTS5
-channel, late-interaction reranker, and regex/BM25 standing detector
-were removed in `v3.0.0` (commit `e06b4cf4`, `-14,588` lines);
-reference-time seeds, member scoring, supersession hydration, and
-evidence fitting remain active in `v3.0.0`.
-
-*(Historical v2.0.0 stage record:)* Read-only (ephemeral) text queries
-in v2.0.0 added a lexical seed channel to the vector seeds. Each stored
-long-term text memory is indexed in a contentless SQLite FTS5 table
-(`memory_text_fts`, rowid = memory id, porter-stemmed `unicode61`
-tokens) inside the savepoint that writes the memory, so the index
-commits, rolls back, and is deleted with it; the text itself stays in
-the object store. A query ORs its non-stopword words (at most 16, each a
-quoted FTS5 string), dropping words whose index term occurs in more than
-max (64, 0.05*N*) of the *N* memories: such terms carry little BM25
-weight, and their posting lists dominated query time on a 22.6k-turn
-store (FTS5 time per query fell from about 14 ms to 2 ms). A
-connection-local scratch FTS5 table with the index’s tokenizer maps
-query words to index terms, and an `fts5vocab` table supplies their
-document frequencies. The query takes the 20 best `bm25()` hits that
-pass the same seed eligibility as vector seeds (long-term, vector-seed
-eligible, written before the exclusion time). Vector seed ranks and
-lexical ranks are fused by reciprocal rank, ∑1/(60 + *r*), which orders
-the output; the semantic score of every candidate is unchanged. The
-channel targets turns that share a query’s rare words (names, numbers)
-but sit far down the vector ranking: on the 250-case packet-sufficiency
-evaluation, gold-turn recall in the packet rose from 0.60 to 0.79 and
-judged sufficiency rose by 0.13 (train) and 0.22 (test); on the 48
-LongMemEval-M haystacks (about 4.9k turns each) packet recall rose from
-0.41 to 0.67 and judged sufficiency from 0.53 to 0.82, with query p95
-and ingest time within 2% of the vector-only engine. Ingest-time
-retrieval stays vector-only; lexical seeds there cost per-turn time
-without improving recall.
-
 A query may carry a reference time *T* (`Cortext::RetrievalTime`), in
 the past or the future, as signal metadata compared with stored memory
 times, never as text. Unset, retrieval is unchanged (packets
@@ -8095,110 +8058,45 @@ scans over partial indexes on long-term `start_ts` and `end_ts` (schema
 migration 55), each limited to 2*K* + 4 rows, find them in
 *O*(log *N* + *K*). The list joins the reciprocal-rank fusion with
 weight 0.5, 0.5/(60 + *r*), so a memory found only by time ranks after
-every dense seed, while a dense or keyword seed near *T* rises; the
-channel adds candidates and removes none. Only the query’s still-open
-write unit stays excluded. With `as_of`, every seed path and the
-attached later turns and restatements also exclude memories that start
-after *T*, an as-of view of what was stored by then. An oracle probe
-that sets *T* to each LoCoMo question’s earliest gold turn raised
-evidence hits in the packet from 1767 to 1783 of 1979 questions (17
-gained, 1 lost), with query p50 0.07 to 0.17 ms higher and p95 within
-the spread between run orders; it bounds the mechanism, not a benchmark
-score.
-
-Queries rerank the head of the fused candidate pool with a learned
-late-interaction model over the frozen AIST encoder
-(`models/AIST-87M-GGUF/AIST-87M-LI.gguf`, 102,469 weights or 0.10M
-parameters, `src/models/aist_late_interaction.cpp`; training in
-`tools/reranker`). Every item, in any modality, becomes a set of unit
-vectors in one 64-d space. The first source is its AIST position
-features: text token hidden states and 12x12 image patches, each tower
-with its own linear map. The second is its stored 256-d retrieval
-vector, through one map shared by all modalities. A stored signal keeps
-16 spherical k-means codes of its positions as int8 (table
-`memory_signal_li_codes`, schema migration 54, a 1,028-byte blob per
-stored payload). A query keeps all of its positions, each with a learned
-gate weight. A member scores the gate-weighted mean over query vectors
-of the best cosine to its own vectors (MaxSim); a memory scores a soft
-maximum over its first eight members plus a rank prior. The model is
-distilled from a text cross-encoder (MiniLM-L6) with listwise KL. A
-listwise loss on gold memories is added. Image members get soft labels
-through their captions and hard labels through MemLens gold, so
-cross-modal pairs are trained directly.
-
-The rerank runs on the top 64 candidates after neighbour deferral and
-before the output cut. Deferring the neighbours of the reranked picks
-instead lowered Eval1 packet recall from 0.938 to 0.892. Some memories
-have no member with codes: towers without a trained map (audio) and
-signals stored before the model. These keep their slots, and the coded
-memories reorder among the remaining ones; a lone global vector cannot
-compete with a code set. A query without position vectors keeps the
-engine order.
-
-Packet gold-turn recall rose on every set. Eval1 rose from 0.846 to
-0.938; its conversations held out from training rose from 0.878 to
-0.955. On LongMemEval-S, S rose from 0.808 to 0.992 and M from 0.770 to
-0.894. On MemLens, text gold rose from 0.415 to 0.575 and image gold
-from 0.344 to 0.396. On BEAM at a 34,800-byte budget, recall at 100K /
-1M / 10M rose from 0.615 / 0.413 / 0.274 to 0.696 / 0.518 / 0.369; 100K
-and 10M were never trained on.
-
-Judged packet sufficiency was near ceiling. Eval1 went from 0.955 to
-0.973 and the MemLens image rubric from 0.852 to 0.878. On BEAM end to
-end, the judged score at 100K / 1M / 10M moved from 0.816 / 0.778 /
-0.667 to 0.843 / 0.799 / 0.699. DolphinBench passed 0.812 against 0.788
-(600 tests), with abstention flat to slightly lower.
-
-The rerank step costs 1 to 3 ms per query. Query p95 stayed within 1.02x
-to 1.14x of the engine without it at 10K to 443K memories. Its codes
-added 11% to Eval1 store size.
+every dense seed, while a dense seed near *T* rises; the channel adds
+candidates and removes none. Only the query’s still-open write unit
+stays excluded. With `as_of`, every seed path and the attached later
+turns and restatements also exclude memories that start after *T*, an
+as-of view of what was stored by then. An oracle probe that sets *T* to
+each LoCoMo question’s earliest gold turn raised evidence hits in the
+packet from 1767 to 1783 of 1979 questions (17 gained, 1 lost), with
+query p50 0.07 to 0.17 ms higher and p95 within the spread between run
+orders; it bounds the mechanism, not a benchmark score.
 
 Standing memories are a small query-independent channel for lasting
 directives and preferences (“Always include version numbers when I ask
-about libraries”, “From now on, answer in French”). Membership is a
-property of the stored signal that states the directive (table
-`standing_signals`, schema migration 53, which replaced the memory-level
-set of migration 51), set when its memory is written: under Natural
-retention a directive is one turn of a grouped memory several kilobytes
-long, which a memory-level check never admits. Today’s only detector is
-a pattern check over a signal’s text (at most 480 bytes, a clause
-opening with *always*, *never*, *from now on*, *going forward*,
-*whenever I*, *I prefer* and similar, optionally after *please*). The
-set keeps the newest 256 members; stores written before migration 53
-fill it once on open. Every query ranks the members written before it
-within the set, fusing cosine to the query (the signal’s own stored
-vector) with a BM25 rank by reciprocal rank. The BM25 runs over word
-stems (first six bytes of each non-stopword word) stored with each
-member, with document frequencies from the set itself: store-wide
-frequencies would discount the topic words that tell directives apart,
-and the store’s FTS5 index cannot be restricted to the set cheaply (a
-full posting-list scan cost about 20 ms per query on a 10M store). The
-best five, within 2 KiB, form a standing block of their own ahead of the
-retrieved memories (`Context::standing_memory`), each entry holding only
-the directive signals of one memory, never its whole memory or
-neighbours. The block takes no retrieved slot: a consumer that cuts the
-retrieved list at k keeps the same k retrieved memories (LongMemEval-M
-gold recall at k = 11 fell by 0.087 while standing items took ranked
-slots, and by 0.024 \[-0.071, 0.000\] with the block). Query p95 at 100K
-/ 1M / 10M stays within 0.98 / 0.96 / 1.14 of the engine without the
-channel. A directive is stated once and must shape answers long after it
-falls out of query similarity: on BEAM the share of
-instruction-following gold turns (the instruction and its
-acknowledgement) in the 8k-token packet was 0.44 / 0.26 / 0.00 at 100K /
-1M / 10M tokens before, and 0.86 / 0.81 / 0.44 after (PR #28, standing
-block b5447e25 against the engine without it); gold-turn share in that
-packet rose by 0.070 / 0.075 / 0.053 overall, with no other category
-losing more than 0.01.
+about libraries”, “From now on, answer in French”, or their spoken-audio
+and multimodal equivalents). Membership is a property of the stored
+signal that states the directive (table `standing_signals`, retaining
+the newest 256 members), evaluated at write time directly in
+EmbeddingGemma-2’s unified embedding space via calibrated 768d-\>MRL
+ridge prototypes (`src/operations/gemma2_standing_prototypes.cpp`; 1.00%
+real-chat false-positive rate and `+0.353` spoken-audio margin) without
+language-specific regexes or lexical indexes. Every query ranks the
+eligible standing signals written before it purely by cosine similarity
+in the unified embedding space. The best five, within 2 KiB, form a
+standing block of their own ahead of the retrieved memories
+(`Context::standing_memory`), each entry holding only the directive
+signals of one memory, never its whole memory or neighbours. The block
+takes zero retrieved slots: a consumer that cuts the retrieved list at
+*k* keeps the same *k* retrieved anchors.
 
 Knowledge updates also reach the packet from the newer side. A query
 phrased like a fact’s first statement retrieves that older version,
 while the latest restatement, which links to it with a `supersedes`
 edge, ranks below it. For each of the eleven best-ranked memories,
-packet hydration therefore appends the newest superseding memory’s text
-(at most 512 bytes) after the anchor’s own content, so the packet reads
-oldest to newest; at most 4 KiB per packet, in one indexed lookup on the
-edge target for all anchors. On BEAM this added 0.005 gold-turn share at
-each scale and 0.023 \[0.010, 0.036\] to the Haiku-answered 10M score.
+packet hydration therefore attaches the newest superseding memory’s
+content (`AttachedContent`, generalized across text and multimodal
+payloads, capped at 512 bytes for text) after the anchor’s own content,
+so the packet reads oldest to newest; at most 4 KiB per packet, in one
+indexed lookup on the edge target for all anchors. On BEAM this added
+0.005 gold-turn share at each scale and 0.023 \[0.010, 0.036\] to the
+Haiku-answered 10M score.
 
 Memories grouped from several signals need two more query-time steps.
 Under Natural retention with one source per conversation, BEAM
@@ -8575,8 +8473,9 @@ diversity, and payload content:
 <td><code>EmbeddingGemma2Encoder</code></td>
 <td><code>cortext.encoder.encode</code></td>
 <td>Span</td>
-<td><code>backend</code>, <code>modality</code>, <code>role</code>,
-<code>dim</code></td>
+<td><code>cortext.encoder.backend</code>,
+<code>cortext.encoder.modality</code>,
+<code>cortext.encoder.role</code>, <code>cortext.encoder.dim</code></td>
 <td style="text-align: right;">48</td>
 </tr>
 <tr>
@@ -8590,12 +8489,27 @@ diversity, and payload content:
 <td><code>EmbeddingGemma2Encoder</code></td>
 <td><code>cortext.encoder.gemma2.{initialized,ctx_expanded,mmproj_loaded}</code></td>
 <td>Log (<code>Info</code>)</td>
-<td><code>backend</code>, <code>dim</code>, <code>native_dim</code>,
-<code>prev_n_ctx</code>/<code>n_ctx</code> (5 power-of-2 buckets),
-<code>mmproj_loaded</code>, <code>supports_vision</code>,
-<code>supports_audio</code>, <code>image_max_tokens</code> (config
-bound)</td>
-<td style="text-align: right;">bounded config</td>
+<td><code>cortext.encoder.backend</code>,
+<code>cortext.encoder.dim</code>,
+<code>cortext.encoder.native_dim</code>,
+<code>cortext.encoder.prev_n_ctx</code> /
+<code>cortext.encoder.n_ctx</code> (5 power-of-2 buckets),
+<code>cortext.encoder.mmproj_loaded</code>,
+<code>cortext.encoder.supports_vision</code>,
+<code>cortext.encoder.supports_audio</code>,
+<code>cortext.encoder.image_token_budget</code>
+(<code>{"default", "model_default", "custom"}</code>)</td>
+<td style="text-align: right;">bounded enum</td>
+</tr>
+<tr>
+<td><code>InitializeEmbeddedCentroids</code></td>
+<td><code>cortext.initialize_embedded_centroids</code></td>
+<td>Log (<code>Debug</code>)</td>
+<td><code>has_centroids</code>, <code>backend</code>
+(<code>{"EmbeddingGemma-2", "custom"}</code>), <code>dim</code>
+(<code>{128, 256, 512, 768, "other"}</code>),
+<code>centroid_count</code></td>
+<td style="text-align: right;">20</td>
 </tr>
 <tr>
 <td><code>ZcaWhitening</code></td>
@@ -8608,7 +8522,8 @@ bound)</td>
 <td><code>ZcaWhitening</code></td>
 <td><code>cortext.retrieval.zca.rebuild_failed</code></td>
 <td>Counter</td>
-<td><code>reason</code></td>
+<td><code>reason</code>
+(<code>{"non_finite_eps", "eigensolver_failed", "non_finite_matrix"}</code>)</td>
 <td style="text-align: right;">3</td>
 </tr>
 <tr>
@@ -8646,15 +8561,18 @@ attributes</td>
 <td><code>GraphAugmentedRetrieveCandidates</code></td>
 <td><code>cortext.graph_retrieval</code></td>
 <td>Log (<code>Debug</code>)</td>
-<td><code>rank1_active</code>, <code>zca_active</code> (plus per-event
-counts)</td>
-<td style="text-align: right;">4 flag states</td>
+<td><code>cortext.retrieval.rank1_active</code>,
+<code>cortext.retrieval.zca_active</code>,
+<code>cortext.retrieval.zca_mode</code>
+(<code>{"zca", "rank1", "raw"}</code>), plus per-event counts</td>
+<td style="text-align: right;">3 mode states</td>
 </tr>
 <tr>
 <td><code>GraphAugmentedRetrieveCandidates</code></td>
 <td><code>cortext.graph_retrieval.*_unavailable</code></td>
 <td>Log (<code>Warn</code>/<code>Debug</code>)</td>
-<td><code>error_code</code></td>
+<td><code>error_code</code> (bounded enum; zero raw
+<code>e.what()</code> or <code>memory_id</code>)</td>
 <td style="text-align: right;">bounded enum</td>
 </tr>
 <tr>
@@ -8684,7 +8602,8 @@ counts)</td>
 <td>hydration degradation warnings</td>
 <td>Log (<code>Warn</code>)</td>
 <td><code>component</code> (<code>"cortext"</code>),
-<code>error_code</code></td>
+<code>error_code</code> (bounded enum; zero raw <code>e.what()</code> or
+<code>memory_id</code>)</td>
 <td style="text-align: right;">bounded enum</td>
 </tr>
 </tbody>
@@ -8692,25 +8611,38 @@ counts)</td>
 
 Each telemetry attribute has an explicitly bounded discrete domain:
 
--   `backend`  ∈ {`gemma2`} (1 value).
--   `modality`  ∈ {`text`, `audio`, `image`, `multimodal`} (4 values).
--   `role`  ∈ {`document`, `query`, `unspecified`} (3 values).
--   `dim`  ∈ {128, 256, 512, 768} (4 supported Matryoshka dimensions).
+-   `cortext.encoder.backend`  ∈ {`gemma2`} (1 value);
+    `cortext.initialize_embedded_centroids` `backend`
+     ∈ {`EmbeddingGemma-2`, `custom`} (2 values).
+-   `cortext.encoder.modality`
+     ∈ {`text`, `audio`, `image`, `multimodal`} (4 values).
+-   `cortext.encoder.role`  ∈ {`document`, `query`, `unspecified`} (3
+    values).
+-   `cortext.encoder.dim`  ∈ {128, 256, 512, 768} (4 supported
+    Matryoshka dimensions); `cortext.initialize_embedded_centroids`
+    `dim`  ∈ {128, 256, 512, 768, `other`} (5 values).
+-   `cortext.encoder.image_token_budget`
+     ∈ {`default`, `model_default`, `custom`} (3 discrete buckets on
+    `cortext.encoder.gemma2.mmproj_loaded`).
 -   `reason`
-     ∈ {`non_finite_matrix`, `non_finite_eps`, `eigensolver_failed`} (3
+     ∈ {`non_finite_eps`, `eigensolver_failed`, `non_finite_matrix`} (3
     failure modes on `cortext.retrieval.zca.rebuild_failed`).
--   `rank1_active`  ∈ {`false`, `true`} and `zca_active`
-     ∈ {`false`, `true`} (2 values each).
--   `error_code`: fixed closed enum of error categories (never raw
-    exception text).
+-   `cortext.retrieval.rank1_active`  ∈ {`false`, `true`},
+    `cortext.retrieval.zca_active`  ∈ {`false`, `true`}, and
+    `cortext.retrieval.zca_mode`  ∈ {`zca`, `rank1`, `raw`} (3 active
+    geometry modes).
+-   `error_code`: fixed closed enum of error categories across all
+    retrieval and hydration degradation warnings (never raw `e.what()`
+    exception text and never `memory_id`).
 
 **Cardinality invariants:** zero unbounded entity identifiers
 (`memory_id`, `signal_id`, `source_id`, or BLAKE3 blob keys), zero raw
-`e.what()` exception strings, and zero arbitrary continuous
-floating-point values are emitted as telemetry attributes. Continuous
-scalar quantities (such as *ε*<sub>eff</sub> in
-`cortext.retrieval.zca_eps_eff`) are recorded strictly as histogram
-observations rather than attribute labels.
+`e.what()` exception strings across all retrieval and hydration
+degradation warnings (every degradation warning emits a bounded
+`error_code`), and zero arbitrary continuous floating-point values are
+emitted as telemetry attributes. Continuous scalar quantities (such as
+*ε*<sub>eff</sub> in `cortext.retrieval.zca_eps_eff`) are recorded
+strictly as histogram observations rather than attribute labels.
 
 # Systems Architecture and Performance
 

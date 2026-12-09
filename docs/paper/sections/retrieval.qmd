@@ -256,8 +256,7 @@ stem-BM25 ranker of `v2.0.0`:
 ## Historical `v2.0.0` Hybrid & Reranker Channels (Removed in `v3.0.0`)
 
 Cortext `v2.0.0` (engine v5, built on 256-dim AIST-87M) used three auxiliary
-retrieval mechanisms that were deleted in the `v3.0.0` hard cutover (commit
-`e06b4cf4`, `-14,588` lines):
+retrieval mechanisms that were deleted in the `v3.0.0` hard cutover:
 
 1. **FTS5 BM25 keyword channel (`memory_text_fts`, `cortext_bm25_topk`).**
    Indexed porter-stemmed `unicode61` tokens for text memories only and fused
