@@ -45,6 +45,10 @@ option(CORTEXT_FETCH_GGML
        "Fetch and build bundled ggml when CORTEXT_GGML_SOURCE_DIR is unset" ON)
 option(CORTEXT_USE_SYSTEM_GGML
        "Use preinstalled ggml headers/libraries instead of bundled ggml" OFF)
+option(CORTEXT_ENABLE_EMBEDDINGGEMMA2
+       "Build native in-process EmbeddingGemma-2 encoder backed by libllama and libmtmd" OFF)
+set(CORTEXT_LLAMA_CPP_PREFIX "" CACHE PATH
+    "Optional prefix for llama.cpp (libllama + libmtmd); auto-detects /opt/homebrew/opt/llama.cpp when unset")
 option(CORTEXT_ALLOW_CLANGCL_ARM
        "Allow clang-cl for ARM ggml (requires explicit opt-in)" OFF)
 # Default ON: link Git AIST shards into libcortext; assemble full GGUF at load.
@@ -456,9 +460,138 @@ function(cortext_patch_fetched_ggml_arm_guard ggml_source_dir)
 endfunction()
 
 set(CORTEXT_GGML_AVAILABLE OFF)
+set(CORTEXT_EMBEDDINGGEMMA2_AVAILABLE OFF)
 if(NOT EMSCRIPTEN)
   set(_cortext_ggml_header_path "")
-  if(CORTEXT_USE_SYSTEM_GGML)
+  if(CORTEXT_ENABLE_EMBEDDINGGEMMA2)
+    set(_cortext_llama_hints "")
+    if(CORTEXT_LLAMA_CPP_PREFIX)
+      list(APPEND _cortext_llama_hints "${CORTEXT_LLAMA_CPP_PREFIX}")
+    endif()
+    list(APPEND _cortext_llama_hints
+      /opt/homebrew/opt/llama.cpp
+      /usr/local/opt/llama.cpp
+      /opt/homebrew
+      /usr/local
+      /usr
+    )
+    set(_cortext_ggml_hints "")
+    if(CORTEXT_LLAMA_CPP_PREFIX)
+      list(APPEND _cortext_ggml_hints "${CORTEXT_LLAMA_CPP_PREFIX}")
+    endif()
+    list(APPEND _cortext_ggml_hints
+      /opt/homebrew/opt/ggml
+      /usr/local/opt/ggml
+      /opt/homebrew
+      /usr/local
+      /usr
+    )
+
+    find_package(ggml CONFIG QUIET
+      HINTS ${_cortext_ggml_hints}
+      PATH_SUFFIXES lib/cmake/ggml lib64/cmake/ggml
+    )
+    find_package(llama CONFIG QUIET
+      HINTS ${_cortext_llama_hints}
+      PATH_SUFFIXES lib/cmake/llama lib64/cmake/llama
+    )
+
+    set(_cortext_llama_include_dir "")
+    set(_cortext_llama_lib_dir "")
+    set(_cortext_llama_target "")
+    if(TARGET llama)
+      set(_cortext_llama_target llama)
+      if(LLAMA_INCLUDE_DIR)
+        set(_cortext_llama_include_dir "${LLAMA_INCLUDE_DIR}")
+      endif()
+      if(LLAMA_LIB_DIR)
+        set(_cortext_llama_lib_dir "${LLAMA_LIB_DIR}")
+      endif()
+    else()
+      find_path(CORTEXT_LLAMA_INCLUDE_DIR
+        NAMES llama.h
+        HINTS ${_cortext_llama_hints}
+        PATH_SUFFIXES include
+      )
+      find_library(CORTEXT_LLAMA_LIBRARY
+        NAMES llama libllama
+        HINTS ${_cortext_llama_hints}
+        PATH_SUFFIXES lib lib64
+      )
+      if(CORTEXT_LLAMA_INCLUDE_DIR AND CORTEXT_LLAMA_LIBRARY)
+        set(_cortext_llama_include_dir "${CORTEXT_LLAMA_INCLUDE_DIR}")
+        get_filename_component(_cortext_llama_lib_dir "${CORTEXT_LLAMA_LIBRARY}" DIRECTORY)
+        set(_cortext_llama_target "${CORTEXT_LLAMA_LIBRARY}")
+      endif()
+    endif()
+
+    find_path(CORTEXT_MTMD_INCLUDE_DIR
+      NAMES mtmd.h
+      HINTS "${_cortext_llama_include_dir}" ${_cortext_llama_hints}
+      PATH_SUFFIXES include
+    )
+    find_library(CORTEXT_MTMD_LIBRARY
+      NAMES mtmd libmtmd
+      HINTS "${_cortext_llama_lib_dir}" ${_cortext_llama_hints}
+      PATH_SUFFIXES lib lib64
+    )
+
+    set(_cortext_gemma2_ggml_include_dir "")
+    if(GGML_INCLUDE_DIR)
+      set(_cortext_gemma2_ggml_include_dir "${GGML_INCLUDE_DIR}")
+    else()
+      find_path(_cortext_gemma2_ggml_include_dir
+        NAMES ggml.h ggml-backend.h
+        HINTS ${_cortext_ggml_hints} "${_cortext_llama_include_dir}"
+        PATH_SUFFIXES include
+      )
+    endif()
+
+    if(NOT _cortext_llama_target
+       OR NOT _cortext_llama_include_dir
+       OR NOT CORTEXT_MTMD_INCLUDE_DIR
+       OR NOT CORTEXT_MTMD_LIBRARY
+       OR NOT _cortext_gemma2_ggml_include_dir)
+      message(FATAL_ERROR
+        "CORTEXT_ENABLE_EMBEDDINGGEMMA2=ON requires libllama, libmtmd, and matching ggml headers/libraries. "
+        "Set CORTEXT_LLAMA_CPP_PREFIX to your llama.cpp install prefix (e.g. /opt/homebrew/opt/llama.cpp).")
+    endif()
+
+    # Reuse the exact ggml linked by libllama/libmtmd instead of bundled ggml v0.9.5
+    # to avoid symbol and ABI clashes across two ggml versions in the same process.
+    set(CORTEXT_GGML_AVAILABLE ON)
+    set(CORTEXT_EMBEDDINGGEMMA2_AVAILABLE ON)
+    set(_cortext_ggml_header_path "${_cortext_gemma2_ggml_include_dir}/ggml-backend.h")
+    target_include_directories(cortext SYSTEM PRIVATE
+      "${_cortext_llama_include_dir}"
+      "${CORTEXT_MTMD_INCLUDE_DIR}"
+      "${_cortext_gemma2_ggml_include_dir}"
+    )
+    target_link_libraries(cortext PRIVATE
+      ${_cortext_llama_target}
+      ${CORTEXT_MTMD_LIBRARY}
+    )
+    if(TARGET ggml::ggml)
+      target_link_libraries(cortext PRIVATE ggml::ggml)
+    else()
+      find_library(_cortext_gemma2_ggml_lib NAMES ggml libggml HINTS ${_cortext_ggml_hints} PATH_SUFFIXES lib lib64 REQUIRED)
+      target_link_libraries(cortext PRIVATE ${_cortext_gemma2_ggml_lib})
+    endif()
+    if(TARGET ggml::ggml-base)
+      target_link_libraries(cortext PRIVATE ggml::ggml-base)
+    else()
+      find_library(_cortext_gemma2_ggml_base_lib NAMES ggml-base libggml-base HINTS ${_cortext_ggml_hints} PATH_SUFFIXES lib lib64)
+      if(_cortext_gemma2_ggml_base_lib)
+        target_link_libraries(cortext PRIVATE ${_cortext_gemma2_ggml_base_lib})
+      endif()
+    endif()
+    if(UNIX AND NOT APPLE AND _cortext_llama_lib_dir)
+      target_link_options(cortext PUBLIC "-Wl,-rpath,${_cortext_llama_lib_dir}")
+    endif()
+    target_compile_definitions(cortext PUBLIC CORTEXT_ENABLE_EMBEDDINGGEMMA2=1)
+    message(STATUS
+      "Cortext: EmbeddingGemma-2 native encoder enabled (llama=${_cortext_llama_include_dir}, mtmd=${CORTEXT_MTMD_LIBRARY}, ggml=${_cortext_gemma2_ggml_include_dir})")
+  elseif(CORTEXT_USE_SYSTEM_GGML)
     set(CORTEXT_GGML_INCLUDE_DIR "${CORTEXT_GGML_INCLUDE_DIR}" CACHE PATH
         "Path to the directory containing ggml.h and ggml-backend.h")
     set(CORTEXT_GGML_LIBRARY "${CORTEXT_GGML_LIBRARY}" CACHE FILEPATH
@@ -611,10 +744,12 @@ if(APPLE)
   endif()
 endif()
 
-# The AIST GGUF encoder is Cortext's required embedding model; its native
-# runtime always builds.
+# The AIST GGUF encoder is Cortext's default embedding model; its native
+# runtime always builds. EmbeddingGemma-2 compiles its config/factory surface
+# always and enables libllama/libmtmd execution when CORTEXT_ENABLE_EMBEDDINGGEMMA2=ON.
 target_sources(cortext PRIVATE src/models/aist_gguf_encoder.cpp
-                               src/models/aist_late_interaction.cpp)
+                               src/models/aist_late_interaction.cpp
+                               src/models/embeddinggemma2_encoder.cpp)
 
 add_library(cortext::cortext ALIAS cortext)
 

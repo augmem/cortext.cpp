@@ -14,7 +14,8 @@ namespace cortext::store
 /// then run any newer migrations. The pass holds the write lock throughout.
 ///
 /// @param store The store to migrate.
-void ApplyMigrations (Store &store);
+/// @param embedding_dim Vector dimension for fresh vec0 tables (default 256).
+void ApplyMigrations (Store &store, int embedding_dim = 256);
 
 // --- Helpers for idempotent DDL (useful inside migrations) ---
 

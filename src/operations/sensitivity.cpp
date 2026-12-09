@@ -126,7 +126,9 @@ UpdateSensitivity::Execute (OperationContext &context, Transaction &tx) const
     }
   const auto &x = *x_ptr;
   if (p_ctx.centroids.has_value ()
-      && p_ctx.centroids->emotion_centroids.size () == kNumEmotions)
+      && p_ctx.centroids->emotion_centroids.size () == kNumEmotions
+      && x.size () > 0
+      && x.size () == p_ctx.centroids->emotion_centroids[0].size ())
     {
       const auto &centroids = p_ctx.centroids->emotion_centroids;
       std::vector<double> raw_cos;

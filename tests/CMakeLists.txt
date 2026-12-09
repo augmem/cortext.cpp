@@ -78,6 +78,7 @@ add_executable(cortext_tests
   formula_validation.test.cpp
   regression_behavior.test.cpp
   aist_gguf_encoder.test.cpp
+  embeddinggemma2_encoder.test.cpp
 )
 
 # Asset- and submodule-dependent tests are gated at configure time: a test

@@ -98,6 +98,19 @@ public:
   std::vector<int> DebugTokenizeText (const std::string &text) const;
   AistRuntimeStats DebugRuntimeStats () const;
 
+  using Encoder::EncodeAudio;
+  using Encoder::EncodeAudioPositions;
+  using Encoder::EncodeImage;
+  using Encoder::EncodeImagePositions;
+  using Encoder::EncodeText;
+  using Encoder::EncodeTextPositions;
+
+  int
+  EmbeddingDim () const override
+  {
+    return 256;
+  }
+
   void EncodeText (const std::string &text,
                    std::vector<float> &out_embedding) override;
   void EncodeAudio (const float *pcm, std::size_t num_samples,

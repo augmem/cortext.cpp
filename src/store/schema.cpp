@@ -83,12 +83,19 @@ ApplySingleMigrationInTransaction (Store &store, const Migration &m)
 /// @brief The schema of migrations 0..kBaselineVersion, created directly.
 ///
 /// Each statement here yields the same sqlite_schema entry the legacy chain
-/// leaves behind (tests/schema_baseline.test.cpp compares them exactly).
-/// Column order follows the chain: columns added by ALTER TABLE come last.
-const std::vector<std::string> &
-BaselineStatements ()
+/// leaves behind (tests/schema_baseline.test.cpp compares them exactly) when
+/// embedding_dim == 256. Column order follows the chain: columns added by
+/// ALTER TABLE come last.
+std::vector<std::string>
+BaselineStatements (int embedding_dim)
 {
-  static const std::vector<std::string> statements = {
+  if (embedding_dim <= 0)
+    {
+      throw std::invalid_argument (
+          "BaselineStatements requires embedding_dim > 0");
+    }
+  const std::string dim_str = std::to_string (embedding_dim);
+  return {
       // ------------------------------------------------------------------
       // Object store payloads (sqlite-objstore) and episodes
       // ------------------------------------------------------------------
@@ -215,12 +222,12 @@ BaselineStatements ()
       // ------------------------------------------------------------------
       "CREATE VIRTUAL TABLE embeddings USING vec0("
       "embedding_id INTEGER PRIMARY KEY,"
-      "embedding float[256],"
+      "embedding float[" + dim_str + "],"
       "+created_at integer"
       ")",
       "CREATE VIRTUAL TABLE current_memory_embeddings USING vec0("
       "memory_id INTEGER PRIMARY KEY,"
-      "embedding float[256],"
+      "embedding float[" + dim_str + "],"
       "+embedding_id INTEGER,"
       "+created_at INTEGER"
       ")",
@@ -522,7 +529,6 @@ BaselineStatements ()
       "BEGIN DELETE FROM standing_signals "
       "WHERE signal_id = old.signal_id; END",
   };
-  return statements;
 }
 
 /// @brief Migrations newer than the baseline.
@@ -554,9 +560,10 @@ IsEmptyStore (Store &store, const std::set<int64_t> &applied_ids)
 /// applied, so the ledger matches a store that ran the chain.
 void
 ApplyBaselineInTransaction (Store &store,
-                            const std::vector<Migration> &legacy)
+                            const std::vector<Migration> &legacy,
+                            int embedding_dim)
 {
-  for (const auto &sql : BaselineStatements ())
+  for (const auto &sql : BaselineStatements (embedding_dim))
     {
       try
         {
@@ -590,8 +597,14 @@ enum class SchemaPath
 };
 
 void
-ApplyMigrationsThrough (Store &store, int64_t maximum_id, SchemaPath path)
+ApplyMigrationsThrough (Store &store, int64_t maximum_id, SchemaPath path,
+                        int embedding_dim = 256)
 {
+  if (embedding_dim <= 0)
+    {
+      throw std::invalid_argument (
+          "ApplyMigrations requires embedding_dim > 0");
+    }
   // Migrations must own the write lock before reading the applied set. Use
   // direct SQL so this does not depend on the configurable default transaction
   // mode used by normal processing transactions.
@@ -618,7 +631,7 @@ ApplyMigrationsThrough (Store &store, int64_t maximum_id, SchemaPath path)
           && maximum_id >= kBaselineVersion
           && IsEmptyStore (store, applied_ids))
         {
-          ApplyBaselineInTransaction (store, migrations);
+          ApplyBaselineInTransaction (store, migrations, embedding_dim);
           for (const auto &m : migrations)
             applied_ids.insert (m.id);
         }
@@ -700,7 +713,7 @@ DebugApplyLegacyMigrationChainThroughForTest (Store &store,
 std::vector<std::string>
 DebugBaselineStatementsForTest ()
 {
-  return BaselineStatements ();
+  return BaselineStatements (256);
 }
 #endif
 
@@ -749,10 +762,10 @@ ColumnExists (Store &store, const std::string &table_name,
 }
 
 void
-ApplyMigrations (Store &store)
+ApplyMigrations (Store &store, int embedding_dim)
 {
   ApplyMigrationsThrough (store, std::numeric_limits<int64_t>::max (),
-                          SchemaPath::kBaselineWhenEmpty);
+                          SchemaPath::kBaselineWhenEmpty, embedding_dim);
 }
 
 } // namespace cortext::store

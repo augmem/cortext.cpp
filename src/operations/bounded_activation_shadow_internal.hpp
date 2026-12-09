@@ -28,7 +28,7 @@
 namespace cortext::operations::bounded_activation_shadow_internal
 {
 
-constexpr std::size_t kMaximumEmbeddingDimension = 256;
+constexpr std::size_t kMaximumEmbeddingDimension = 768;
 constexpr std::size_t kMaximumRoots = 32;
 constexpr std::size_t kMaximumLeafBeam = 8;
 constexpr std::size_t kMaximumCandidateIdentities = 8 * (1 + 12) * 40;

@@ -254,15 +254,22 @@ NormalizeVector (std::vector<float> &v)
 }
 
 std::vector<float>
-RetrievalEmbeddingView (const std::vector<float> &encoded)
+RetrievalEmbeddingView (const std::vector<float> &encoded, int target_dim)
 {
   std::vector<float> out = encoded;
-  if (out.size () > 256)
+  if (target_dim > 0 && out.size () > static_cast<std::size_t> (target_dim))
     {
-      out.resize (256);
+      out.resize (static_cast<std::size_t> (target_dim));
       NormalizeVector (out);
     }
   return out;
+}
+
+EncodeRole
+RoleForRetention (Retention retention)
+{
+  return retention == Retention::Ephemeral ? EncodeRole::Query
+                                           : EncodeRole::Document;
 }
 
 std::vector<float>
@@ -2667,13 +2674,27 @@ struct Cortext::Impl
   /// Learned late-interaction reranker (required with the AIST encoder).
   std::unique_ptr<internal::LateInteractionModel> late_interaction;
 
+  std::vector<float>
+  RetrievalEmbedding (const std::vector<float> &encoded) const
+  {
+    const int target_dim = encoder ? encoder->EmbeddingDim () : 256;
+    return RetrievalEmbeddingView (encoded, target_dim);
+  }
+
   /// @brief Encodes a signal and builds its late-interaction set (query set
   /// for Ephemeral signals, stored codes otherwise) from the encoder's
-  /// position features.
+  /// position features when a late-interaction reranker is loaded.
   void
   EncodeTextSignal (const std::string &text, Retention retention,
                     std::vector<float> &v, LateInteractionSet &li)
   {
+    const EncodeRole role = RoleForRetention (retention);
+    if (!late_interaction)
+      {
+        encoder->EncodeText (text, v, role);
+        li = {};
+        return;
+      }
     // A repeated query reuses its query set; the encoder's own semantic
     // cache then serves the embedding, as it did before position features.
     if (retention == Retention::Ephemeral)
@@ -2681,12 +2702,12 @@ struct Cortext::Impl
         if (const std::vector<float> *hit = query_set_cache.Find (text))
           {
             UnpackQuerySet (*hit, li);
-            encoder->EncodeText (text, v);
+            encoder->EncodeText (text, v, role);
             return;
           }
       }
     EncoderPositions positions;
-    encoder->EncodeTextPositions (text, v, positions);
+    encoder->EncodeTextPositions (text, v, positions, role);
     li = BuildLateInteraction (positions, retention);
     if (retention == Retention::Ephemeral)
       {
@@ -2726,9 +2747,16 @@ struct Cortext::Impl
                      int channels, Retention retention, std::vector<float> &v,
                      LateInteractionSet &li)
   {
+    const EncodeRole role = RoleForRetention (retention);
+    if (!late_interaction)
+      {
+        encoder->EncodeImage (data, width, height, channels, v, role);
+        li = {};
+        return;
+      }
     EncoderPositions positions;
-    encoder->EncodeImagePositions (data, width, height, channels, v,
-                                   positions);
+    encoder->EncodeImagePositions (data, width, height, channels, v, positions,
+                                   role);
     li = BuildLateInteraction (positions, retention);
   }
 
@@ -2737,8 +2765,15 @@ struct Cortext::Impl
                      Retention retention, std::vector<float> &v,
                      LateInteractionSet &li)
   {
+    const EncodeRole role = RoleForRetention (retention);
+    if (!late_interaction)
+      {
+        encoder->EncodeAudio (pcm, num_samples, v, role);
+        li = {};
+        return;
+      }
     EncoderPositions positions;
-    encoder->EncodeAudioPositions (pcm, num_samples, v, positions);
+    encoder->EncodeAudioPositions (pcm, num_samples, v, positions, role);
     li = BuildLateInteraction (positions, retention);
   }
 
@@ -2746,6 +2781,10 @@ struct Cortext::Impl
   BuildLateInteraction (const EncoderPositions &positions,
                         Retention retention) const
   {
+    if (!late_interaction)
+      {
+        return {};
+      }
     return retention == Retention::Ephemeral
                ? late_interaction->QuerySet (positions)
                : late_interaction->MemorySet (positions);
@@ -2771,27 +2810,31 @@ struct Cortext::Impl
       }
 
     auto text_encoder = internal::CreatePreferredTextEncoder ();
-    // Pin every precomputed vector to the encoder that produced it. The
-    // runtime similarity space is the 256-d Matryoshka slice (see the vec0
-    // schema in store/schema.cpp); comparing vectors across encoder spaces
-    // is silently wrong, so mismatches are fatal rather than degraded.
+    const int embedding_dim = text_encoder.encoder->EmbeddingDim ();
+    // Pin every precomputed vector to the encoder and dimensionality that
+    // produced it (see the vec0 schema in store/schema.cpp); comparing vectors
+    // across encoder spaces is silently wrong, so mismatches are fatal.
     embedding_model_pin = models::ComputeEmbeddingModelPin (
-        text_encoder.backend_name, text_encoder.resolved_path, 256);
+        text_encoder.backend_name, text_encoder.resolved_path, embedding_dim);
     VerifyEmbeddingModel (*store, embedding_model_pin);
     encoder = std::move (text_encoder.encoder);
-    // The late-interaction reranker ships with the AIST model (Git shards
-    // linked into the library) and is required with it, like the encoder.
-    const auto li_path = internal::ResolveLateInteractionModelPath (
-        text_encoder.resolved_path);
-    if (!li_path)
+    if (text_encoder.backend_name == "AIST-87M-GGUF")
       {
-        throw std::runtime_error (
-            "AIST late-interaction reranker (AIST-87M-LI.gguf) not found beside "
-            + text_encoder.resolved_path.string ()
-            + " and not linked into this build; set CORTEXT_LI_MODEL_PATH "
-              "to its .gguf file");
+        // The late-interaction reranker ships with the AIST model (Git shards
+        // linked into the library) and is required with it, like the encoder.
+        const auto li_path = internal::ResolveLateInteractionModelPath (
+            text_encoder.resolved_path);
+        if (!li_path)
+          {
+            throw std::runtime_error (
+                "AIST late-interaction reranker (AIST-87M-LI.gguf) not found "
+                "beside "
+                + text_encoder.resolved_path.string ()
+                + " and not linked into this build; set CORTEXT_LI_MODEL_PATH "
+                  "to its .gguf file");
+          }
+        late_interaction = internal::LateInteractionModel::Load (*li_path);
       }
-    late_interaction = internal::LateInteractionModel::Load (*li_path);
 
     root_operations = BuildRootOperationSet (false);
     processor = std::make_unique<cortext::SignalProcessor> (
@@ -2906,7 +2949,7 @@ struct Cortext::Impl
     const auto encoded = ToStdVector (embedding);
 
     cortext::Signal s;
-    s.embedding = ToEigen (RetrievalEmbeddingView (encoded));
+    s.embedding = ToEigen (RetrievalEmbedding (encoded));
     s.timestamp = timestamp != 0 ? timestamp : NowMillis ();
     s.source_id = source_id;
     s.retention = retention;
@@ -2942,7 +2985,7 @@ struct Cortext::Impl
   {
     const auto encoded = ToStdVector (embedding);
     cortext::Signal s;
-    s.embedding = ToEigen (RetrievalEmbeddingView (encoded));
+    s.embedding = ToEigen (RetrievalEmbedding (encoded));
     s.timestamp = timestamp;
     s.source_id = source_id;
     s.force_consolidation = force_consolidation;
@@ -3487,7 +3530,7 @@ Cortext::ProcessText (const std::string &text, const std::string &source_id,
   // carries bytes, else the text itself. Text stays the encoded input.
   const auto process_start = std::chrono::steady_clock::now ();
   cortext::Signal s;
-  s.embedding = ToEigen (RetrievalEmbeddingView (v));
+  s.embedding = ToEigen (impl_->RetrievalEmbedding (v));
   s.timestamp = impl_->NowMillis ();
   s.source_id = source_id;
   s.retention = retention;
@@ -3545,7 +3588,7 @@ Cortext::ProcessTextAt (const std::string &text, const std::string &source_id,
   // Build signal with payload for MemoryStorage
   const auto process_start = std::chrono::steady_clock::now ();
   cortext::Signal s;
-  s.embedding = ToEigen (RetrievalEmbeddingView (v));
+  s.embedding = ToEigen (impl_->RetrievalEmbedding (v));
   s.timestamp = timestamp;
   s.source_id = source_id;
   s.retention = retention;
@@ -3617,7 +3660,7 @@ Cortext::ProcessAudio (const float *pcm, std::size_t num_samples,
   // Build signal with payload for MemoryStorage
   const auto process_start = std::chrono::steady_clock::now ();
   cortext::Signal s;
-  s.embedding = ToEigen (RetrievalEmbeddingView (v));
+  s.embedding = ToEigen (impl_->RetrievalEmbedding (v));
   s.timestamp = impl_->NowMillis ();
   s.source_id = source_id;
   s.retention = retention;
@@ -3694,7 +3737,7 @@ Cortext::ProcessAudio (const float *pcm, std::size_t num_samples,
 
   const auto process_start = std::chrono::steady_clock::now ();
   cortext::Signal s;
-  s.embedding = ToEigen (RetrievalEmbeddingView (v));
+  s.embedding = ToEigen (impl_->RetrievalEmbedding (v));
   s.timestamp = impl_->NowMillis ();
   s.source_id = source_id;
   s.retention = retention;
@@ -3769,7 +3812,7 @@ Cortext::ProcessImage (const std::uint8_t *data, int width, int height,
   // Build signal with payload for MemoryStorage
   const auto process_start = std::chrono::steady_clock::now ();
   cortext::Signal s;
-  s.embedding = ToEigen (RetrievalEmbeddingView (v));
+  s.embedding = ToEigen (impl_->RetrievalEmbedding (v));
   s.timestamp = impl_->NowMillis ();
   s.source_id = source_id;
   s.retention = retention;
@@ -3846,7 +3889,7 @@ Cortext::ProcessImage (const std::uint8_t *data, int width, int height,
 
   const auto process_start = std::chrono::steady_clock::now ();
   cortext::Signal s;
-  s.embedding = ToEigen (RetrievalEmbeddingView (v));
+  s.embedding = ToEigen (impl_->RetrievalEmbedding (v));
   s.timestamp = impl_->NowMillis ();
   s.source_id = source_id;
   s.retention = retention;
@@ -3975,7 +4018,7 @@ internal::ReplayIngress::ProcessTextAt (Cortext &cortext,
 
   const auto process_start = std::chrono::steady_clock::now ();
   cortext::Signal s;
-  s.embedding = ToEigen (RetrievalEmbeddingView (v));
+  s.embedding = ToEigen (cortext.impl_->RetrievalEmbedding (v));
   s.timestamp = timestamp != 0 ? timestamp : cortext.impl_->NowMillis ();
   s.source_id = source_id;
   s.retention = retention;
@@ -4047,7 +4090,7 @@ internal::ReplayIngress::ProcessAudioAt (Cortext &cortext, const float *pcm,
 
   const auto process_start = std::chrono::steady_clock::now ();
   cortext::Signal s;
-  s.embedding = ToEigen (RetrievalEmbeddingView (v));
+  s.embedding = ToEigen (cortext.impl_->RetrievalEmbedding (v));
   s.timestamp = timestamp != 0 ? timestamp : cortext.impl_->NowMillis ();
   s.source_id = source_id;
   s.retention = retention;
@@ -4123,7 +4166,7 @@ internal::ReplayIngress::ProcessImageAt (Cortext &cortext,
 
   const auto process_start = std::chrono::steady_clock::now ();
   cortext::Signal s;
-  s.embedding = ToEigen (RetrievalEmbeddingView (v));
+  s.embedding = ToEigen (cortext.impl_->RetrievalEmbedding (v));
   s.timestamp = timestamp != 0 ? timestamp : cortext.impl_->NowMillis ();
   s.source_id = source_id;
   s.retention = retention;
@@ -4321,7 +4364,7 @@ struct StreamingTextProbeSession::Impl
       }
 
     cortext::Signal signal;
-    signal.embedding = ToEigen (RetrievalEmbeddingView (embedding));
+    signal.embedding = ToEigen (cortext->impl_->RetrievalEmbedding (embedding));
     signal.timestamp = timestamp != 0 ? timestamp
                                       : cortext->impl_->NowMillis ();
     signal.source_id = source_id;

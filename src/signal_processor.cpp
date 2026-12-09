@@ -9,6 +9,7 @@
 #include "cortext/operations/working_memory.hpp"
 #include "cortext/operations/write_gate.hpp"
 #include "cortext/processor.hpp"
+#include "cortext/encoder/encoder.hpp"
 #include "cortext/processor/operation_context.hpp"
 #include "cortext/store/sqlite_store.hpp"
 #include "cortext/store/store.hpp"
@@ -2703,7 +2704,8 @@ SignalProcessor::SignalProcessor (const Config &config,
   const auto now_ms = clock_->NowMillis ();
   if (store_)
     {
-      cortext::store::ApplyMigrations (*store_);
+      const int embedding_dim = config_.encoder->EmbeddingDim ();
+      cortext::store::ApplyMigrations (*store_, embedding_dim);
       // The member index reads the rows already stored on a connection and
       // thread of its own while the rest of open runs
       // (member_vector_index_internal.hpp).
