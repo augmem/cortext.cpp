@@ -6,7 +6,6 @@
 #include "family_embedding_features_internal.hpp"
 #include "retrieval_trace_state.hpp"
 #include "member_vector_index_internal.hpp"
-#include "modality_agnostic_config_internal.hpp"
 #include "standing_memory_internal.hpp"
 #include "temporal_seed_internal.hpp"
 #include "zca_whitening_internal.hpp"
@@ -1396,11 +1395,12 @@ RebuildSurfaceSearchCache (Transaction &tx, ProcessorContext &p_ctx,
               p_ctx, current_surface_database_current);
       return true;
     }
-  catch (const std::exception &e)
+  catch (const std::exception &)
     {
       telemetry::LogDebug (
           "cortext.graph_retrieval.cache_rebuild_unavailable",
-          { telemetry::Attribute::String ("error", e.what ()) });
+          { telemetry::Attribute::String ("error_code",
+                                          "cache_rebuild_failed") });
       return false;
     }
 }
@@ -2179,8 +2179,11 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
   bool zca_active = false;
   if (signal.retention == Retention::Ephemeral && embedding_dim > 0)
     {
+      const auto &geom = context.GetConfig ().retrieval_geometry;
       const double configured_beta
-          = modality_agnostic_internal::AnisotropyProjectionBeta ();
+          = std::isfinite (geom.anisotropy_beta)
+                ? std::clamp (geom.anisotropy_beta, 0.0, 1.0)
+                : 0.0;
       if (configured_beta > 0.0)
         {
           const auto proj_started = std::chrono::steady_clock::now ();
@@ -2191,13 +2194,16 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
                                .count ();
           if (anisotropy_active)
             {
-              if (modality_agnostic_internal::ZcaWhiteningEnabled ())
+              if (geom.zca_enabled)
                 {
+                  zca_whitening_internal::Params zca_params;
+                  zca_params.eps0 = geom.zca_eps;
+                  zca_params.adapt_c = geom.zca_adapt_c;
+                  zca_params.power = geom.zca_power;
                   const auto zca_state
                       = zca_whitening_internal::EnsureOperator (
                           p_ctx, anisotropy_proj.mu_hat, anisotropy_proj.beta,
-                          zca_whitening_internal::ActiveParams (), nullptr,
-                          &zca_build_ms);
+                          zca_params, nullptr, &zca_build_ms);
                   if (zca_state)
                     {
                       const auto q_started = std::chrono::steady_clock::now ();
@@ -2474,11 +2480,11 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
                             seen_seed_memory_ids);
           sql_fallback_rows_current = constructive_recall_enabled;
         }
-      catch (const std::exception &e)
+      catch (const std::exception &)
         {
           telemetry::LogDebug (
               "cortext.graph_retrieval.eligible_knn_unavailable",
-              { telemetry::Attribute::String ("error", e.what ()) });
+              { telemetry::Attribute::String ("error_code", "query_failed") });
         }
       profile_timing ("GraphRetrieve.seed_knn_sql", section_start);
     }
@@ -2782,11 +2788,12 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
                   tx, reference_ts, static_cast<long long> (exclusion_ts),
                   temporal_cfg.limit * 2 + 4);
             }
-          catch (const std::exception &e)
+          catch (const std::exception &)
             {
               telemetry::LogWarn (
                   "cortext.graph_retrieval.temporal_unavailable",
-                  { telemetry::Attribute::String ("error", e.what ()) });
+                  { telemetry::Attribute::String ("error_code",
+                                                  "query_failed") });
             }
         }
       std::size_t temporal_added = 0;
@@ -2875,11 +2882,11 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
               p_ctx, tx, signal, static_cast<long long> (exclusion_ts),
               embedding_dim, anisotropy_ptr, zca_ptr, &zca_rescore_ms);
         }
-      catch (const std::exception &e)
+      catch (const std::exception &)
         {
           telemetry::LogWarn (
               "cortext.graph_retrieval.standing_unavailable",
-              { telemetry::Attribute::String ("error", e.what ()) });
+              { telemetry::Attribute::String ("error_code", "query_failed") });
         }
       context.AddOperationTiming ("GraphRetrieve.standing_selected",
                                   static_cast<double> (standing_ids.size ()));

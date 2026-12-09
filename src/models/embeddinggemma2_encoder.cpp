@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -125,6 +126,74 @@ bool
 IsSupportedMrlDim (int dim)
 {
   return dim == 128 || dim == 256 || dim == 512 || dim == 768;
+}
+
+int
+MaxThreadCount ()
+{
+  const unsigned int hw = std::thread::hardware_concurrency ();
+  return std::max<int> (64, static_cast<int> (std::min<unsigned int> (
+                                hw * 2u, 1024u)));
+}
+
+void
+ValidateDirectConfig (EmbeddingGemma2Config &config)
+{
+  if (!IsSupportedMrlDim (config.output_dim))
+    {
+      throw std::invalid_argument (
+          "EmbeddingGemma2Encoder: output_dim must be one of 128, 256, 512, "
+          "768 (got "
+          + std::to_string (config.output_dim) + ")");
+    }
+  if (config.n_gpu_layers < 0)
+    {
+      throw std::invalid_argument (
+          "EmbeddingGemma2Encoder: n_gpu_layers must be >= 0 (got "
+          + std::to_string (config.n_gpu_layers) + ")");
+    }
+  if (config.n_threads < 0)
+    {
+      throw std::invalid_argument (
+          "EmbeddingGemma2Encoder: n_threads must be >= 0 (got "
+          + std::to_string (config.n_threads) + ")");
+    }
+  if (config.n_threads > 0)
+    {
+      config.n_threads = std::clamp (config.n_threads, 1, MaxThreadCount ());
+    }
+  if (config.n_ctx < 0)
+    {
+      throw std::invalid_argument (
+          "EmbeddingGemma2Encoder: n_ctx must be >= 0 (got "
+          + std::to_string (config.n_ctx) + ")");
+    }
+  if (config.n_batch < 0)
+    {
+      throw std::invalid_argument (
+          "EmbeddingGemma2Encoder: n_batch must be >= 0 (got "
+          + std::to_string (config.n_batch) + ")");
+    }
+  if (config.n_ubatch < 0)
+    {
+      throw std::invalid_argument (
+          "EmbeddingGemma2Encoder: n_ubatch must be >= 0 (got "
+          + std::to_string (config.n_ubatch) + ")");
+    }
+  if (config.image_max_tokens < 0 || config.image_max_tokens > kMaxContextTokens)
+    {
+      throw std::invalid_argument (
+          "EmbeddingGemma2Encoder: image_max_tokens must be in [0, "
+          + std::to_string (kMaxContextTokens) + "] (got "
+          + std::to_string (config.image_max_tokens) + ")");
+    }
+  if (config.image_min_tokens < 0 || config.image_min_tokens > kMaxContextTokens)
+    {
+      throw std::invalid_argument (
+          "EmbeddingGemma2Encoder: image_min_tokens must be in [0, "
+          + std::to_string (kMaxContextTokens) + "] (got "
+          + std::to_string (config.image_min_tokens) + ")");
+    }
 }
 
 void
@@ -489,7 +558,7 @@ ResolveThreadCount (int requested)
 {
   if (requested > 0)
     {
-      return requested;
+      return std::clamp (requested, 1, MaxThreadCount ());
     }
   const unsigned int hw = std::thread::hardware_concurrency ();
   if (hw == 0)
@@ -690,11 +759,7 @@ EmbeddingGemma2Config::FromEnvironment ()
           throw std::invalid_argument (
               "Invalid CORTEXT_GEMMA2_THREADS: must be >= 1");
         }
-      const unsigned int hw = std::thread::hardware_concurrency ();
-      const int max_threads
-          = std::max<int> (64, static_cast<int> (std::min<unsigned int> (
-                                   hw * 2u, 1024u)));
-      cfg.n_threads = std::clamp (*threads, 1, max_threads);
+      cfg.n_threads = std::clamp (*threads, 1, MaxThreadCount ());
     }
   if (auto n_ctx = ReadEnvInt ("CORTEXT_GEMMA2_CTX"))
     {
@@ -754,12 +819,22 @@ struct EmbeddingGemma2Encoder::Impl
   // - `model` and `vocab` are initialized once in Impl() and never mutated
   //   until ~Impl(), so read-only access (including mtmd_init_from_file) is
   //   safe without holding `mutex`.
-  // - `mmproj_init_mutex` serializes lazy on-disk initialization of `mctx`
-  //   so concurrent text encodes do not block on disk I/O. Lock ordering:
-  //   never acquire `mmproj_init_mutex` while holding `mutex`.
+  // - `mmproj_init_mutex` + `mmproj_init_cv` guard only the lightweight
+  //   `mmproj_state` transition (Unloaded -> Loading -> Loaded). Blocking disk
+  //   I/O and `mtmd_init_from_file` execute with NO mutex held, so concurrent
+  //   text encodes never block and concurrent media callers wait on the CV.
   // - `mutex` guards all mutable inference state: `lctx`, `mctx`,
-  //   `current_n_ctx`, and `current_n_batch`.
+  //   `current_n_ctx`, and `current_n_batch`. `mmproj_init_mutex` and `mutex`
+  //   are never nested.
+  enum class MmprojLoadState
+  {
+    Unloaded,
+    Loading,
+    Loaded,
+  };
   mutable std::mutex mmproj_init_mutex;
+  mutable std::condition_variable mmproj_init_cv;
+  MmprojLoadState mmproj_state = MmprojLoadState::Unloaded;
   mutable std::mutex mutex;
 
   // Destruction order is the reverse of declaration order:
@@ -773,13 +848,7 @@ struct EmbeddingGemma2Encoder::Impl
 
   explicit Impl (EmbeddingGemma2Config cfg) : config (std::move (cfg))
   {
-    if (!IsSupportedMrlDim (config.output_dim))
-      {
-        throw std::invalid_argument (
-            "EmbeddingGemma2Encoder: output_dim must be one of 128, 256, 512, "
-            "768 (got "
-            + std::to_string (config.output_dim) + ")");
-      }
+    ValidateDirectConfig (config);
     if (config.model_path.empty ())
       {
         if (auto resolved = ResolveEmbeddingGemma2ModelPath ())
@@ -920,78 +989,94 @@ struct EmbeddingGemma2Encoder::Impl
       }
   }
 
-  // Loads mmproj without holding `mutex` during disk I/O.
-  // Lock ordering: acquires `mmproj_init_mutex` outside `mutex`.
+  // Loads mmproj without holding any mutex during filesystem/model I/O.
+  // Concurrent callers wait on `mmproj_init_cv` while a single loader runs.
   void
   EnsureMmprojLoaded ()
   {
     {
-      std::lock_guard<std::mutex> lock (mutex);
-      if (mctx != nullptr)
+      std::unique_lock<std::mutex> init_lock (mmproj_init_mutex);
+      mmproj_init_cv.wait (init_lock, [this] () {
+        return mmproj_state != MmprojLoadState::Loading;
+      });
+      if (mmproj_state == MmprojLoadState::Loaded)
         {
           return;
         }
+      mmproj_state = MmprojLoadState::Loading;
     }
 
-    bool supports_vision = false;
-    bool supports_audio = false;
+    struct LoadGuard
     {
-      std::lock_guard<std::mutex> init_lock (mmproj_init_mutex);
+      Impl *self = nullptr;
+      bool committed = false;
+
+      ~LoadGuard ()
       {
-        std::lock_guard<std::mutex> lock (mutex);
-        if (mctx != nullptr)
+        if (self != nullptr && !committed)
           {
-            return;
+            {
+              std::lock_guard<std::mutex> init_lock (self->mmproj_init_mutex);
+              self->mmproj_state = MmprojLoadState::Unloaded;
+            }
+            self->mmproj_init_cv.notify_all ();
           }
       }
-      if (config.mmproj_path.empty () || !FileExistsRegular (config.mmproj_path))
-        {
-          throw std::runtime_error (
-              "EmbeddingGemma2Encoder: mmproj file not found ('"
-              + config.mmproj_path
-              + "'). Set CORTEXT_GEMMA2_MMPROJ_PATH or place mmproj-*.gguf "
-                "beside the model file.");
-        }
+    } guard{ this, false };
 
-      mtmd_context_params mparams = mtmd_context_params_default ();
-      mparams.use_gpu = (config.n_gpu_layers != 0);
-      mparams.print_timings = false;
-      mparams.n_threads = threads;
-      mparams.warmup = false;
-      if (config.image_max_tokens > 0)
-        {
-          mparams.image_max_tokens = config.image_max_tokens;
-          if (config.image_min_tokens > 0)
-            {
-              mparams.image_min_tokens
-                  = std::min (config.image_min_tokens, config.image_max_tokens);
-            }
-          else if (mparams.image_min_tokens > config.image_max_tokens)
-            {
-              mparams.image_min_tokens = config.image_max_tokens;
-            }
-        }
-      else if (config.image_min_tokens > 0)
-        {
-          mparams.image_min_tokens = config.image_min_tokens;
-        }
-
-      MtmdContextPtr loaded (
-          mtmd_init_from_file (config.mmproj_path.c_str (), model.get (),
-                               mparams));
-      if (!loaded)
-        {
-          throw std::runtime_error (
-              "EmbeddingGemma2Encoder: failed to load mmproj from '"
-              + config.mmproj_path + "'");
-        }
-      supports_vision = mtmd_support_vision (loaded.get ());
-      supports_audio = mtmd_support_audio (loaded.get ());
+    if (config.mmproj_path.empty () || !FileExistsRegular (config.mmproj_path))
       {
-        std::lock_guard<std::mutex> lock (mutex);
-        mctx = std::move (loaded);
+        throw std::runtime_error (
+            "EmbeddingGemma2Encoder: mmproj file not found ('"
+            + config.mmproj_path
+            + "'). Set CORTEXT_GEMMA2_MMPROJ_PATH or place mmproj-*.gguf "
+              "beside the model file.");
       }
+
+    mtmd_context_params mparams = mtmd_context_params_default ();
+    mparams.use_gpu = (config.n_gpu_layers != 0);
+    mparams.print_timings = false;
+    mparams.n_threads = threads;
+    mparams.warmup = false;
+    if (config.image_max_tokens > 0)
+      {
+        mparams.image_max_tokens = config.image_max_tokens;
+        if (config.image_min_tokens > 0)
+          {
+            mparams.image_min_tokens
+                = std::min (config.image_min_tokens, config.image_max_tokens);
+          }
+        else if (mparams.image_min_tokens > config.image_max_tokens)
+          {
+            mparams.image_min_tokens = config.image_max_tokens;
+          }
+      }
+    else if (config.image_min_tokens > 0)
+      {
+        mparams.image_min_tokens = config.image_min_tokens;
+      }
+
+    MtmdContextPtr loaded (
+        mtmd_init_from_file (config.mmproj_path.c_str (), model.get (),
+                             mparams));
+    if (!loaded)
+      {
+        throw std::runtime_error (
+            "EmbeddingGemma2Encoder: failed to load mmproj from '"
+            + config.mmproj_path + "'");
+      }
+    const bool supports_vision = mtmd_support_vision (loaded.get ());
+    const bool supports_audio = mtmd_support_audio (loaded.get ());
+    {
+      std::lock_guard<std::mutex> lock (mutex);
+      mctx = std::move (loaded);
     }
+    {
+      std::lock_guard<std::mutex> init_lock (mmproj_init_mutex);
+      mmproj_state = MmprojLoadState::Loaded;
+      guard.committed = true;
+    }
+    mmproj_init_cv.notify_all ();
 
     telemetry::LogInfo (
         "cortext.encoder.gemma2.mmproj_loaded",
@@ -1469,6 +1554,14 @@ struct EmbeddingGemma2Encoder::Impl
         switch (part.kind)
           {
           case ModalityPart::Kind::Text:
+            if (part.text.size ()
+                > static_cast<std::size_t> (
+                    std::numeric_limits<int32_t>::max ()))
+              {
+                throw std::invalid_argument (
+                    "EmbeddingGemma2Encoder::EncodeParts: text part exceeds "
+                    "int32 max length");
+              }
             break;
           case ModalityPart::Kind::Image:
             ValidateImageArgs (part.image_data, part.width, part.height,
@@ -1530,6 +1623,14 @@ struct EmbeddingGemma2Encoder::Impl
               if (part.text.empty ())
                 {
                   break;
+                }
+              if (part.text.size ()
+                  > static_cast<std::size_t> (
+                      std::numeric_limits<int32_t>::max ()))
+                {
+                  throw std::invalid_argument (
+                      "EmbeddingGemma2Encoder::EncodeParts: text part exceeds "
+                      "int32 max length");
                 }
               mtmd_input_text txt{};
               txt.text = part.text.c_str ();
@@ -1609,6 +1710,7 @@ struct EmbeddingGemma2Encoder::Impl
 #else
   explicit Impl (EmbeddingGemma2Config cfg) : config (std::move (cfg))
   {
+    ValidateDirectConfig (config);
     throw std::runtime_error (
         "EmbeddingGemma2Encoder requires a native (non-Emscripten) build");
   }

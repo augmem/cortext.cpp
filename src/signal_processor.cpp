@@ -2712,6 +2712,9 @@ SignalProcessor::SignalProcessor (const Config &config,
       throw std::invalid_argument (
           "SignalProcessor requires finite F/S/T knobs");
     }
+  config_.retrieval_geometry
+      = operations::modality_agnostic_internal::ResolveRetrievalGeometryConfig (
+          config_.retrieval_geometry);
   // Initialize rate observation window capacity derived from Stability knob.
   if (context_)
     {
@@ -3581,23 +3584,24 @@ SignalProcessor::Process (const Signal &signal)
                               : 0.0);
                     }
                 }
-              if (operations::modality_agnostic_internal::ZcaWhiteningEnabled ()
+              const auto &geom = config_.retrieval_geometry;
+              if (geom.zca_enabled && geom.anisotropy_beta > 0.0
                   && !context_->retrieval_surface_cache.empty ())
                 {
-                  const double zca_beta
-                      = operations::modality_agnostic_internal::
-                            AnisotropyProjectionBeta ();
                   const int expected_dim
                       = config_.encoder ? config_.encoder->EmbeddingDim () : 0;
                   Eigen::VectorXf mu_hat;
-                  if (zca_beta > 0.0 && expected_dim > 0
+                  if (expected_dim > 0
                       && operations::historical_surface_search_cache_internal::
                              TryUnitMean (*context_, expected_dim, mu_hat))
                     {
+                      operations::zca_whitening_internal::Params zca_params;
+                      zca_params.eps0 = geom.zca_eps;
+                      zca_params.adapt_c = geom.zca_adapt_c;
+                      zca_params.power = geom.zca_power;
                       double zca_build_ms = 0.0;
                       (void)operations::zca_whitening_internal::EnsureOperator (
-                          *context_, mu_hat, zca_beta,
-                          operations::zca_whitening_internal::ActiveParams (),
+                          *context_, mu_hat, geom.anisotropy_beta, zca_params,
                           nullptr, &zca_build_ms);
                       op_context.AddOperationTiming (
                           "SignalProcessor.zca_build_ms", zca_build_ms);

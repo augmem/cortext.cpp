@@ -445,69 +445,97 @@ ScopedSpan::SetStatusError (std::string_view message)
 void
 AddCounter (std::string_view name, std::uint64_t delta)
 {
-  TelemetryState &state = GetState ();
-  std::lock_guard<std::mutex> lock (state.mu);
-  const opentelemetry::nostd::shared_ptr<metrics_api::Meter> meter
-      = GetOrCreateMeterLocked (state);
-  if (!meter)
+  opentelemetry::nostd::shared_ptr<metrics_api::Counter<std::uint64_t> >
+      counter;
+  {
+    TelemetryState &state = GetState ();
+    std::lock_guard<std::mutex> lock (state.mu);
+    const opentelemetry::nostd::shared_ptr<metrics_api::Meter> meter
+        = GetOrCreateMeterLocked (state);
+    if (!meter)
+      {
+        return;
+      }
+    auto it = state.counters_u64.find (std::string (name));
+    if (it == state.counters_u64.end ())
+      {
+        opentelemetry::nostd::shared_ptr<metrics_api::Counter<std::uint64_t> > c
+            = meter->CreateUInt64Counter (std::string (name));
+        it = state.counters_u64.emplace (std::string (name), std::move (c))
+                 .first;
+      }
+    counter = it->second;
+  }
+  if (!counter)
     {
       return;
     }
-  auto it = state.counters_u64.find (std::string (name));
-  if (it == state.counters_u64.end ())
-    {
-      opentelemetry::nostd::shared_ptr<metrics_api::Counter<std::uint64_t> > c
-          = meter->CreateUInt64Counter (std::string (name));
-      it = state.counters_u64.emplace (std::string (name), std::move (c)).first;
-    }
-  it->second->Add (delta, opentelemetry::context::RuntimeContext::GetCurrent ());
+  counter->Add (delta, opentelemetry::context::RuntimeContext::GetCurrent ());
 }
 
 void
 AddCounter (std::string_view name, std::uint64_t delta,
             std::initializer_list<Attribute> attrs)
 {
-  TelemetryState &state = GetState ();
-  std::lock_guard<std::mutex> lock (state.mu);
-  const opentelemetry::nostd::shared_ptr<metrics_api::Meter> meter
-      = GetOrCreateMeterLocked (state);
-  if (!meter)
+  opentelemetry::nostd::shared_ptr<metrics_api::Counter<std::uint64_t> >
+      counter;
+  {
+    TelemetryState &state = GetState ();
+    std::lock_guard<std::mutex> lock (state.mu);
+    const opentelemetry::nostd::shared_ptr<metrics_api::Meter> meter
+        = GetOrCreateMeterLocked (state);
+    if (!meter)
+      {
+        return;
+      }
+    auto it = state.counters_u64.find (std::string (name));
+    if (it == state.counters_u64.end ())
+      {
+        opentelemetry::nostd::shared_ptr<metrics_api::Counter<std::uint64_t> > c
+            = meter->CreateUInt64Counter (std::string (name));
+        it = state.counters_u64.emplace (std::string (name), std::move (c))
+                 .first;
+      }
+    counter = it->second;
+  }
+  if (!counter)
     {
       return;
     }
-  auto it = state.counters_u64.find (std::string (name));
-  if (it == state.counters_u64.end ())
-    {
-      opentelemetry::nostd::shared_ptr<metrics_api::Counter<std::uint64_t> > c
-          = meter->CreateUInt64Counter (std::string (name));
-      it = state.counters_u64.emplace (std::string (name), std::move (c)).first;
-    }
   const auto kvs = BuildAttributes (attrs);
-  it->second->Add (delta, kvs,
-                   opentelemetry::context::RuntimeContext::GetCurrent ());
+  counter->Add (delta, kvs,
+                opentelemetry::context::RuntimeContext::GetCurrent ());
 }
 
 void
 RecordHistogram (std::string_view name, double value)
 {
-  TelemetryState &state = GetState ();
-  std::lock_guard<std::mutex> lock (state.mu);
-  const opentelemetry::nostd::shared_ptr<metrics_api::Meter> meter
-      = GetOrCreateMeterLocked (state);
-  if (!meter)
+  opentelemetry::nostd::shared_ptr<metrics_api::Histogram<double> > histogram;
+  {
+    TelemetryState &state = GetState ();
+    std::lock_guard<std::mutex> lock (state.mu);
+    const opentelemetry::nostd::shared_ptr<metrics_api::Meter> meter
+        = GetOrCreateMeterLocked (state);
+    if (!meter)
+      {
+        return;
+      }
+    auto it = state.histograms_f64.find (std::string (name));
+    if (it == state.histograms_f64.end ())
+      {
+        opentelemetry::nostd::shared_ptr<metrics_api::Histogram<double> > h
+            = meter->CreateDoubleHistogram (std::string (name));
+        it = state.histograms_f64.emplace (std::string (name), std::move (h))
+                 .first;
+      }
+    histogram = it->second;
+  }
+  if (!histogram)
     {
       return;
     }
-  auto it = state.histograms_f64.find (std::string (name));
-  if (it == state.histograms_f64.end ())
-    {
-      opentelemetry::nostd::shared_ptr<metrics_api::Histogram<double> > h
-          = meter->CreateDoubleHistogram (std::string (name));
-      it = state.histograms_f64.emplace (std::string (name), std::move (h))
-               .first;
-    }
-  it->second->Record (value,
-                      opentelemetry::context::RuntimeContext::GetCurrent ());
+  histogram->Record (value,
+                     opentelemetry::context::RuntimeContext::GetCurrent ());
 }
 
 void

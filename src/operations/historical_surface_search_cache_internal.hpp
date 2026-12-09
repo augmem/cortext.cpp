@@ -1314,7 +1314,7 @@ RemoveEmbedding (const ProcessorContext &ctx, long long embedding_id)
 /// LONG_TERM embeddings kept in lockstep with `p_ctx.retrieval_surface_cache`.
 /// Returns true iff at least 8 LONG_TERM embeddings are present with matching
 /// dimension and non-degenerate norm (> 1e-6). Zero extra SQL reads; O(d).
-inline bool
+[[nodiscard]] inline bool
 TryUnitMean (const ProcessorContext &p_ctx, int expected_dim,
              Eigen::VectorXf &out_mu_hat)
 {

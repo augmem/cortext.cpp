@@ -1,7 +1,6 @@
 #include "zca_whitening_internal.hpp"
 
 #include "member_vector_index_internal.hpp"
-#include "modality_agnostic_config_internal.hpp"
 
 #include "cortext/telemetry/telemetry.hpp"
 
@@ -124,16 +123,6 @@ NeedsRebuild (const internal::ZcaWhiteningState *state, int dim, float beta,
 }
 
 } // namespace
-
-Params
-ActiveParams ()
-{
-  Params p;
-  p.eps0 = modality_agnostic_internal::ZcaEps0 ();
-  p.adapt_c = modality_agnostic_internal::ZcaAdaptC ();
-  p.power = modality_agnostic_internal::ZcaPower ();
-  return p;
-}
 
 std::shared_ptr<const internal::ZcaWhiteningState>
 EnsureOperator (ProcessorContext &p_ctx, const Eigen::VectorXf &mu_hat,
@@ -434,7 +423,8 @@ ScoreColumns (const QueryProjection &query, Eigen::MatrixXf &raw_cols,
   const Eigen::Index m_cand = raw_cols.cols ();
   out_scores.assign (static_cast<std::size_t> (m_cand), 0.0);
   if (m_cand <= 0 || !query.state || !query.state->valid
-      || raw_cols.rows () != query.state->dim)
+      || raw_cols.rows () != query.state->dim
+      || query.q_w.size () != query.state->dim)
     {
       return;
     }
@@ -498,7 +488,9 @@ ScoreColumns (const QueryProjection &query, Eigen::MatrixXf &raw_cols,
 double
 ScoreSingle (const QueryProjection &query, const Eigen::VectorXf &target)
 {
-  if (!query.state || !query.state->valid || target.size () != query.state->dim)
+  if (!query.state || !query.state->valid
+      || target.size () != query.state->dim
+      || query.q_w.size () != query.state->dim)
     {
       return 0.0;
     }

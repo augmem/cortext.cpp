@@ -616,17 +616,29 @@ VerifyVec0TableDimensionsInTransaction (Store &store, int embedding_dim)
     {
       const auto name_it = row.find ("name");
       const auto sql_it = row.find ("sql");
-      if (name_it == row.end () || sql_it == row.end ()
-          || !name_it->second.has_value () || !sql_it->second.has_value ()
-          || name_it->second.type () != typeid (std::string)
-          || sql_it->second.type () != typeid (std::string))
+      if (name_it == row.end () || !name_it->second.has_value ()
+          || name_it->second.type () != typeid (std::string))
         {
-          continue;
+          throw std::runtime_error (
+              "ApplyMigrations: corrupt sqlite_schema row for vec0 table");
         }
       const auto table_name = std::any_cast<std::string> (name_it->second);
+      if (sql_it == row.end () || !sql_it->second.has_value ()
+          || sql_it->second.type () != typeid (std::string))
+        {
+          throw std::runtime_error (
+              "ApplyMigrations: existing vec0 table '" + table_name
+              + "' has no parseable DDL");
+        }
       const auto ddl = std::any_cast<std::string> (sql_it->second);
       const auto existing_dim = ExtractVec0FloatDim (ddl);
-      if (existing_dim && *existing_dim != embedding_dim)
+      if (!existing_dim)
+        {
+          throw std::runtime_error (
+              "ApplyMigrations: existing vec0 table '" + table_name
+              + "' does not declare a parseable float[N] dimension");
+        }
+      if (*existing_dim != embedding_dim)
         {
           throw std::runtime_error (
               "ApplyMigrations: existing vec0 table '" + table_name
@@ -638,8 +650,9 @@ VerifyVec0TableDimensionsInTransaction (Store &store, int embedding_dim)
 }
 
 void
-ApplyMigrationsThrough (Store &store, int64_t maximum_id, SchemaPath path,
-                        int embedding_dim = 512)
+ApplyMigrationsThrough (
+    Store &store, int64_t maximum_id, SchemaPath path, int embedding_dim = 512,
+    const std::function<void (Store &)> &post_migrate_hook = {})
 {
   if (embedding_dim <= 0)
     {
@@ -691,6 +704,11 @@ ApplyMigrationsThrough (Store &store, int64_t maximum_id, SchemaPath path,
         }
 
       VerifyVec0TableDimensionsInTransaction (store, embedding_dim);
+
+      if (post_migrate_hook)
+        {
+          post_migrate_hook (store);
+        }
 
       store.Execute ("COMMIT");
       committed = true;
@@ -791,6 +809,16 @@ ApplyMigrations (Store &store, int embedding_dim)
 {
   ApplyMigrationsThrough (store, std::numeric_limits<int64_t>::max (),
                           SchemaPath::kBaselineWhenEmpty, embedding_dim);
+}
+
+void
+ApplyMigrationsWithPostHook (
+    Store &store, int embedding_dim,
+    const std::function<void (Store &)> &post_migrate_hook)
+{
+  ApplyMigrationsThrough (store, std::numeric_limits<int64_t>::max (),
+                          SchemaPath::kBaselineWhenEmpty, embedding_dim,
+                          post_migrate_hook);
 }
 
 } // namespace cortext::store

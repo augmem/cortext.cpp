@@ -9,6 +9,7 @@
 #include "cortext/internal/replay_ingress.hpp"
 #include "encoder/text_encoder_factory.hpp"
 #include "operations/constructive_recall_internal.hpp"
+#include "operations/modality_agnostic_config_internal.hpp"
 #include "operations/retrieval_trace_state.hpp"
 #include "operations/zca_whitening_internal.hpp"
 #include "operations/signal_record_rollback_internal.hpp"
@@ -140,11 +141,16 @@ RawImageBytes (int width, int height, int channels)
 
 #if !defined(CORTEXT_DISABLE_AUDIO)
 void
-ValidateAudioInput (const float *pcm)
+ValidateAudioInput (const float *pcm, std::size_t num_samples)
 {
   if (pcm == nullptr)
     {
       throw std::invalid_argument ("pcm must not be NULL");
+    }
+  if (num_samples > std::numeric_limits<std::size_t>::max () / sizeof (float))
+    {
+      throw std::invalid_argument (
+          "num_samples exceeds maximum addressable PCM byte size");
     }
 }
 #endif
@@ -395,8 +401,11 @@ ResolveBlobCacheBytes ()
       throw std::invalid_argument (
           "Invalid CORTEXT_BLOB_CACHE_BYTES: value out of range");
     }
+  constexpr std::uint64_t effective_max = std::min<std::uint64_t> (
+      kMaxBlobCacheBytes,
+      static_cast<std::uint64_t> (std::numeric_limits<std::size_t>::max ()));
   if (consumed != raw.size ()
-      || static_cast<std::uint64_t> (parsed) > kMaxBlobCacheBytes)
+      || static_cast<std::uint64_t> (parsed) > effective_max)
     {
       throw std::invalid_argument (
           "Invalid CORTEXT_BLOB_CACHE_BYTES: exceeds maximum 4 GiB");
@@ -407,6 +416,9 @@ ResolveBlobCacheBytes ()
 // Byte-bounded LRU cache for immutable content-addressed object-store blobs
 // (keyed by BLAKE3 blob_id). Avoids re-reading large audio/image/text blobs
 // from SQLite objstore_data on every ingest and query hydration.
+//
+// Synchronization contract: `max_bytes_` is immutable after construction;
+// `mutex_` guards `current_bytes_`, `lru_`, and `map_`.
 class BlobLruCache
 {
 public:
@@ -415,7 +427,7 @@ public:
   {
   }
 
-  bool
+  [[nodiscard]] bool
   Get (const std::vector<unsigned char> &blob_id,
        std::vector<unsigned char> &out)
   {
@@ -456,12 +468,23 @@ public:
       }
     while (payload.size () > max_bytes_ - current_bytes_ && !lru_.empty ())
       {
-        current_bytes_ -= lru_.back ().payload.size ();
+        const std::size_t victim_size = lru_.back ().payload.size ();
+        current_bytes_
+            = (current_bytes_ >= victim_size) ? (current_bytes_ - victim_size)
+                                              : 0;
         map_.erase (lru_.back ().key);
         lru_.pop_back ();
       }
     lru_.push_front (Entry{ key, payload });
-    map_.emplace (lru_.front ().key, lru_.begin ());
+    try
+      {
+        map_.emplace (lru_.front ().key, lru_.begin ());
+      }
+    catch (...)
+      {
+        lru_.pop_front ();
+        throw;
+      }
     current_bytes_ += payload.size ();
   }
 
@@ -481,7 +504,7 @@ private:
     std::vector<unsigned char> payload;
   };
 
-  std::size_t max_bytes_ = kDefaultBlobCacheBytes;
+  const std::size_t max_bytes_ = kDefaultBlobCacheBytes;
   std::size_t current_bytes_ = 0;
   std::list<Entry> lru_;
   std::unordered_map<std::string, std::list<Entry>::iterator> map_;
@@ -642,18 +665,20 @@ LoadObjectPayload (Store *store, ObjectStore *object_store,
           return true;
         }
     }
-  catch (const std::exception &e)
+  catch (const std::exception &)
     {
       telemetry::LogWarn (
           "Failed to load objstore payload",
           { telemetry::Attribute::String ("component", "cortext"),
-            telemetry::Attribute::String ("error", e.what ()) });
+            telemetry::Attribute::String ("error_code",
+                                          "objstore_read_failed") });
     }
   catch (...)
     {
       telemetry::LogWarn (
           "Failed to load objstore payload (unknown error)",
-          { telemetry::Attribute::String ("component", "cortext") });
+          { telemetry::Attribute::String ("component", "cortext"),
+            telemetry::Attribute::String ("error_code", "unknown_error") });
     }
   return false;
 }
@@ -824,20 +849,20 @@ LoadSignalBlobs (Store *store, long long memory_id,
                              matched_timestamps.end ());
       return !out.empty ();
     }
-  catch (const std::exception &e)
+  catch (const std::exception &)
     {
       telemetry::LogWarn (
           "Failed to load signal blobs",
           { telemetry::Attribute::String ("component", "cortext"),
-            telemetry::Attribute::Int64 ("memory_id", memory_id),
-            telemetry::Attribute::String ("error", e.what ()) });
+            telemetry::Attribute::String ("error_code",
+                                          "signal_blob_load_failed") });
     }
   catch (...)
     {
       telemetry::LogWarn (
           "Failed to load signal blobs (unknown error)",
           { telemetry::Attribute::String ("component", "cortext"),
-            telemetry::Attribute::Int64 ("memory_id", memory_id) });
+            telemetry::Attribute::String ("error_code", "unknown_error") });
     }
   return false;
 }
@@ -932,7 +957,7 @@ HydrateMemoryFromRow (Store *store, ObjectStore *object_store,
     return store::BlobFromAny (it->second);
   };
 
-  // v2: Populate from unified memories table
+  // Populate memory metadata from the unified memories table.
   const long long memory_id = get_ll ("memory_id");
   m.id = memory_id;
   m.modality = get_s ("modality");
@@ -978,14 +1003,14 @@ HydrateMemoryFromRow (Store *store, ObjectStore *object_store,
 
   if (m.content.empty ())
     {
-      // v2 fallback: old databases may only have signal-level blobs.
+      // Fall back to per-signal blobs when no memory-level blob is present.
       LoadSignalBlobs (store, memory_id, object_store, m.modality, m.mimetype,
                        max_fallback_signal_blobs,
                        loaded_fallback_signal_blobs, m.content,
                        m.content_mimetypes, m.content_timestamps, shared);
     }
 
-  // v2: Counts are inline on memories table
+  // Usage counters are stored directly on the memories table.
   m.retrieved_count = get_ll ("retrieved_count");
   m.used_count = get_ll ("used_count");
 }
@@ -1084,20 +1109,19 @@ HydrateMemory (Store *store, ObjectStore *object_store, long long id,
                                 loaded_fallback_signal_blobs, shared);
         }
     }
-  catch (const std::exception &e)
+  catch (const std::exception &)
     {
       telemetry::LogWarn (
           "Failed to hydrate memory",
           { telemetry::Attribute::String ("component", "cortext"),
-            telemetry::Attribute::Int64 ("memory_id", id),
-            telemetry::Attribute::String ("error", e.what ()) });
+            telemetry::Attribute::String ("error_code", "hydration_failed") });
     }
   catch (...)
     {
       telemetry::LogWarn (
           "Failed to hydrate memory (unknown error)",
           { telemetry::Attribute::String ("component", "cortext"),
-            telemetry::Attribute::Int64 ("memory_id", id) });
+            telemetry::Attribute::String ("error_code", "unknown_error") });
     }
 }
 
@@ -1661,12 +1685,12 @@ LoadStandingSignal (Store *store, ObjectStore *object_store,
           std::max (0LL, RowLongLong (rows[0], "timestamp"))));
       return cost;
     }
-  catch (const std::exception &e)
+  catch (const std::exception &)
     {
       telemetry::LogWarn (
           "Failed to load standing signal",
           { telemetry::Attribute::String ("component", "cortext"),
-            telemetry::Attribute::String ("error", e.what ()) });
+            telemetry::Attribute::String ("error_code", "hydration_failed") });
       return 0;
     }
 }
@@ -1924,12 +1948,13 @@ FitEvidenceToBudget (
                     = scores[j];
             }
         }
-      catch (const std::exception &e)
+      catch (const std::exception &)
         {
           telemetry::LogWarn (
               "Failed to read retrieved memory members",
               { telemetry::Attribute::String ("component", "cortext"),
-                telemetry::Attribute::String ("error", e.what ()) });
+                telemetry::Attribute::String ("error_code",
+                                              "member_load_failed") });
           members.clear ();
         }
     }
@@ -2338,13 +2363,13 @@ LoadAnchorRows (Store *store,
         out[RowLongLong (row, "memory_id")]
             = { RowString (row, "kind"), RowLongLong (row, "start_ts") };
     }
-  catch (const std::exception &e)
+  catch (const std::exception &)
     {
       out.clear ();
       telemetry::LogWarn (
           "Failed to load retrieved anchor rows",
           { telemetry::Attribute::String ("component", "cortext"),
-            telemetry::Attribute::String ("error", e.what ()) });
+            telemetry::Attribute::String ("error_code", "query_failed") });
     }
   return out;
 }
@@ -2550,12 +2575,12 @@ AttachContiguousTurns (Store *store,
             attach_adjacent (walk, walk.predecessor_lag2, false);
         }
     }
-  catch (const std::exception &e)
+  catch (const std::exception &)
     {
       telemetry::LogWarn (
           "Failed to attach contiguous turns",
           { telemetry::Attribute::String ("component", "cortext"),
-            telemetry::Attribute::String ("error", e.what ()) });
+            telemetry::Attribute::String ("error_code", "attach_failed") });
     }
   return attached;
 }
@@ -2775,12 +2800,12 @@ AttachSupersededPredecessors (
           attached += count;
         }
     }
-  catch (const std::exception &e)
+  catch (const std::exception &)
     {
       telemetry::LogWarn (
           "Failed to attach superseded predecessors",
           { telemetry::Attribute::String ("component", "cortext"),
-            telemetry::Attribute::String ("error", e.what ()) });
+            telemetry::Attribute::String ("error_code", "attach_failed") });
     }
   return attached;
 }
@@ -2905,12 +2930,12 @@ AttachSupersedingSuccessors (Store *store,
             }
         }
     }
-  catch (const std::exception &e)
+  catch (const std::exception &)
     {
       telemetry::LogWarn (
           "Failed to attach superseding successors",
           { telemetry::Attribute::String ("component", "cortext"),
-            telemetry::Attribute::String ("error", e.what ()) });
+            telemetry::Attribute::String ("error_code", "attach_failed") });
     }
   return attached;
 }
@@ -3030,7 +3055,7 @@ HydrateWorkingMemoryFromDB (Store *store, ObjectStore *object_store,
             }
           if (m.content.empty ())
             {
-              // v2 fallback: old databases may only have signal-level blobs.
+              // Fall back to per-signal blobs when no memory-level blob is present.
               LoadSignalBlobs (store, m.id, object_store, m.modality,
                                m.mimetype, max_fallback_signal_blobs,
                                loaded_fallback_signal_blobs,
@@ -3042,18 +3067,19 @@ HydrateWorkingMemoryFromDB (Store *store, ObjectStore *object_store,
           out.push_back (std::move (m));
         }
     }
-  catch (const std::exception &e)
+  catch (const std::exception &)
     {
       telemetry::LogWarn (
           "Failed to hydrate working memory",
           { telemetry::Attribute::String ("component", "cortext"),
-            telemetry::Attribute::String ("error", e.what ()) });
+            telemetry::Attribute::String ("error_code", "hydration_failed") });
     }
   catch (...)
     {
       telemetry::LogWarn (
           "Failed to hydrate working memory (unknown error)",
-          { telemetry::Attribute::String ("component", "cortext") });
+          { telemetry::Attribute::String ("component", "cortext"),
+            telemetry::Attribute::String ("error_code", "unknown_error") });
     }
 }
 
@@ -3186,122 +3212,97 @@ BuildRootOperationSet (bool probe_mode)
 namespace
 {
 
-/// Enforce the embedding-model pin: a database that already contains
-/// embeddings must carry the fingerprint of the encoder that produced them,
-/// and it must match the active encoder. See models/embedding_model_pin.hpp.
+/// Enforce the embedding-model pin inside an active `BEGIN IMMEDIATE`
+/// transaction: a database that already contains embeddings must carry the
+/// fingerprint of the encoder that produced them, and it must match the active
+/// encoder. See models/embedding_model_pin.hpp.
 void
-VerifyEmbeddingModel (cortext::Store &store, const std::string &active)
+VerifyEmbeddingModelInTransaction (cortext::Store &store,
+                                   const std::string &active)
 {
-  store.Execute ("BEGIN IMMEDIATE", {});
-  bool committed = false;
-  try
+  store.Execute ("CREATE TABLE IF NOT EXISTS cortext_embedding_model_pin ("
+                 "  id INTEGER PRIMARY KEY CHECK (id = 1),"
+                 "  fingerprint TEXT NOT NULL"
+                 ")",
+                 {});
+  auto read_stored = [&] () -> std::optional<std::string> {
+    auto rows = store.Execute (
+        "SELECT fingerprint FROM cortext_embedding_model_pin WHERE id = 1",
+        {});
+    if (rows.empty ())
+      {
+        return std::nullopt;
+      }
+    auto it = rows[0].find ("fingerprint");
+    if (it != rows[0].end () && it->second.type () == typeid (std::string))
+      {
+        return std::any_cast<std::string> (it->second);
+      }
+    return std::string ();
+  };
+
+  if (auto stored = read_stored ())
     {
-      store.Execute ("CREATE TABLE IF NOT EXISTS cortext_embedding_model_pin ("
-                     "  id INTEGER PRIMARY KEY CHECK (id = 1),"
-                     "  fingerprint TEXT NOT NULL"
-                     ")",
-                     {});
-      auto read_stored = [&] () -> std::optional<std::string> {
-        auto rows = store.Execute (
-            "SELECT fingerprint FROM cortext_embedding_model_pin WHERE id = 1",
-            {});
-        if (rows.empty ())
-          {
-            return std::nullopt;
-          }
-        auto it = rows[0].find ("fingerprint");
-        if (it != rows[0].end () && it->second.type () == typeid (std::string))
-          {
-            return std::any_cast<std::string> (it->second);
-          }
-        return std::string ();
-      };
-
-      if (auto stored = read_stored ())
-        {
-          if (*stored != active)
-            {
-              throw std::runtime_error (
-                  "embedding-model pin mismatch: database vectors were "
-                  "produced by '"
-                  + *stored + "' but the active encoder is '" + active
-                  + "'. Precomputed embeddings are not comparable across "
-                    "encoder spaces; re-ingest with the active encoder or "
-                    "restore the original model.");
-            }
-          store.Execute ("COMMIT", {});
-          committed = true;
-          return;
-        }
-
-      long long existing = 0;
-      try
-        {
-          auto count_rows
-              = store.Execute ("SELECT COUNT(*) AS n FROM embeddings", {});
-          if (!count_rows.empty ())
-            {
-              auto it = count_rows[0].find ("n");
-              if (it != count_rows[0].end ())
-                {
-                  if (it->second.type () == typeid (long long))
-                    {
-                      existing = std::any_cast<long long> (it->second);
-                    }
-                  else if (it->second.type () == typeid (int))
-                    {
-                      existing = std::any_cast<int> (it->second);
-                    }
-                }
-            }
-        }
-      catch (const std::exception &)
-        {
-          // Fresh database without the embeddings table yet.
-        }
-      if (existing > 0)
+      if (*stored != active)
         {
           throw std::runtime_error (
-              "embedding-model pin missing: database already contains "
-              + std::to_string (existing)
-              + " embeddings with no record of the model that produced them. "
-                "There is no override: vectors from an unknown model cannot be "
-                "compared against '"
-              + active + "'. Re-ingest the data with the active encoder.");
-        }
-
-      store.Execute (
-          "INSERT OR IGNORE INTO cortext_embedding_model_pin "
-          "(id, fingerprint) VALUES (1, ?)",
-          { active });
-      const auto final_stored = read_stored ();
-      if (!final_stored || *final_stored != active)
-        {
-          throw std::runtime_error (
-              "embedding-model pin mismatch: database vectors were produced "
-              "by '"
-              + final_stored.value_or ("") + "' but the active encoder is '"
-              + active
+              "embedding-model pin mismatch: database vectors were "
+              "produced by '"
+              + *stored + "' but the active encoder is '" + active
               + "'. Precomputed embeddings are not comparable across "
                 "encoder spaces; re-ingest with the active encoder or "
                 "restore the original model.");
         }
-      store.Execute ("COMMIT", {});
-      committed = true;
+      return;
     }
-  catch (...)
+
+  long long existing = 0;
+  if (cortext::store::TableExists (store, "embeddings"))
     {
-      if (!committed)
+      auto count_rows
+          = store.Execute ("SELECT COUNT(*) AS n FROM embeddings", {});
+      if (!count_rows.empty ())
         {
-          try
+          auto it = count_rows[0].find ("n");
+          if (it != count_rows[0].end ())
             {
-              store.Execute ("ROLLBACK", {});
-            }
-          catch (...)
-            {
+              if (it->second.type () == typeid (long long))
+                {
+                  existing = std::any_cast<long long> (it->second);
+                }
+              else if (it->second.type () == typeid (int))
+                {
+                  existing = std::any_cast<int> (it->second);
+                }
             }
         }
-      throw;
+    }
+  if (existing > 0)
+    {
+      throw std::runtime_error (
+          "embedding-model pin missing: database already contains "
+          + std::to_string (existing)
+          + " embeddings with no record of the model that produced them. "
+            "There is no override: vectors from an unknown model cannot be "
+            "compared against '"
+          + active + "'. Re-ingest the data with the active encoder.");
+    }
+
+  store.Execute (
+      "INSERT OR IGNORE INTO cortext_embedding_model_pin "
+      "(id, fingerprint) VALUES (1, ?)",
+      { active });
+  const auto final_stored = read_stored ();
+  if (!final_stored || *final_stored != active)
+    {
+      throw std::runtime_error (
+          "embedding-model pin mismatch: database vectors were produced "
+          "by '"
+          + final_stored.value_or ("") + "' but the active encoder is '"
+          + active
+          + "'. Precomputed embeddings are not comparable across "
+            "encoder spaces; re-ingest with the active encoder or "
+            "restore the original model.");
     }
 }
 
@@ -3321,6 +3322,7 @@ struct Cortext::Impl
   std::unique_ptr<cortext::SignalProcessor> processor;
 
   std::string embedding_model_pin;
+  cortext::SignalProcessor::Config::RetrievalGeometryConfig retrieval_geometry;
   /// Byte-bounded content-addressed LRU cache for immutable object-store blobs.
   BlobLruCache blob_cache{ ResolveBlobCacheBytes () };
 
@@ -3374,18 +3376,23 @@ struct Cortext::Impl
 
     auto text_encoder = internal::CreatePreferredTextEncoder ();
     const int embedding_dim = text_encoder.encoder->EmbeddingDim ();
-    // Apply schema migrations and verify vec0 dimensionality BEFORE writing
-    // any embedding-model pin so a dimension mismatch fails cleanly without
-    // leaving a committed pin row.
-    cortext::store::ApplyMigrations (*store, embedding_dim);
-    // Pin every precomputed vector to the encoder, prompt mode, mmproj, and
-    // dimensionality that produced it (see the vec0 schema in store/schema.cpp);
-    // comparing vectors across encoder spaces is silently wrong, so mismatches
-    // are fatal.
+    // Compute the embedding-model pin and resolve boundary retrieval geometry
+    // BEFORE mutating the store.
     embedding_model_pin = models::ComputeEmbeddingModelPin (
         text_encoder.backend_name, text_encoder.resolved_path, embedding_dim,
         text_encoder.prompt_mode, text_encoder.resolved_mmproj_path);
-    VerifyEmbeddingModel (*store, embedding_model_pin);
+    retrieval_geometry
+        = operations::modality_agnostic_internal::
+              ResolveRetrievalGeometryConfig ({});
+    // Execute schema migrations, vec0 dimensionality verification, and
+    // embedding-model pin enforcement in ONE atomic BEGIN IMMEDIATE
+    // transaction so a dimension or pin mismatch rolls back cleanly without
+    // leaving mutated schema or pin state behind.
+    cortext::store::ApplyMigrationsWithPostHook (
+        *store, embedding_dim,
+        [this] (cortext::Store &tx_store) {
+          VerifyEmbeddingModelInTransaction (tx_store, embedding_model_pin);
+        });
     encoder = std::move (text_encoder.encoder);
 
     root_operations = BuildRootOperationSet (false);
@@ -3416,11 +3423,11 @@ struct Cortext::Impl
               }
           }
       }
-    catch (const std::exception &e)
+    catch (const std::exception &)
       {
-        telemetry::LogWarn ("cortext.clock.stored_time_unavailable",
-                            { telemetry::Attribute::String ("error",
-                                                            e.what ()) });
+        telemetry::LogWarn (
+            "cortext.clock.stored_time_unavailable",
+            { telemetry::Attribute::String ("error_code", "query_failed") });
         return;
       }
     if (const auto lag = clock->LagMillis (); lag > 0)
@@ -3463,6 +3470,7 @@ struct Cortext::Impl
     pcfg.sensitivity = cfg.sensitivity;
     pcfg.stability = cfg.stability;
     pcfg.affect_interrupt = cfg.affect_interrupt;
+    pcfg.retrieval_geometry = retrieval_geometry;
     pcfg.encoder = encoder.get ();
     pcfg.clock = clock;
 
@@ -4201,7 +4209,7 @@ Cortext::ProcessAudio (const float *pcm, std::size_t num_samples,
   (void)retention;
   ThrowAudioSupportDisabled ();
 #else
-  ValidateAudioInput (pcm);
+  ValidateAudioInput (pcm, num_samples);
   telemetry::ScopedSpan span ("cortext.api.process_audio");
   const auto total_start = std::chrono::steady_clock::now ();
   const auto filter_decision
@@ -4276,7 +4284,7 @@ Cortext::ProcessAudio (const float *pcm, std::size_t num_samples,
   (void)retention;
   ThrowAudioSupportDisabled ();
 #else
-  ValidateAudioInput (pcm);
+  ValidateAudioInput (pcm, num_samples);
   ValidateMedia (media);
   telemetry::ScopedSpan span ("cortext.api.process_audio");
   const auto total_start = std::chrono::steady_clock::now ();
@@ -4509,7 +4517,7 @@ Cortext::EmbedAudio (const float *pcm, std::size_t num_samples) const
   (void)num_samples;
   ThrowAudioSupportDisabled ();
 #else
-  ValidateAudioInput (pcm);
+  ValidateAudioInput (pcm, num_samples);
   std::vector<float> embedding;
   telemetry::ScopedSpan span ("cortext.api.embed_audio");
   impl_->encoder->EncodeAudio (pcm, num_samples, embedding);
@@ -4626,7 +4634,7 @@ internal::ReplayIngress::ProcessAudioAt (Cortext &cortext, const float *pcm,
   (void)retention;
   ThrowAudioSupportDisabled ();
 #else
-  ValidateAudioInput (pcm);
+  ValidateAudioInput (pcm, num_samples);
   telemetry::ScopedSpan span ("cortext.internal.replay.process_audio_at");
   const auto total_start = std::chrono::steady_clock::now ();
   const auto filter_decision

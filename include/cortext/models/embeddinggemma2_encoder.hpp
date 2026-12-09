@@ -76,12 +76,12 @@ struct EmbeddingGemma2Config
 };
 
 /// @brief Resolves an EmbeddingGemma-2 backbone GGUF path from env or search roots.
-std::optional<std::filesystem::path>
+[[nodiscard]] std::optional<std::filesystem::path>
 ResolveEmbeddingGemma2ModelPath (
     const std::vector<std::filesystem::path> &search_roots = {});
 
 /// @brief Resolves the companion mmproj GGUF path from env or sibling of model_path.
-std::optional<std::filesystem::path>
+[[nodiscard]] std::optional<std::filesystem::path>
 ResolveEmbeddingGemma2MmprojPath (const std::filesystem::path &model_path);
 
 /// @brief Parses a prompt mode string ("asymmetric", "doc", "raw").
@@ -102,8 +102,9 @@ FormatEmbeddingGemma2TextPrompt (const std::string &text, EncodeRole role,
 ///
 /// Thread safety:
 /// - All public methods are thread-safe. Inference calls serialize on an
-///   internal mutex; lazy mmproj disk loading uses a dedicated initialization
-///   mutex so concurrent text encodes do not block on mmproj I/O.
+///   internal mutex; lazy mmproj disk loading is coordinated by a short-lived
+///   state mutex + condition variable so no mutex is held during blocking disk
+///   I/O and concurrent text encodes never block on mmproj loading.
 ///
 /// Lifetimes and units:
 /// - Input pointers (`pcm`, `data`, `ModalityPart::image_data`,
@@ -134,9 +135,15 @@ public:
   EmbeddingGemma2Encoder (const EmbeddingGemma2Encoder &) = delete;
   EmbeddingGemma2Encoder &operator= (const EmbeddingGemma2Encoder &) = delete;
 
+  /// @brief Returns the resolved immutable configuration for this encoder.
+  ///
+  /// Lifetime: the returned reference remains valid for the lifetime of this
+  /// EmbeddingGemma2Encoder instance.
   const EmbeddingGemma2Config &Config () const;
 
   int EmbeddingDim () const override;
+  /// @brief Returns a static-storage std::string_view ("EmbeddingGemma-2"),
+  /// valid for the lifetime of the program.
   std::string_view BackendName () const override;
   int NativeEmbeddingDim () const;
   int CurrentContextTokens () const;

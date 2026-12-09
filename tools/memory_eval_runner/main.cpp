@@ -838,7 +838,10 @@ Signal ParseSignal (const nlohmann::json &j, const std::string &episode_id,
               "audio_f32_path size is not a float32 multiple: " + audio_path);
         }
       signal.samples.resize (bytes.size () / sizeof (float));
-      std::memcpy (signal.samples.data (), bytes.data (), bytes.size ());
+      if (!bytes.empty ())
+        {
+          std::memcpy (signal.samples.data (), bytes.data (), bytes.size ());
+        }
     }
   signal.timestamp_ms = JsonU64 (j, "timestamp_ms");
   signal.pixels_path = JsonString (j, "pixels_path");

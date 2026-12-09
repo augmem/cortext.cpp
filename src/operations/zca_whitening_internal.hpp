@@ -68,9 +68,6 @@ struct QueryProjection
   Eigen::VectorXf q_ann; // Stage-1 exact adjoint ANN query: norm(P W^2 (r_1(q) - mu_r1))
 };
 
-/// Returns the active ZCA hyperparameters from environment (or defaults).
-Params ActiveParams ();
-
 /// Ensures `p_ctx.zca_whitening_state` is built and fresh for `(mu_hat, beta, params)`.
 /// Uses resident `p_ctx.retrieval_surface_cache` (LONG_TERM) + resident
 /// `p_ctx.member_vector_index` (active rows) with zero SQL reads.
@@ -78,7 +75,7 @@ Params ActiveParams ();
 /// decomposition fails (caller gracefully falls back to Rank1_B70).
 /// Sets `*rebuilt = true` iff an eigendecomposition was performed this call,
 /// and adds elapsed build time (ms) to `*build_ms` when non-null.
-std::shared_ptr<const internal::ZcaWhiteningState>
+[[nodiscard]] std::shared_ptr<const internal::ZcaWhiteningState>
 EnsureOperator (ProcessorContext &p_ctx, const Eigen::VectorXf &mu_hat,
                 double beta, const Params &params, bool *rebuilt = nullptr,
                 double *build_ms = nullptr);
@@ -86,7 +83,7 @@ EnsureOperator (ProcessorContext &p_ctx, const Eigen::VectorXf &mu_hat,
 /// Builds Stage-2 whitened query `q_w` and Stage-1 exact adjoint ANN query
 /// `q_ann` from an immutable `ZcaWhiteningState` and raw query embedding `query`.
 /// Never mutates `query`. Returns false on dimension mismatch or degeneracy.
-bool BuildQueryProjection (
+[[nodiscard]] bool BuildQueryProjection (
     const std::shared_ptr<const internal::ZcaWhiteningState> &state,
     const Eigen::VectorXf &query, QueryProjection &out);
 

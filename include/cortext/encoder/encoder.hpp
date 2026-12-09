@@ -58,6 +58,9 @@ public:
   }
 
   /// @brief Canonical encoder backend identifier.
+  ///
+  /// Lifetime: the returned std::string_view remains valid for at least the
+  /// lifetime of the Encoder instance (static storage for built-in encoders).
   virtual std::string_view
   BackendName () const
   {

@@ -18,6 +18,7 @@
 #include <cortext/processor/operation_context.hpp>
 #include <cortext/processor/operation_set.hpp>
 #include <cortext/store/object_store.hpp>
+#include <cortext/store/schema.hpp>
 #include <cortext/store/sqlite_store.hpp>
 #include <cortext/store/utils.hpp>
 
@@ -27,9 +28,17 @@
 #include <filesystem>
 #include <limits>
 #include <memory>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+namespace cortext::store
+{
+std::set<int64_t> DebugGetAppliedMigrationIdsForTest (Store &store);
+void DebugApplyLegacyMigrationChainThroughForTest (Store &store,
+                                                   int64_t maximum_id);
+} // namespace cortext::store
 
 using namespace cortext;
 namespace agnostic = cortext::operations::modality_agnostic_internal;
@@ -539,6 +548,8 @@ TEST_CASE ("Rank-1 anisotropy projection separates anisotropic cone and preserve
       }
 
     SignalProcessor::Config cfg;
+    cfg.retrieval_geometry
+        = agnostic::ResolveRetrievalGeometryConfig (cfg.retrieval_geometry);
     Signal q_sig;
     q_sig.modality = "text";
     q_sig.source_id = "q";
@@ -621,29 +632,32 @@ TEST_CASE ("Rank-1 anisotropy projection separates anisotropic cone and preserve
   {
     auto store = std::shared_ptr<Store> (SQLiteStore::Create (":memory:"));
     Cortext::Config cfg;
-    auto ctx = Cortext::Create (cfg, store);
-
-    for (int i = 0; i < 10; ++i)
-      {
-        (void)ctx->ProcessTextAt (
-            "Daily note entry number " + std::to_string (i)
-                + " about gardening and coffee.",
-            "src", static_cast<std::uint64_t> (1000 + i * 1000),
-            Retention::Durable);
-      }
+    {
+      auto ctx = Cortext::Create (cfg, store);
+      for (int i = 0; i < 10; ++i)
+        {
+          (void)ctx->ProcessTextAt (
+              "Daily note entry number " + std::to_string (i)
+                  + " about gardening and coffee.",
+              "src", static_cast<std::uint64_t> (1000 + i * 1000),
+              Retention::Durable);
+        }
+    }
     const std::string query_text = "What did we discuss about coffee?";
     std::vector<float> emb_beta0;
     {
       cortext::testing::ScopedEnvVar ab ("CORTEXT_ANISOTROPY_BETA", "0");
+      auto ctx0 = Cortext::Create (cfg, store);
       const auto out0
-          = ctx->ProcessTextAt (query_text, "src", 50000, Retention::Ephemeral);
+          = ctx0->ProcessTextAt (query_text, "src", 50000, Retention::Ephemeral);
       emb_beta0 = out0.embedding;
     }
     std::vector<float> emb_beta70;
     {
       cortext::testing::ScopedEnvVar ab ("CORTEXT_ANISOTROPY_BETA", "0.70");
-      const auto out70
-          = ctx->ProcessTextAt (query_text, "src", 51000, Retention::Ephemeral);
+      auto ctx70 = Cortext::Create (cfg, store);
+      const auto out70 = ctx70->ProcessTextAt (query_text, "src", 51000,
+                                               Retention::Ephemeral);
       emb_beta70 = out70.embedding;
       REQUIRE (out70.output.operation_ms.count ("GraphRetrieve.rank1_proj_ms")
                == 1);
@@ -956,6 +970,8 @@ TEST_CASE ("ZCA whitening separates correlated background subspace where raw and
       }
 
     SignalProcessor::Config cfg;
+    cfg.retrieval_geometry
+        = agnostic::ResolveRetrievalGeometryConfig (cfg.retrieval_geometry);
     Signal q_sig;
     q_sig.modality = "text";
     q_sig.source_id = "q";
@@ -1035,29 +1051,32 @@ TEST_CASE ("ZCA whitening separates correlated background subspace where raw and
   {
     auto store = std::shared_ptr<Store> (SQLiteStore::Create (":memory:"));
     Cortext::Config cfg;
-    auto ctx = Cortext::Create (cfg, store);
-
-    for (int i = 0; i < 20; ++i)
-      {
-        (void)ctx->ProcessTextAt (
-            "Daily journal record " + std::to_string (i)
-                + " covering astronomy, tea, and hiking trails.",
-            "src_" + std::to_string (i),
-            static_cast<std::uint64_t> (1000 + i * 1000), Retention::Durable);
-      }
+    {
+      auto ctx = Cortext::Create (cfg, store);
+      for (int i = 0; i < 20; ++i)
+        {
+          (void)ctx->ProcessTextAt (
+              "Daily journal record " + std::to_string (i)
+                  + " covering astronomy, tea, and hiking trails.",
+              "src_" + std::to_string (i),
+              static_cast<std::uint64_t> (1000 + i * 1000), Retention::Durable);
+        }
+    }
     const std::string query_text = "What hiking trails did we talk about?";
     std::vector<float> emb_zca_off;
     {
       cortext::testing::ScopedEnvVar ze ("CORTEXT_ZCA_ENABLED", "0");
-      const auto out_off
-          = ctx->ProcessTextAt (query_text, "q", 50000, Retention::Ephemeral);
+      auto ctx_off = Cortext::Create (cfg, store);
+      const auto out_off = ctx_off->ProcessTextAt (query_text, "q", 50000,
+                                                   Retention::Ephemeral);
       emb_zca_off = out_off.embedding;
     }
     std::vector<float> emb_zca_on;
     {
       cortext::testing::ScopedEnvVar ze ("CORTEXT_ZCA_ENABLED", "1");
-      const auto out_cold
-          = ctx->ProcessTextAt (query_text, "q", 51000, Retention::Ephemeral);
+      auto ctx_on = Cortext::Create (cfg, store);
+      const auto out_cold = ctx_on->ProcessTextAt (query_text, "q", 51000,
+                                                   Retention::Ephemeral);
       emb_zca_on = out_cold.embedding;
       REQUIRE (out_cold.output.operation_ms.count ("GraphRetrieve.zca_build_ms")
                == 1);
@@ -1068,8 +1087,8 @@ TEST_CASE ("ZCA whitening separates correlated background subspace where raw and
           == 1);
 
       // Second query must reuse cached ZCA operator (0.0 ms eigendecomp!).
-      const auto out_warm
-          = ctx->ProcessTextAt (query_text, "q", 52000, Retention::Ephemeral);
+      const auto out_warm = ctx_on->ProcessTextAt (query_text, "q", 52000,
+                                                   Retention::Ephemeral);
       REQUIRE (out_warm.output.operation_ms.at ("GraphRetrieve.zca_build_ms")
                == Catch::Approx (0.0));
     }
@@ -1239,4 +1258,114 @@ TEST_CASE ("ZCA whitening rejects invalid or degenerate inputs and clears stale 
     REQUIRE (nan_ctx.retrieval_surface_cache.empty ());
     REQUIRE (nan_ctx.ltm_embedding_count == 0);
   }
+}
+
+TEST_CASE ("ApplyMigrationsWithPostHook rolls back schema atomically and fails closed on unparseable vec0 DDL",
+           "[schema][modality_agnostic][unit]")
+{
+  // Older-schema store at migration 50 (standing_signals arrives in migration 53).
+  {
+    auto store = SQLiteStore::Create (":memory:");
+    cortext::store::DebugApplyLegacyMigrationChainThroughForTest (*store, 50);
+    store->Execute (
+        "CREATE TABLE IF NOT EXISTS cortext_embedding_model_pin ("
+        "  id INTEGER PRIMARY KEY CHECK (id = 1),"
+        "  fingerprint TEXT NOT NULL"
+        ")",
+        {});
+    store->Execute (
+        "INSERT INTO cortext_embedding_model_pin (id, fingerprint) "
+        "VALUES (1, 'old-model-pin')",
+        {});
+
+    const auto ids_before
+        = cortext::store::DebugGetAppliedMigrationIdsForTest (*store);
+    REQUIRE (*ids_before.rbegin () == 50);
+    REQUIRE_FALSE (cortext::store::TableExists (*store, "standing_signals"));
+
+    REQUIRE_THROWS_AS (
+        cortext::store::ApplyMigrationsWithPostHook (
+            *store, 256,
+            [] (Store &) {
+              throw std::runtime_error ("simulated pin mismatch");
+            }),
+        std::runtime_error);
+
+    // Schema version, DDL, and pin row must all be rolled back untouched.
+    const auto ids_after
+        = cortext::store::DebugGetAppliedMigrationIdsForTest (*store);
+    REQUIRE (ids_after == ids_before);
+    REQUIRE_FALSE (cortext::store::TableExists (*store, "standing_signals"));
+    const auto pin_rows = store->Execute (
+        "SELECT fingerprint FROM cortext_embedding_model_pin WHERE id = 1", {});
+    REQUIRE (pin_rows.size () == 1);
+    REQUIRE (std::any_cast<std::string> (pin_rows[0].at ("fingerprint"))
+             == "old-model-pin");
+  }
+
+  // Existing embeddings table without a parseable float[N] vec0 dimension must fail closed.
+  {
+    auto store = SQLiteStore::Create (":memory:");
+    store->Execute (
+        "CREATE TABLE embeddings (embedding_id INTEGER PRIMARY KEY, embedding BLOB)",
+        {});
+    REQUIRE_THROWS_AS (cortext::store::ApplyMigrations (*store, 512),
+                       std::runtime_error);
+  }
+}
+
+TEST_CASE ("Cortext::Create pin mismatch on older-schema store rolls back both schema and pin atomically",
+           "[schema][gemma2][modality_agnostic][unit]")
+{
+  auto store = std::shared_ptr<Store> (SQLiteStore::Create (":memory:"));
+  cortext::store::DebugApplyLegacyMigrationChainThroughForTest (*store, 50);
+  store->Execute (
+      "CREATE TABLE IF NOT EXISTS cortext_embedding_model_pin ("
+      "  id INTEGER PRIMARY KEY CHECK (id = 1),"
+      "  fingerprint TEXT NOT NULL"
+      ")",
+      {});
+  store->Execute (
+      "INSERT INTO cortext_embedding_model_pin (id, fingerprint) "
+      "VALUES (1, 'mismatched-legacy-model-pin')",
+      {});
+
+  const auto ids_before
+      = cortext::store::DebugGetAppliedMigrationIdsForTest (*store);
+  REQUIRE (*ids_before.rbegin () == 50);
+  REQUIRE_FALSE (cortext::store::TableExists (*store, "standing_signals"));
+
+  cortext::testing::ScopedEnvVar dim_env ("CORTEXT_EMBEDDING_DIM", "256");
+  Cortext::Config cfg;
+  REQUIRE_THROWS_AS (Cortext::Create (cfg, store), std::runtime_error);
+
+  const auto ids_after
+      = cortext::store::DebugGetAppliedMigrationIdsForTest (*store);
+  REQUIRE (ids_after == ids_before);
+  REQUIRE_FALSE (cortext::store::TableExists (*store, "standing_signals"));
+  const auto pin_rows = store->Execute (
+      "SELECT fingerprint FROM cortext_embedding_model_pin WHERE id = 1", {});
+  REQUIRE (pin_rows.size () == 1);
+  REQUIRE (std::any_cast<std::string> (pin_rows[0].at ("fingerprint"))
+           == "mismatched-legacy-model-pin");
+}
+
+TEST_CASE ("EmotionCentroids uses deterministic lexicographic tie-breaking on equal scores",
+           "[centroids][modality_agnostic][unit]")
+{
+  cortext::data::EmotionCentroids emo;
+  Eigen::VectorXf v = Eigen::VectorXf::Zero (4);
+  v[0] = 1.0f;
+  emo.centroids["sadness"] = v;
+  emo.centroids["anger"] = v;
+  emo.centroids["joy"] = v;
+  emo.centroids["fear"] = v;
+
+  REQUIRE (emo.ClassifyEmotion (v) == "anger");
+  const auto top = emo.GetTopEmotions (v, 4);
+  REQUIRE (top.size () == 4);
+  REQUIRE (top[0].first == "anger");
+  REQUIRE (top[1].first == "fear");
+  REQUIRE (top[2].first == "joy");
+  REQUIRE (top[3].first == "sadness");
 }

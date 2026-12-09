@@ -323,12 +323,6 @@ public:
   void Close () override {}
 };
 
-std::size_t
-CountRows (Store &store, const std::string &sql)
-{
-  return store.Execute (sql).size ();
-}
-
 } // namespace
 
 TEST_CASE ("Fresh stores get the baseline, not the legacy chain",

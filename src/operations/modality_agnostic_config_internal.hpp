@@ -10,6 +10,8 @@
 //     CORTEXT_ZCA_ENABLED=0|1, CORTEXT_ZCA_EPS, CORTEXT_ZCA_ADAPT_C, and
 //     CORTEXT_ZCA_POWER).
 
+#include "cortext/processor.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -156,6 +158,64 @@ ZcaPower ()
       return std::clamp (*override_p, 0.0, 2.0);
     }
   return kDefaultPower;
+}
+
+/// Resolves boundary RetrievalGeometryConfig once at processor construction.
+/// When `input.use_env_overrides` is true, applies any set CORTEXT_ANISOTROPY_*
+/// and CORTEXT_ZCA_* environment overrides (throwing std::invalid_argument on
+/// malformed values). Always validates finiteness and clamps numeric bounds,
+/// returning an immutable config with `use_env_overrides = false`.
+[[nodiscard]] inline SignalProcessor::Config::RetrievalGeometryConfig
+ResolveRetrievalGeometryConfig (
+    const SignalProcessor::Config::RetrievalGeometryConfig &input)
+{
+  SignalProcessor::Config::RetrievalGeometryConfig out = input;
+  if (input.use_env_overrides)
+    {
+      if (const auto override_beta
+          = detail::ParseEnvDouble ("CORTEXT_ANISOTROPY_BETA"))
+        {
+          out.anisotropy_beta = *override_beta;
+        }
+      if (const auto enabled = detail::ParseEnvBool ("CORTEXT_ZCA_ENABLED"))
+        {
+          out.zca_enabled = *enabled;
+        }
+      else if (out.anisotropy_beta <= 0.0)
+        {
+          out.zca_enabled = false;
+        }
+      if (const auto override_eps = detail::ParseEnvDouble ("CORTEXT_ZCA_EPS"))
+        {
+          out.zca_eps = *override_eps;
+        }
+      if (const auto override_c
+          = detail::ParseEnvDouble ("CORTEXT_ZCA_ADAPT_C"))
+        {
+          out.zca_adapt_c = *override_c;
+        }
+      if (const auto override_p = detail::ParseEnvDouble ("CORTEXT_ZCA_POWER"))
+        {
+          out.zca_power = *override_p;
+        }
+      out.use_env_overrides = false;
+    }
+
+  if (!std::isfinite (out.anisotropy_beta) || !std::isfinite (out.zca_eps)
+      || !std::isfinite (out.zca_adapt_c) || !std::isfinite (out.zca_power))
+    {
+      throw std::invalid_argument (
+          "SignalProcessor requires finite retrieval_geometry parameters");
+    }
+  out.anisotropy_beta = std::clamp (out.anisotropy_beta, 0.0, 1.0);
+  out.zca_eps = std::clamp (out.zca_eps, 1e-6, 100.0);
+  out.zca_adapt_c = std::clamp (out.zca_adapt_c, 0.0, 1e6);
+  out.zca_power = std::clamp (out.zca_power, 0.0, 2.0);
+  if (out.anisotropy_beta <= 0.0)
+    {
+      out.zca_enabled = false;
+    }
+  return out;
 }
 
 } // namespace cortext::operations::modality_agnostic_internal

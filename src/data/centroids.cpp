@@ -76,7 +76,9 @@ EmotionCentroids::ClassifyEmotion (const Eigen::VectorXf &emb) const
           continue;
         }
       float sim = emb.dot (centroid);
-      if (sim > best_sim)
+      if (sim > best_sim
+          || (sim == best_sim
+              && (best_emotion.empty () || emotion < best_emotion)))
         {
           best_sim = sim;
           best_emotion = emotion;
@@ -118,7 +120,13 @@ EmotionCentroids::GetTopEmotions (const Eigen::VectorXf &emb,
   std::partial_sort (
       scores.begin (), scores.begin () + std::min (top_k, scores.size ()),
       scores.end (),
-      [] (const auto &a, const auto &b) { return a.second > b.second; });
+      [] (const auto &a, const auto &b) {
+        if (a.second != b.second)
+          {
+            return a.second > b.second;
+          }
+        return a.first < b.first;
+      });
   if (scores.size () > top_k)
     {
       scores.resize (top_k);

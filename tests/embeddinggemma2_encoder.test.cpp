@@ -240,6 +240,66 @@ TEST_CASE ("EmbeddingGemma2Config::FromEnvironment rejects invalid dims, bounds,
   }
 }
 
+TEST_CASE ("EmbeddingGemma2Encoder validates direct EmbeddingGemma2Config numeric preconditions",
+           "[config][unit]")
+{
+  auto expect_invalid = [] (EmbeddingGemma2Config cfg) {
+    REQUIRE_THROWS_AS (EmbeddingGemma2Encoder (std::move (cfg)),
+                       std::invalid_argument);
+  };
+
+  {
+    EmbeddingGemma2Config cfg;
+    cfg.output_dim = 300;
+    expect_invalid (cfg);
+  }
+  {
+    EmbeddingGemma2Config cfg;
+    cfg.n_gpu_layers = -1;
+    expect_invalid (cfg);
+  }
+  {
+    EmbeddingGemma2Config cfg;
+    cfg.n_threads = -1;
+    expect_invalid (cfg);
+  }
+  {
+    EmbeddingGemma2Config cfg;
+    cfg.n_ctx = -1;
+    expect_invalid (cfg);
+  }
+  {
+    EmbeddingGemma2Config cfg;
+    cfg.n_batch = -1;
+    expect_invalid (cfg);
+  }
+  {
+    EmbeddingGemma2Config cfg;
+    cfg.n_ubatch = -1;
+    expect_invalid (cfg);
+  }
+  {
+    EmbeddingGemma2Config cfg;
+    cfg.image_max_tokens = -1;
+    expect_invalid (cfg);
+  }
+  {
+    EmbeddingGemma2Config cfg;
+    cfg.image_max_tokens = 99999;
+    expect_invalid (cfg);
+  }
+  {
+    EmbeddingGemma2Config cfg;
+    cfg.image_min_tokens = -1;
+    expect_invalid (cfg);
+  }
+  {
+    EmbeddingGemma2Config cfg;
+    cfg.image_min_tokens = 99999;
+    expect_invalid (cfg);
+  }
+}
+
 TEST_CASE ("ComputeEmbeddingModelPin distinguishes prompt mode and mmproj fingerprint",
            "[schema][unit]")
 {

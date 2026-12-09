@@ -402,7 +402,6 @@ TEST_CASE ("High Focus + Low Sensitivity interactions",
 {
   double F = 0.9;
   double S = 0.1;
-  double T = 0.5;
 
   // High F: fewer results, stricter thresholds
   REQUIRE (MaxResults (F) <= 24);
@@ -419,7 +418,6 @@ TEST_CASE ("Low Focus + High Sensitivity interactions",
 {
   double F = 0.1;
   double S = 0.9;
-  double T = 0.5;
 
   // Low F: more results, permissive thresholds
   REQUIRE (MaxResults (F) >= 55);
