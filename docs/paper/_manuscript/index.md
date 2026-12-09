@@ -1,6 +1,6 @@
 # Cortext: LLM-Free Long-Horizon Memory
 Gabriel Willen
-2026-10-01
+2026-12-01
 
 # Abstract
 
@@ -8,41 +8,66 @@ We present Cortext, a local multimodal memory engine that stores and
 recalls long conversational and sensory streams without calling a
 language model on either path.
 
-*Write path.* An online Bayesian change-point segmenter over embedding
+*Write path.* Every signal — text, spoken audio, or image — is mapped by
+one frozen multimodal encoder (**EmbeddingGemma-2 Q8_0**, 512-dim MRL
+via in-process `llama.cpp v1.1.0`) into a single shared vector space,
+with asymmetric task prefixes on text only and zero prefix on standalone
+image or audio. An online Bayesian change-point segmenter over embedding
 statistics closes each source stream into coherent units, and every
-closed unit is stored. A stored unit is indexed at three granularities:
-a pooled unit vector, one shared-space vector per member signal, and 16
-int8 late-interaction codes per text or image payload, up to 16. Its
-text also enters an FTS5 keyword index.
+closed unit is stored. A stored unit is indexed at two granularities: a
+pooled unit vector and one shared-space vector per member signal, plus
+modality-agnostic embedding-space standing directives and unified
+768d-\>MRL affect centroids. No FTS5 lexical sidecar, per-modality
+cross-modal index, English regex, or trained reranker exists in the
+runtime.
 
-*Read path.* A query builds a dense seed list over pooled unit vectors,
-into which best-member hits are merged. When auxiliary channels return
-hits, it fuses that list by reciprocal-rank fusion with BM25 keyword
-seeds, one gap-corrected list per other stored modality, and an optional
-reference-time list. A 0.1M-parameter late-interaction MaxSim reranker
-over frozen AIST-87M position features then reorders the top 64.
-Hydration attaches adjacent turns, superseded predecessors and
-superseding successors, each with its own timestamp, and fits the packet
-to a caller-supplied byte budget.
+*Read path.* Store-wide **Rank-1 anisotropy projection**
+(*P* = *I* − *β**μ̂**μ̂*<sup>⊤</sup>, *β* = 0.70) and **closed-form
+Regularized ZCA Whitening**
+(*W* = (*C* + *ε*<sub>eff</sub>*I*)<sup>−1/2</sup> over all resident LTM
+and member vectors, with adaptive trace-scaled
+*ε*<sub>eff</sub> = tr (*C*)(0.05 + 15/*N*)) reshape the unified space
+with zero HNSW rebuilds: Stage 1 queries untouched raw vectors via the
+exact adjoint vector
+*q*<sub>ann</sub> = norm (*P**W*<sup>2</sup>(*r*<sub>1</sub>(*q*) − *μ*<sub>*r*1</sub>))
+(1.0000 recall at Top-64), and Stage 2 rescores bounded unit and member
+candidates with one batched GEMM (~1.1 ms). An optional reference-time
+channel fuses by reciprocal rank when set. Hydration attaches adjacent
+turns, superseded predecessors and superseding successors across all
+modalities, each with its own timestamp, and fits the packet to a
+caller-supplied byte budget.
 
-*Results.* Under one shared answer model, judge and 34,800-byte budget
-on LoCoMo, Cortext scores 86.2%, against 89.0% for Mem0 and 81.0% for
-Graphiti. It makes zero write-time model calls and recalls in 9.7 ms at
-the median.
+*Results.* Under one shared answer model (`gpt-6.1-sol` low), judge and
+34,800-byte budget — 100% zero-shot with no trained reranker and zero
+write-time LLM calls — Cortext `v3.0.0` scores **90.2%** (1,389/1,540)
+on LoCoMo (beating Mem0 OSS 2.2.1 at 89.0% with 544 LLM calls / 5.7M
+tokens, Cortext v2.0.0 AIST+LI at 86.2%, and Graphiti 0.31.1 at 81.0%
+with 4,151 LLM calls / 14.4M tokens) at 19.5 / 25.0 ms recall p50 / p95.
+On BEAM 100K AMB it reaches **75.4%** (vs Hindsight 73.4%, Cortext
+v2.0.0 72.2%, Honcho 63.0%). On MemLens-MM single-shot multimodal QA
+(648 real images attached directly) it reaches **56.5%** (gold image
+attached in 78.9% of image-evidence questions; 100.0% answer refusal) vs
+published Mem0 43.2%, MemOS 36.5%, and MemAgent-7B 32.8%.
 
-*Negative result.* A leave-one-out ablation on evaluations of up to 111k
-turns tested the bio-inspired lifecycle mechanisms of earlier versions:
-strength decay and eviction, reconsolidation, clustering consolidation,
-retrieval-induced forgetting, synaptic tagging and neuromodulation. Each
-was inert at its defaults or hurt recall once it fired. Eviction alone
-cut packet recall from 0.630 to 0.086. We report which benchmarks
-overlap the reranker’s training data. The original three-knob control
-design (Focus, Sensitivity, Stability) remains as a macro-control
-surface over a calibrated default profile.
+*Negative results.* Two systematic ablation programs shaped the engine
+(<a href="#sec-negative" class="quarto-xref">Section 14</a>). First, the
+October 2026 leave-one-out study on evaluations up to 111k turns removed
+the bio-inspired lifecycle mechanisms of earlier versions (strength
+decay and eviction, reconsolidation, clustering consolidation,
+retrieval-induced forgetting, synaptic tagging, and NE/DA
+neuromodulation); eviction alone had cut packet recall from 0.630 to
+0.086. Second, the December 2026 modality-agnostic retrieval study found
+that per-modality mean-centering monotonically degraded cross-modal
+text-to-image MRR (−1.56 to −11.02 pp), online associative fast weights
+(`W_delta`, `M_titans`, `H_ortho`) yielded zero net gain while doubling
+ANN latency, and from-scratch Top-K Sparse Autoencoders lost
+head-to-head to closed-form Regularized ZCA on every major benchmark.
+The original three-knob control design (Focus, Sensitivity, Stability)
+remains as a macro-control surface over a calibrated default profile.
 
-**Keywords:** long-term memory, event segmentation, hybrid retrieval,
-reciprocal-rank fusion, late interaction, multimodal retrieval, negative
-results
+**Keywords:** long-term memory, event segmentation, multimodal
+retrieval, ZCA whitening, anisotropy projection, Matryoshka embeddings,
+negative results
 
 # Introduction
 
@@ -55,20 +80,25 @@ memory as expensive and as slow as the model. It rewrites what was said
 into what a model inferred, and it cannot run on a device without one.
 
 Cortext takes the other path. It stores what was observed, as segmented
-units of the original signals, and puts the work into retrieval and
-hydration. Neither path calls a language model. The only learned
-components are a frozen multimodal encoder (AIST-87M) and a
-0.1M-parameter late-interaction reranker over its per-position features.
+units of the original signals, and puts the work into retrieval geometry
+and hydration. Neither path calls a language model. In `v3.0.0`, the
+**only** learned component in the entire runtime is one frozen unified
+multimodal encoder (**EmbeddingGemma-2 Q8_0**, 512-dim MRL via
+in-process `llama.cpp v1.1.0`). There is no trained reranker, no lexical
+FTS5 sidecar, no per-modality cross-modal index, and no
+language-specific regex.
 
-This paper is a rewrite of the earlier Cortext specification, which
-presented a three-knob (F, S, T) cognitive architecture: twelve metrics
-blended by recursive least squares, mood and affect, a homeostatic write
-threshold, and a family of bio-inspired lifecycle mechanisms.
-Long-horizon ablation showed the lifecycle mechanisms did not earn their
+This paper traces the evolution of the Cortext architecture from its
+earlier three-knob (F, S, T) bio-inspired specification, through the
+`v2.0.0` (engine v5) pruned hybrid/late-interaction design, to the
+current **`v3.0.0` pure modality-agnostic engine**. Long-horizon
+ablation showed the bio-inspired lifecycle mechanisms did not earn their
 place (<a href="#sec-negative" class="quarto-xref">Section 14</a>), and
-removing the write threshold raised recall. What drives recall in the
-current (v5) engine is a different set of mechanisms. The paper is
-organized around them.
+the `v3.0.0` cutover (`-14,588` lines) showed that a unified multimodal
+encoder paired with store-wide Rank-1 anisotropy projection and
+closed-form Regularized ZCA Whitening outperforms the previous
+AIST-87M + FTS5 + trained late-interaction stack across text, image, and
+audio retrieval — 100% zero-shot.
 
 The contributions are:
 
@@ -78,49 +108,59 @@ The contributions are:
     topic shift and inter-arrival gaps decides unit boundaries per
     source stream. The write rule is
     `write_memory = force_write ∨ should_flush`.
-2.  **Multi-granularity hybrid retrieval**
-    (<a href="#sec-retrieval" class="quarto-xref">Section 6</a>). Dense
-    seeds score pooled unit vectors, and best-member hits raise or join
-    them in the same list. Reciprocal-rank fusion (k = 60) then combines
-    that list with FTS5 BM25, one z-gated list per other stored
-    modality, and a reference-time list, whenever any of those returns
-    hits.
-3.  **A modality-agnostic late-interaction reranker**
-    (<a href="#sec-retrieval" class="quarto-xref">Section 6</a>). Each
-    stored member keeps up to 16 int8 spherical k-means codes of its
-    encoder positions, at most about 1 KB. Queries rerank the top 64 by
-    gated MaxSim with a learned first-stage rank prior, in 0.4 to 3 ms.
-4.  **Hydration and evidence fitting**
+2.  **Pure modality-agnostic unified multimodal representation**
+    (<a href="#sec-overview" class="quarto-xref">Section 3</a>,
+    <a href="#sec-retrieval" class="quarto-xref">Section 6</a>).
+    EmbeddingGemma-2 Q8_0 maps text, audio, and images into one 512-dim
+    MRL space (`128/256/512/768` configurable), with asymmetric task
+    prefixes on text only, dynamic auto-expanding context
+    (`512 -> 8192`), lazy `mmproj` loading, unified 768d-\>MRL affect
+    centroids, and embedding-space standing-directive prototypes.
+3.  **Rank-1 anisotropy projection and closed-form Regularized ZCA
+    Whitening**
+    (<a href="#sec-retrieval" class="quarto-xref">Section 6</a>).
+    Store-wide Rank-1 projection (*P* = *I* − *β**μ̂**μ̂*<sup>⊤</sup>,
+    *β* = 0.70) followed by closed-form Regularized ZCA Whitening over
+    all resident LTM and member vectors
+    (*W* = (*C* + *ε*<sub>eff</sub>*I*)<sup>−1/2</sup>) eliminates
+    anisotropy and cross-modal hubness without any training or index
+    rebuilds: Stage 1 uses the exact adjoint ANN query
+    *q*<sub>ann</sub> = norm (*P**W*<sup>2</sup>(*r*<sub>1</sub>(*q*) − *μ*<sub>*r*1</sub>))
+    (1.0000 recall at Top-64), and Stage 2 rescores bounded unit and
+    member candidates in ~1.1 ms via one batched GEMM. An optional
+    reference-time channel fuses by reciprocal rank when set.
+4.  **Multimodal hydration and evidence fitting**
     (<a href="#sec-hydration" class="quarto-xref">Section 7</a>):
     -   contiguity with adjacent turns;
-    -   superseded-predecessor and superseding-successor attachment
-        through `supersedes` edges;
-    -   standing directives outside the ranked list;
+    -   generalized multimodal superseded-predecessor and
+        superseding-successor attachment (`AttachedContent`) through
+        `supersedes` edges;
+    -   embedding-space standing directives outside the ranked list;
     -   per-blob content timestamps;
     -   a per-call evidence budget that trims grouped units to their
         best members before dropping whole memories.
-5.  **Negative results**
-    (<a href="#sec-negative" class="quarto-xref">Section 14</a>). A
-    leave-one-out study removed:
-    -   forgetting through strength decay and eviction;
-    -   reconsolidation;
-    -   clustering consolidation;
-    -   retrieval-induced forgetting;
-    -   synaptic tagging;
-    -   the NE-like and DA-like neuromodulators;
-    -   meta-learned priors and several feedback loops.
-
-    It also found that short-horizon blind-judge screens had reported
-    harm from removing mechanisms whose packets were byte-identical.
+5.  **Two families of negative results**
+    (<a href="#sec-negative" class="quarto-xref">Section 14</a>):
+    -   *Bio-inspired lifecycle mechanisms (2026-10):*
+        forgetting/eviction, reconsolidation, clustering consolidation,
+        retrieval-induced forgetting, synaptic tagging, NE/DA
+        neuromodulators, meta-learned priors, and multiple feedback
+        loops were inert at defaults or harmful when fired.
+    -   *Learned/per-modality retrieval geometry alternatives
+        (2026-12):* per-modality mean-centering degraded cross-modal
+        `t2i` MRR across all *α* \> 0, online associative fast weights
+        (`W_delta`, `M_titans`, `H_ortho`) gave zero net gain while
+        doubling ANN latency, and from-scratch Top-K Sparse Autoencoders
+        lost head-to-head to closed-form ZCA on every major benchmark.
 6.  **Realtime systems design**
     (<a href="#sec-optimization" class="quarto-xref">Section 17</a>):
-    -   a content-addressed embedding arena;
-    -   a sparse in-memory route;
+    -   a content-addressed embedding arena and `vec0` `chunk_size=128`;
+    -   a sparse in-memory HNSW route queried via exact ZCA adjoints
+        (zero rebuilds);
+    -   a 64 MiB bounded BLAKE3 `BlobLruCache` and batched
+        `HydrateContext`;
     -   off-thread WAL checkpointing;
-    -   sound family-collapse bounds;
-    -   a top-k BM25 collector.
-
-    Together these keep query p95 at 44.5 ms on a 443k-turn store.
+    -   sound family-collapse bounds.
 
 <a href="#sec-overview" class="quarto-xref">Section 3</a> gives the
 whole pipeline and says exactly what the three knobs still influence.
@@ -161,7 +201,7 @@ consolidates facts with a model at write time, and Zep (Rasmussen et al.
 knowledge graph built by model calls. Cortext differs in kind: it makes
 no model call on either path, and it stores observed signals rather than
 model-written facts.
-<a href="#sec-v5-benchmarks" class="quarto-xref">Section 15.2</a>
+<a href="#sec-v5-benchmarks" class="quarto-xref">Section 15.3</a>
 compares it with Mem0 and Graphiti under one shared pipeline on LoCoMo
 (Maharana et al. 2024), and with published results on LongMemEval (Wu et
 al. 2024), BEAM, DolphinBench and MemLens.
@@ -181,20 +221,27 @@ change-point posterior
 it operates on embeddings, the same segmenter serves text turns, audio
 chunks and images.
 
-## Hybrid and Late-Interaction Retrieval
+## Embedding Geometry, Anisotropy Removal, and Historical Hybrid Retrieval
 
-BM25 (Robertson and Zaragoza 2009) remains a strong lexical baseline,
-and fusing lexical and dense rankings by reciprocal rank (Cormack,
-Clarke, and Buettcher 2009) is a robust, training-free way to combine
-them. Cortext uses RRF with the standard k = 60 over the dense list
-(with member hits merged in), the keyword list, the per-modality
-cross-modal lists and the temporal list. Late-interaction retrieval
-(Khattab and Zaharia 2020) scores a query against a document’s per-token
-vectors by MaxSim. Cortext applies it as a reranker over frozen encoder
-positions of any modality. Each stored member compresses its positions
-to at most 16 int8 spherical k-means codes, which keeps storage near 1
-KB per payload without a shared codebook. The sparse candidate route
-follows the HNSW construction (Malkov and Yashunin 2018).
+Earlier (`v2.0.0`) builds of Cortext combined dense vectors with FTS5
+BM25 (Robertson and Zaragoza 2009) via reciprocal-rank fusion (Cormack,
+Clarke, and Buettcher 2009) and reranked the top 64 with a ColBERT-style
+(Khattab and Zaharia 2020) late-interaction model over frozen AIST-87M
+position features. While effective on text, that stack introduced
+language-specific tokenization, a trained reranker with benchmark
+overlap, per-modality cross-modal z-score tables, and incomplete audio
+coverage.
+
+Cortext `v3.0.0` replaces the entire hybrid/reranker stack with unified
+multimodal Matryoshka embeddings (**EmbeddingGemma-2**) paired with
+store-wide Rank-1 anisotropy projection and closed-form Regularized ZCA
+Whitening (<a href="#sec-retrieval" class="quarto-xref">Section 6</a>).
+Because ZCA is applied as an exact adjoint query on Stage 1 and a single
+batched GEMM on Stage 2 over untouched raw stored vectors, it preserves
+the HNSW candidate route (Malkov and Yashunin 2018) with zero index
+rebuilds and works identically across text, image, and spoken audio.
+Reciprocal-rank fusion (*k* = 60) (Cormack, Clarke, and Buettcher 2009)
+is retained solely when an explicit reference-time channel is active.
 
 ## Working Memory Models
 
@@ -267,27 +314,32 @@ recursive-least-squares blending of the composite score
 
 Cortext turns a stream of signals (text turns, audio chunks, images)
 into a SQLite store, and turns a later query into a small, budgeted
-packet of evidence. No language model runs on either path. The only
-learned components are the frozen AIST-87M multimodal encoder and a
-0.1M-parameter late-interaction reranker over the encoder’s per-position
-features. This section gives the whole pipeline in one place. The
-sections after it specify each stage.
+packet of evidence. No language model runs on either path, and `v3.0.0`
+removes the trained late-interaction reranker, FTS5 lexical sidecar,
+per-modality cross-modal index, and English-regex standing detector. The
+**only** learned component in the runtime is the frozen
+**EmbeddingGemma-2 Q8_0** multimodal encoder (`llama.cpp v1.1.0`,
+`libllama` + `libmtmd` + `libggml`, 512-dim MRL default). This section
+gives the whole `v3.0.0` pipeline in one place. The sections after it
+specify each stage.
 
 ## Write Path
 
 ``` text
-signal (any modality)
-  -> AIST embedding (256-d shared space) + per-position features
+signal (any modality: text, audio, image)
+  -> EmbeddingGemma-2 Q8_0 (512-d MRL default; 128/256/512/768 configurable;
+     asymmetric task prefix on text ONLY, zero prefix on standalone image/audio;
+     dynamic n_ctx 512 -> 8192; lazy mmproj load on first image/audio)
   -> per-source accumulator: running centroid, drift, coherence, surprisal
+  -> unified 768d->MRL affect/emotion projection
   -> online boundary segmentation (Bayesian change-point posterior)
   -> on a boundary: store the closed unit
        memories row (representative embedding e_rep)
        signals rows + object-store payloads (BLAKE3 content ids)
-       memory_signal_vectors: one shared-space vector per stored payload
-       memory_signal_li_codes: up to 16 int8 late-interaction codes per text or image payload
-       memory_text_fts: FTS5 keyword index over long-term text
-       standing_signals: lasting directives
+       memory_signal_vectors: one shared-space vector per stored member signal
+       standing_signals: embedding-space standing directives (modality-agnostic)
        supersedes edges to similar older memories
+       incremental store-wide mean mu_hat update (0.42 us)
   -> working-memory admission (bounded slot set)
 ```
 
@@ -306,48 +358,54 @@ signal (any modality)
     Retention policies choose who closes units: `Natural` leaves it to
     the segmenter, `Durable` closes one per call, `Boundary` forces the
     edge only, and `Ephemeral` stores nothing.
-3.  **A stored unit is indexed at three granularities.** The unit has
-    one pooled vector. Each of its member signals keeps its own
-    shared-space vector. Each member payload also keeps late-interaction
-    codes. Its text enters the keyword index.
+3.  **A stored unit is indexed at two granularities in one unified
+    space.** The unit has one pooled vector (`e_rep`), and each member
+    signal keeps its own shared-space vector (`memory_signal_vectors`).
+    Both reside in the same EmbeddingGemma-2 MRL space (`vec0`
+    `chunk_size=128`), with no lexical FTS5 sidecar or per-position
+    reranker codes.
 
 ## Read Path
 
 ``` text
 Ephemeral query (any modality; optional reference time T, as_of)
-  -> dense unit seeds        (sparse route or exact; family collapse)
-  -> member seeds            (best member cosine, max with unit cosine)
-  -> keyword seeds           (FTS5 BM25, text queries)
-  -> cross-modal seeds       (per-modality z-gated lists)
-  -> temporal seeds          (nearest to T, when T is set)
-  -> reciprocal-rank fusion  (k = 60)
+  -> EmbeddingGemma-2 Q8_0 query vector (query prefix on text ONLY)
+  -> ensure lazy ZCA operator W = (C + eps_eff * I)^(-1/2) over resident LTM + members
+  -> exact adjoint Stage-1 ANN query: q_ann = norm(P W^2 (r_1(q) - mu_r1))
+  -> dense unit seeds        (sparse HNSW route or exact over raw vectors; family collapse)
+  -> member seeds            (best member score over resident int8 member vectors)
+  -> Stage-2 exact ZCA batched GEMM rescore (top-64 unit + top-64 member candidates, ~1.1 ms)
+  -> temporal seeds          (nearest to T, when T is set; fused via RRF k = 60)
   -> neighbour deferral
-  -> late-interaction MaxSim rerank of the top 64
   -> cut to the output size (11 at neutral knobs)
-  -> hydration: contiguity, superseded predecessors, superseding successors,
-                standing block, per-blob timestamps
+  -> standing block          (top-5 embedding-space directives in unified space)
+  -> batched HydrateContext: contiguity, multimodal superseded predecessors and
+                             superseding successors (AttachedContent), BLAKE3
+                             BlobLruCache (64 MiB), per-blob timestamps
   -> evidence fitting to the caller's byte budget
 ```
 
 Retrieval (<a href="#sec-retrieval" class="quarto-xref">Section 6</a>)
-is multi-granularity and hybrid. Dense seeds score whole units. Member
-seeds rescue a unit whose pooled vector sits between its members. BM25
-catches rare names and numbers. Cross-modal lists correct for the
-modality gap, and the temporal channel answers “around then” queries.
-Hydration (<a href="#sec-hydration" class="quarto-xref">Section 7</a>)
-then rebuilds what a person would recall around each hit: the adjacent
-turns, the earlier version of an updated fact, the newer restatement,
-and the standing directives. Finally it fits the packet to the reader’s
-budget.
+is purely geometric and modality-agnostic. Store-wide Rank-1 anisotropy
+projection (*P* = *I* − *β**μ̂**μ̂*<sup>⊤</sup>, *β* = 0.70) and
+closed-form Regularized ZCA Whitening remove the narrow-cone anisotropy
+and cross-modal hubness of dense embeddings without retraining or
+rebuilding HNSW indexes. Member seeds rescue units whose pooled vector
+sits between their members. The optional temporal channel answers
+“around then” queries. Hydration
+(<a href="#sec-hydration" class="quarto-xref">Section 7</a>) then
+rebuilds what a person would recall around each hit across text, image,
+and audio payloads, and fits the packet to the reader’s byte budget.
 
 ## Where the Three Knobs Still Act
 
 Focus, Sensitivity and Stability (F, S, T) began as the core of the
 architecture. Every rate, threshold and decay was derived from them, and
-a homeostatic threshold controller gated persistence. In v5 they are a
-macro-control surface over a calibrated default profile. The defaults (F
-= S = T = 0.5) are the evaluated operating point. The knobs still change
-behavior through closed-form maps:
+a homeostatic threshold controller gated persistence. In `v3.0.0`
+(continuing from `v2.0.0`/v5) they are a macro-control surface over a
+calibrated default profile. The defaults (F = S = T = 0.5) are the
+evaluated operating point. The knobs still change behavior through
+closed-form maps:
 
 <table>
 <colgroup>
@@ -407,11 +465,15 @@ href="#sec-consolidation" class="quarto-xref">Section 12</a>)</td>
 </tbody>
 </table>
 
-The v5 recall machinery is not knob-derived. Its constants were set by
-ablation and hill-climbing on long-horizon evaluations:
+The `v3.0.0` recall geometry and hydration parameters are not
+knob-derived. Their defaults were calibrated by zero-shot ablation on
+multi-modal evaluations:
 
--   RRF k = 60 and the channel limits;
--   the late-interaction depth of 64;
+-   Rank-1 anisotropy projection *β* = 0.70;
+-   ZCA adaptive regularization *ε*<sub>0</sub> = 0.05, *c* = 15.0,
+    power *p* = 0.50, Stage-1 candidate floor 64, covariance
+    stride-sample cap 8,192;
+-   temporal-channel RRF *k* = 60 and weight 0.5;
 -   the contiguity, supersession and standing budgets;
 -   the 480-byte media charge.
 
@@ -475,10 +537,26 @@ was stored. Every removal left packets byte-identical:
     `sequential_edges_enabled` configuration flags;
 -   ten always-default `Context::Memory` metric fields.
 
-Each was either inert at the default knobs, leaving packets
-byte-identical, or measurably harmful once made to fire. Later sections
-keep a short record of each removed mechanism where it used to live, so
-a reader can see what was tried. None of them describes current
+The `v3.0.0` modality-agnostic cutover (`-14,588` lines, commit
+`e06b4cf4`) then removed every modality-specific, lexical, or
+trained-reranker subsystem from the `v2.0.0` engine:
+
+-   the AIST-87M GGUF encoder and split 256-dim text/audio affect
+    centroids;
+-   the trained 0.1M-parameter late-interaction reranker
+    (`AIST-87M-LI.gguf`) and `memory_signal_li_codes`;
+-   the FTS5 lexical sidecar (`memory_text_fts` /
+    `memory_text_index_internal`) and `cortext_bm25_topk`;
+-   the per-modality cross-modal z-score index
+    (`cross_modal_index_internal`);
+-   the English-regex standing-directive detector
+    (`standing_memory_internal.cpp`).
+
+Each was replaced by pure embedding-space operations over
+EmbeddingGemma-2
+(<a href="#sec-retrieval" class="quarto-xref">Section 6</a>). Later
+sections keep a short record of each removed mechanism where it used to
+live, so a reader can see what was tried. None of them describes current
 behavior.
 
 # Mathematical Foundations
@@ -583,14 +661,16 @@ in seconds (gap_scale multiplies dt_ema to form gap_ref_s).
 
 The segmentation, working-memory, retrieval-breadth, supersession,
 streaming and route-capacity parameters are closed-form functions of the
-three knobs (F, S, T) and of stream state. The v5 recall and hydration
-mechanisms are not. Their constants were fixed by ablation and
-hill-climbing on long-horizon evaluations
+three knobs (F, S, T) and of stream state. The `v3.0.0` recall geometry
+and hydration constants are not. Their defaults were calibrated by
+zero-shot ablation on multimodal long-horizon evaluations
 (<a href="#sec-retrieval" class="quarto-xref">Section 6</a>,
 <a href="#sec-hydration" class="quarto-xref">Section 7</a>):
 
--   RRF k = 60 and the per-channel limits;
--   the late-interaction depth of 64;
+-   Rank-1 projection *β* = 0.70 and ZCA whitening parameters
+    (*ε*<sub>0</sub> = 0.05, *c* = 15.0, *p* = 0.50, Stage-1 floor 64,
+    covariance sample cap 8,192);
+-   temporal-channel RRF *k* = 60 and weight 0.5;
 -   the contiguity, supersession and standing budgets;
 -   the 480-byte media charge.
 
@@ -662,10 +742,10 @@ for completed units) used for retrieval and focus-spread computations.
 
 ## The Three-Knob Philosophy
 
-Cortext exposes three continuous control parameters. In v5 they are a
-macro-control surface over a calibrated default profile (F = S = T =
-0.5, the evaluated operating point), not the mechanism that decides what
-is stored or recalled
+Cortext exposes three continuous control parameters. In `v3.0.0` they
+remain a macro-control surface over a calibrated default profile (F = S
+= T = 0.5, the evaluated operating point), not the mechanism that
+decides what is stored or recalled
 (<a href="#sec-overview" class="quarto-xref">Section 3</a>).
 
 **Focus (F ∈ \[0, 1\]):** selectivity. Higher Focus narrows retrieval
@@ -738,8 +818,8 @@ threshold controller. Both were removed with the controller
 (<a href="#sec-spike-threshold" class="quarto-xref">Section 5.2</a>).
 Other fixed values appear as schema invariants, vector dimensions,
 parser guardrails, numeric epsilons, migration defaults, benchmark
-protocol settings and the v5 recall constants listed above. None of
-these is an additional user-facing knob.
+protocol settings and the `v3.0.0` recall constants listed above. None
+of these is an additional user-facing knob.
 
 ### Retrieval Breadth
 
@@ -771,13 +851,15 @@ relevance and bounded graph expansion:
     selected_k(F,T) = round(lerp(20, 8, RetrievalFocusBias(F))
                             * lerp(1.08, 0.92, RetrievalStabilityBias(T)))   # 11 at neutral
 
-Dense vector relevance is the first-stage score:
+Dense vector relevance is the base similarity score:
 
     score(m) = map01(cos(q, embedding(m)))
 
-For queries, member, keyword, cross-modal and temporal channels then
-join this list by reciprocal-rank fusion, and a late-interaction model
-reranks the head of the pool
+For `Ephemeral` queries in `v3.0.0`, Stage-1 seeding queries untouched
+raw vectors with the exact Rank-1 + ZCA adjoint vector
+*q*<sub>ann</sub>, Stage-2 rescores bounded unit and member candidates
+in exact ZCA-whitened cosine via one batched GEMM, and an optional
+reference-time channel joins by reciprocal-rank fusion when set
 (<a href="#sec-retrieval" class="quarto-xref">Section 6</a>).
 
 Earlier builds added an event-time recency tie-break,
@@ -895,7 +977,7 @@ chunks, video frames, or any signal stream.
 
 Each source stream maintains accumulator state:
 
-    μ_acc ← 256d running mean embedding
+    μ_acc ← d-dimensional running mean embedding (d = 512 default MRL)
     c_t ← temporal context vector (slow drift; @sec-temporal-context)
     drift_acc ← accumulated drift within memory
     s_sum ← sum of accumulator scores in memory
@@ -1249,35 +1331,49 @@ adjacent-retrieval window of streaming pacing. `m_rate` is the observed
 write rate that the maintenance throughput classifier reads
 (<a href="#sec-consolidation" class="quarto-xref">Section 12</a>).
 
-# Multi-Granularity Hybrid Retrieval
+# Modality-Agnostic Retrieval and Whitened Geometry
 
-A query is an `Ephemeral` signal of any modality. It is embedded like
-any other signal, runs inside a transaction that is rolled back, and
-leaves no trace in the store. This section specifies how its candidate
-pool is built, fused and reranked.
+A query is an `Ephemeral` signal of any modality (text, audio, or
+image). It is embedded by the unified **EmbeddingGemma-2 Q8_0** encoder
+into the same *d*-dimensional MRL space (*d* = 512 by default; `128`,
+`256`, `512`, or `768` via `CORTEXT_EMBEDDING_DIM`), runs inside a
+transaction that is rolled back, and leaves no trace in the store. Text
+inputs receive EmbeddingGemma-2’s official asymmetric task prefixes
+(`"title: none | text: "` for stored documents and
+`"task: search result | query: "` for queries); standalone image and
+audio inputs receive zero text prefix.
+
+This section specifies how `v3.0.0` constructs, scores, and orders the
+candidate pool using purely geometric, modality-agnostic operations —
+store-wide **Rank-1 anisotropy projection** and **closed-form
+Regularized ZCA Whitening** with exact adjoint Stage-1 ANN search — plus
+member-level scoring, optional reference-time seeds, and embedding-space
+standing directives.
 <a href="#sec-hydration" class="quarto-xref">Section 7</a> specifies
-what is attached to the selected memories afterwards.
+what is attached to the selected memories afterwards. Historical
+`v2.0.0` (AIST-87M) hybrid channels removed in the `v3.0.0` hard cutover
+(FTS5 BM25, per-modality cross-modal z-scoring, and the trained
+late-interaction reranker) are summarized at the end of this section for
+traceability.
 
 Ingest-time retrieval, which feeds the streaming interrupt gate
 (<a href="#sec-interrupt" class="quarto-xref">Section 11</a>), uses only
-the dense unit channel. Lexical seeds were measured at ingest too: they
-cost per-turn time without improving recall.
+the dense unit channel over the raw embedding surface.
 
 ## Notation
 
 -   *q*: the query, with unit embedding
-    *e*<sub>*q*</sub> ∈ ℝ<sup>256</sup>, modality *μ*<sub>*q*</sub>,
-    text payload (if any), and optional reference time *T*<sub>*q*</sub>
+    *e*<sub>*q*</sub> ∈ ℝ<sup>*d*</sup> (*d* = 512 default), modality
+    *μ*<sub>*q*</sub>, and optional reference time *T*<sub>*q*</sub>
     with flag `as_of`.
 -   ℳ: the long-term memories. Memory *m* has a pooled representative
-    *e*<sub>*m*</sub>
+    *e*<sub>*m*</sub> ∈ ℝ<sup>*d*</sup>
     (<a href="#sec-rep-embedding" class="quarto-xref">Section 5.1.7</a>),
     a time span \[start<sub>*m*</sub>, end<sub>*m*</sub>\], and member
     signals *s* ∈ *m*.
--   Member *s* has a stored shared-space vector *v*<sub>*s*</sub>
-    (`memory_signal_vectors`, migration 50, keyed by the payload’s
-    content id) and a late-interaction code set *Z*<sub>*s*</sub>
-    (`memory_signal_li_codes`, migration 54).
+-   Member *s* has a stored shared-space vector
+    *v*<sub>*s*</sub> ∈ ℝ<sup>*d*</sup> (`memory_signal_vectors`,
+    migration 50, keyed by the payload’s content id).
 -   *τ*<sub>*x*</sub>: the exclusion time. It is the start of the
     query’s still-open write unit, so a query never retrieves itself.
     With `as_of` set,
@@ -1289,127 +1385,154 @@ A memory is *seed-eligible* when it is `LONG_TERM`, has a vector surface
 and started before *τ*<sub>*x*</sub>. Every channel resolves its hits
 through the same eligibility test.
 
-## Dense Unit Seeds
+## Store-Wide Rank-1 Anisotropy Projection
 
-The base channel ranks memories by
-map01 (cos (*e*<sub>*q*</sub>, *e*<sub>*m*</sub>)) over the current
-long-term surface. Above a knob-derived population, candidates come from
-the sparse route, and the exact SQL path runs whenever the route cannot
-certify a full seed set
-(<a href="#sec-optimization" class="quarto-xref">Section 17</a>).
+Dense contrastive encoders concentrate embeddings into a narrow cone
+around a store-wide mean direction *μ̂* ∈ ℝ<sup>*d*</sup>
+(∥*μ̂*∥<sub>2</sub> = 1). Cortext maintains an exact incremental running
+sum over all resident long-term vectors (`0.42 us` per update, 2 KB RAM
+at *d* = 512, zero extra ANN lookups) and defines the symmetric Rank-1
+anisotropy projection:
 
-Before the seed cap, near-duplicate embedding families collapse to one
-representative. The sound block-norm screens of
-<a href="#sec-optimization" class="quarto-xref">Section 17</a> keep this
-from costing quadratic work. Superseded memories stay eligible:
-excluding them was measured as harmful
-(<a href="#sec-negative" class="quarto-xref">Section 14</a>).
+*P* = *I* − *β**μ̂**μ̂*<sup>⊤</sup>,   *β* = 0.70,
 
-The seed count is round (lerp (96, 8, *f*)), where *f* is the retrieval
-Focus bias, and the seed search breadth expands it further. At neutral
-knobs the engine seeds 37 memories from a search breadth of 345 and
-returns 11.
+with unit-normalized projected vector
 
-## Member Seeds
+*r*<sub>1</sub>(*x*) = norm  (*P* norm (*x*)).
 
-A unit grouped from several signals has one pooled vector. That vector
-sits between its members and is close to none of them. A query about one
-member therefore ranks the unit far below where that member alone would
-rank. The member channel scores each multi-signal memory by its best
-member:
+The default *β* = 0.70 (overridable via `CORTEXT_ANISOTROPY_BETA` in
+\[0.0, 1.0\]; 0.0 disables) removes the shared cone bias across all
+modalities jointly without splitting by modality. As shown in
+<a href="#sec-negative" class="quarto-xref">Section 14</a>, splitting
+the mean by modality monotonically degrades cross-modal retrieval,
+whereas a unified store-wide projection improves both unimodal and
+cross-modal recall.
 
-seed(*m*) = max (map01 (cos (*e*<sub>*q*</sub>, *e*<sub>*m*</sub>)), max<sub>*s* ∈ *m*</sub>map01 (cos (*e*<sub>*q*</sub>, *v*<sub>*s*</sub>))).
+## Closed-Form Regularized ZCA Whitening
 
-The 20 memories with the best members join the seed set, or raise the
-seed score of a memory already in it. The seed list is then re-sorted.
-Member vectors stay resident as int8 codes with one scale per vector
-(dimension + 4 bytes per member). Single-signal memories are never held,
-because their member vector is their memory vector. Each hit is resolved
-to its current memory through the store before use.
+Rank-1 projection removes only the leading anisotropic cone direction.
+Residual correlated variance across the remaining *d* − 1 directions
+still creates hubs and compresses discriminative dimensions. `v3.0.0`
+builds a closed-form **Regularized ZCA Whitening** operator
+(`src/operations/zca_whitening_internal.cpp`) on top of the Rank-1
+residuals across all resident `LONG_TERM` memory vectors and resident
+member vectors (zero SQL reads).
 
-Member scoring was measured as the third of three stages against the
-Natural baseline. The first was query focus, which keeps a grouped
-memory’s query-nearest members and was the precursor of evidence fitting
-(<a href="#sec-hydration" class="quarto-xref">Section 7</a>). The second
-was the per-signal standing set. On BEAM, the three stages together
-raised the gold-turn share of the 8,000-token packet from 0.385 / 0.195
-/ 0.125 to 0.617 / 0.420 / 0.272 at 100K / 1M / 10M. The
-past.dev-protocol score, answered and judged by gpt-5.6-luna, rose from
-0.793 / 0.750 / 0.651 to 0.847 / 0.813 / 0.718 (+0.054 \[0.019, 0.095\],
-+0.062 \[0.044, 0.081\], +0.067 \[0.029, 0.100\]). Measured on its own,
-member scoring moved the score by +0.018 \[+0.002, +0.034\] at 100K and
-+0.013 \[−0.003, +0.032\] at 1M, and raised 1M gold share by +0.036
-\[+0.022, +0.050\] (hill-climb record;
-<a href="#sec-implementation" class="quarto-xref">Section 16</a>).
+### Operator Construction
 
-## Keyword Seeds: FTS5 BM25
+Let *N*<sub>total</sub> = *M* + *S* be the count of resident long-term
+unit vectors (*M*) plus active resident member vectors (*S*). When
+*N*<sub>total</sub> \< 16, retrieval falls back gracefully to Rank-1
+projection alone. Otherwise, up to *N*<sub>used</sub> ≤ 8, 192 vectors
+are deterministically stride-sampled from the resident union (making
+operator build strictly *O*(1) in store size *N*):
 
-Every stored long-term text memory is indexed in a contentless SQLite
-FTS5 table, `memory_text_fts` (migration 49). Its rowid is the memory
-id, its tokens are porter-stemmed `unicode61`, and the text itself stays
-in the object store. The index row is written in the savepoint that
-writes the memory, so it commits, rolls back and is deleted with it.
+1.  Compute Rank-1 residuals
+    *u*<sub>*i*</sub> = *r*<sub>1</sub>(*x*<sub>*i*</sub>) in double
+    precision and their sample mean
+    $\mu\_{r1} = \frac{1}{N\_{\text{used}}} \sum_i u_i$.
+2.  Form the sample covariance
+    $C = \frac{1}{N\_{\text{used}}} \sum_i (u_i - \mu\_{r1})(u_i - \mu\_{r1})^\top \in \mathbb{R}^{d \times d}$.
+3.  Apply adaptive trace-scaled shrinkage regularization:
 
-A text query ORs at most 16 of its non-stopword words, each as a quoted
-FTS5 string. It drops any word whose index term occurs in more than
-max (64, 0.05*N*) of the *N* memories. Such terms carry little BM25
-weight, and their posting lists dominated query time. The 20 best
-eligible hits by `bm25()` (Robertson and Zaragoza 2009) form the keyword
-list, collected without sorting every match
-(<a href="#sec-optimization" class="quarto-xref">Section 17</a>).
+$$
+\varepsilon\_{\text{eff}} = \operatorname{tr}(C)\left(\varepsilon_0 + \frac{c}{N\_{\text{total}}}\right),
+\qquad \varepsilon_0 = 0.05,\quad c = 15.0.
+$$
 
-The channel targets turns that share a query’s rare words (names,
-numbers) but sit far down the vector ranking. The shipped channel (FTS5
-with the document-frequency cut, commit ec30c69f) was measured against
-the pruned vector-only engine (47c18ec9), with Haiku judging (rubric
-v2):
+1.  Compute the symmetric eigendecomposition *C* = *V**Λ**V*<sup>⊤</sup>
+    and form the ZCA whitening matrix (power *p* = 0.50):
 
--   Eval 1, 250 cases: packet gold-turn recall rose from 0.597 to 0.787
-    (70 cases better, 6 worse). Judged sufficiency rose by +0.132 ±
-    0.065 (train) and +0.222 ± 0.060 (test).
--   LongMemEval-M, 48 haystacks of about 4.9k turns: packet recall rose
-    from 0.407 to 0.667, and judged sufficiency from 0.530 to 0.821
-    (+0.292 ± 0.112). Query p95 and ingest time stayed within 2%.
+*W* = (*C* + *ε*<sub>eff</sub>*I*)<sup>−*p*</sup> = *V*(*Λ* + *ε*<sub>eff</sub>*I*)<sup>−1/2</sup>*V*<sup>⊤</sup>.
 
-PR #28 reports the larger v2-against-47c18ec9 comparison (Eval 1 recall
-0.597 → 0.809, sufficiency +0.149 ± 0.063 / +0.218 ± 0.059). That
-comparison includes the other v2 changes as well as the keyword channel.
+At *d* = 512, *W* occupies ~1 MB (`512 × 512 × 4` bytes).
+Hyperparameters default to *ε*<sub>0</sub> = 0.05, *c* = 15.0,
+*p* = 0.50 (overridable via `CORTEXT_ZCA_ENABLED`, `CORTEXT_ZCA_EPS`,
+`CORTEXT_ZCA_ADAPT_C`, `CORTEXT_ZCA_POWER`).
 
-## Cross-Modal Seeds
+**Lazy dirty rebuild and `Consolidate()` refresh.** The operator is
+rebuilt lazily on an `Ephemeral` query or eagerly on `Consolidate()`
+only when unbuilt, when *N*<sub>total</sub> has changed by at least
+max (16, ⌊*N*<sub>built</sub>/10⌋), or when *μ̂* has drifted by more than
+10<sup>−3</sup>.
 
-AIST maps text, audio and images into one space, but cosines across
-modalities sit far below cosines within one. A matching image scores
-about as high as unrelated text. Raw cosine would therefore never let an
-image answer a text query. The cross-modal channel ranks each stored
-modality *μ* ≠ *μ*<sub>*q*</sub> in its own list and gap-corrects it
-with a per-query z-score over that modality’s whole long-term population
-*P*<sub>*μ*</sub> of signal vectors:
+### Exact Adjoint Stage-1 ANN Query (Zero HNSW Rebuilds)
 
-*z*<sub>*s*</sub> = (cos (*e*<sub>*q*</sub>, *v*<sub>*s*</sub>) − *c̄*<sub>*μ*</sub>)/*σ*<sub>*μ*</sub>,
+Re-indexing stored vectors in `sqlite-vec` or the persisted HNSW route
+whenever *W* refreshes would incur store-wide write amplification.
+Instead, Cortext leaves all stored vectors untouched and exploits the
+symmetry of *P* and *W*:
 
-where *c̄*<sub>*μ*</sub> and *σ*<sub>*μ*</sub> are the mean and standard
-deviation of cos (*e*<sub>*q*</sub>, *v*<sub>*s*</sub>) over
-*s* ∈ *P*<sub>*μ*</sub>. A memory takes its best member’s *z*. It is
-kept when *z* ≥ 1.5 and |*P*<sub>*μ*</sub>| ≥ 3, and each modality
-contributes at most 3 memories. Same-modality recall stays with the
-dense channel. Populations stay resident per modality and advance
-incrementally
-(<a href="#sec-optimization" class="quarto-xref">Section 17</a>).
+For a query vector *e*<sub>*q*</sub> and any unit stored vector *x*, the
+unnormalized whitened inner product is
 
-This channel shipped with the other multimodal changes: per-stream
-signal filtering, mixed-modality memories that keep every payload, and a
-vectorized image tower. Together they raised MemLens image-evidence
-recall from 0.558 to 0.744 against an oracle ceiling of 0.867, and
-lowered the misleading rate from 0.028 to 0.009, with text packets
-unchanged (PR #28).
+⟨*W*(*r*<sub>1</sub>(*e*<sub>*q*</sub>) − *μ*<sub>*r*1</sub>), *W*(*P**x* − *μ*<sub>*r*1</sub>)⟩ = ⟨*P**W*<sup>2</sup>(*r*<sub>1</sub>(*e*<sub>*q*</sub>) − *μ*<sub>*r*1</sub>), *x*⟩ + const(*q*).
 
-## Temporal Seeds
+Therefore, searching untouched raw stored vectors with the single unit
+**exact adjoint query**
+
+*q*<sub>ann</sub> = norm  (*P**W*<sup>2</sup>(*r*<sub>1</sub>(*e*<sub>*q*</sub>) − *μ*<sub>*r*1</sub>))
+
+ranks candidates in the exact first-order whitened geometry with **zero
+HNSW or `vec0` index rebuilds**. Across all evaluated benchmarks,
+*q*<sub>ann</sub> achieves **1.0000 recall at Top-64** against
+brute-force ZCA scoring over the entire store.
+
+### Stage-2 Batched GEMM Rescore
+
+Stage 1 retrieves a strictly bounded candidate set (at least
+`kStage1MinCandidates = 64` unit candidates from the dense/HNSW path
+plus up to 64 member-vector candidates from the resident int8 member
+index, queried with *q*<sub>ann</sub>). Stage 2 computes exact whitened
+cosine similarity against the unit whitened query
+*q*<sub>*w*</sub> = norm (*W*(*r*<sub>1</sub>(*e*<sub>*q*</sub>) − *μ*<sub>*r*1</sub>)):
+
+1.  Pack the raw candidate columns into a single matrix
+    *Y* ∈ ℝ<sup>*d* × *M*<sub>cand</sub></sup> and transform each column
+    in place to *r*<sub>1</sub>(*v*<sub>*j*</sub>) − *μ*<sub>*r*1</sub>.
+2.  Execute **one batched GEMM** *U* = *W**Y* (~1.1 ms at *d* = 512).
+3.  Column-L2-normalize *U* and score each candidate by
+    map01 (⟨*q*<sub>*w*</sub>, *u*<sub>*j*</sub>/∥*u*<sub>*j*</sub>∥<sub>2</sub>⟩).
+
+## Dense Unit Seeds and Member Seeds
+
+Dense seeding and family collapse operate over the same knob-derived
+breadths as earlier versions:
+
+-   The seed count is round (lerp (96, 8, *f*)) (37 at neutral knobs),
+    drawn from a seed search breadth of 345, with final output size 11
+    at neutral knobs.
+-   Above the knob-derived sparse cutover, Stage-1 candidates come from
+    the resident HNSW route queried with *q*<sub>ann</sub>; exact SQL
+    runs whenever the route cannot certify a full seed set
+    (<a href="#sec-optimization" class="quarto-xref">Section 17</a>).
+-   Before the seed cap, near-duplicate embedding families collapse to
+    one representative using the sound block-norm bounds of
+    <a href="#sec-optimization" class="quarto-xref">Section 17</a>.
+    Superseded memories stay eligible
+    (<a href="#sec-negative" class="quarto-xref">Section 14</a>).
+
+A unit grouped from several signals has one pooled vector
+*e*<sub>*m*</sub> that can sit between its members. Member seeds score
+multi-signal memories by their best member in the same ZCA-whitened
+geometry:
+
+seed(*m*) = max (*s*<sub>ZCA</sub>(*e*<sub>*q*</sub>, *e*<sub>*m*</sub>), max<sub>*s* ∈ *m*</sub>*s*<sub>ZCA</sub>(*e*<sub>*q*</sub>, *v*<sub>*s*</sub>)).
+
+Up to 20 memories with the highest member scores join the seed set (or
+raise the score of a memory already present), and the seed list is
+re-sorted. Member vectors stay resident as int8 codes with one scale per
+vector (*d* + 4 bytes per member; single-signal memories are omitted
+because their member vector is their unit vector).
+
+## Temporal Seeds and Reciprocal-Rank Fusion
 
 A query may carry a reference time *T*<sub>*q*</sub>, in the past or the
 future (`Cortext::RetrievalTime`). The engine treats it as signal
-metadata compared with stored times, never as text, so it works the same
-for every modality. The temporal channel returns the *K* = 10 eligible
-memories nearest *T*<sub>*q*</sub> by interval distance:
+metadata compared with stored times, never as text, so it works
+identically for every modality. The temporal channel returns the
+*K* = 10 eligible memories nearest *T*<sub>*q*</sub> by interval
+distance:
 
 *d*(*m*, *T*<sub>*q*</sub>) = max (0, start<sub>*m*</sub> − *T*<sub>*q*</sub>, *T*<sub>*q*</sub> − end<sub>*m*</sub>),
 
@@ -1417,204 +1540,105 @@ which is 0 when *T*<sub>*q*</sub> falls inside
 \[start<sub>*m*</sub>, end<sub>*m*</sub>\] and otherwise the distance to
 the nearer edge.
 
-One statement with three range scans, over partial indexes on long-term
+One statement with three range scans over partial indexes on long-term
 `start_ts` and `end_ts` (migration 55), each limited to 2*K* + 4 rows,
-finds them in *O*(log *N* + *K*). A test asserts the query plan has no
-`SCAN memories`. The channel only adds candidates and rank mass, with
-weight 0.5, so a memory found only by time scores 0.5/61 at best. That
-ranks it after every dense seed while the dense list has at most 62
-entries (1/(60 + *r*) \> 0.5/61 for *r* ≤ 62). The dense seed cap can
-reach 96 at low Focus, and the late-interaction rerank after fusion can
-still promote such a memory. With `as_of`, the cutoff
-*τ*<sub>*x*</sub> ≤ *T*<sub>*q*</sub> + 1 also applies to attached later
-turns and restatements. Unset, retrieval is byte-identical to the engine
-without the channel (LoCoMo clock replay, 497 queries).
+finds them in *O*(log *N* + *K*). When the temporal channel returns
+hits, it fuses with the ZCA-scored dense+member ranking by
+reciprocal-rank fusion (Cormack, Clarke, and Buettcher 2009):
 
-An oracle probe set *T*<sub>*q*</sub> to each LoCoMo question’s earliest
-gold turn. Packet evidence hits rose from 1,767 to 1,783 of 1,979
-questions (17 gained, 1 lost), and to 0.906 at weight 1.0. Query p50
-rose by 0.07 to 0.17 ms (PR #31). This bounds the mechanism; it is not a
-benchmark score.
+$$
+\mathrm{RRF}(m) = \frac{1}{k + r\_{\text{dense}}(m)} + \frac{0.5}{k + r\_{\text{temp}}(m)}, \qquad k = 60.
+$$
 
-Earlier builds also added an event-time recency tie-break to the dense
-score. The round-3 ablation left every packet byte-identical without it,
-so it was removed
-(<a href="#sec-math" class="quarto-xref">Section 4</a>).
-
-## Reciprocal-Rank Fusion
-
-When any of the lexical, cross-modal or temporal channels returns hits,
-the pool is ordered by reciprocal-rank fusion (Cormack, Clarke, and
-Buettcher 2009):
-
-RRF(*m*) = ∑<sub>ℓ</sub>*w*<sub>ℓ</sub> / (*k* + *r*<sub>ℓ</sub>(*m*)),   *k* = 60,
-
-where *r*<sub>ℓ</sub>(*m*) is *m*’s 1-based rank in list ℓ. The dense
-seed list (after member re-sorting) counts once with *w* = 1. The
-keyword list and each per-modality cross-modal list count with *w* = 1,
-and the temporal list with *w* = 0.5. Ties fall back to the semantic
-score and then to memory id. Only the order changes; every candidate
-keeps its semantic score. *k* = 60 is the constant of Cormack, Clarke,
-and Buettcher (2009); experiment-hook builds can override it, release
-builds cannot. Without any auxiliary hits, the pool stays in dense
-order.
+With `as_of`, the cutoff *τ*<sub>*x*</sub> ≤ *T*<sub>*q*</sub> + 1 also
+applies to attached later turns and restatements. When *T*<sub>*q*</sub>
+is unset, retrieval stays purely in exact Stage-2 ZCA order without
+invoking RRF.
 
 ## Neighbour Deferral
 
 Hydration attaches each anchor’s adjacent turns
 (<a href="#sec-hydration" class="quarto-xref">Section 7</a>). A
 candidate that is such a neighbour of a higher-ranked pick would spend
-an anchor slot on content the packet already carries. Examples are a
-reply next to its question, or the other half of an exchange. Within the
-output size, such candidates are moved behind the picks, in order, so a
-short list still fills. This costs one primary-key range lookup per
-pick.
+an anchor slot on content the packet already carries. Within the output
+size, such candidates are moved behind the picks, in order, so a short
+list still fills. This costs one primary-key range lookup per pick.
 
-## Late-Interaction MaxSim Rerank
-
-After deferral, the head of the pool is reranked by a learned
-late-interaction model (Khattab and Zaharia 2020) over the frozen AIST
-encoder (`AIST-87M-LI.gguf`, `src/models/aist_late_interaction.cpp`).
-The constants below are read from the shipped model file.
-
-**Representation.** Every item becomes a set of unit vectors in one
-*D* = 64-dimensional space. Items here are queries and stored members,
-in any modality. The set has two sources.
-
--   *Position features* through a per-tower linear map: text token
-    hidden states (384-d, at most 256 positions) and image patch
-    features (12 × 12 × 960-d). Audio has no trained map yet.
--   The item’s 256-d shared-space vector through one map shared by every
-    modality.
-
-**Memory side.** A stored payload’s raw encoder positions (384-d text,
-960-d image) are clustered into *K* = 16 spherical k-means centroids (8
-Lloyd iterations, deterministic linspace initialization). Only then are
-the centroids mapped into the 64-d space, normalized and quantized to
-int8. A payload with 16 or fewer positions keeps all of its rows, so a
-blob holds up to 16 codes: at most 1,028 bytes, a 4-byte header plus
-16 × 64 codes. Codes are per member, computed at write time; there is no
-shared codebook. Its stored global vector is mapped and int8-rounded at
-query time the same way.
-
-**Query side.** The query keeps every mapped position, plus its mapped
-global vector. Text queries are capped at 128 positions; image queries
-keep all 144 patches. Each vector *q*<sub>*r*</sub> gets a softmax gate
-weight *w*<sub>*r*</sub> from a learned linear gate.
-
-**Scoring.** For member *s* with vector set
-*V*<sub>*s*</sub> = *Z*<sub>*s*</sub> ∪ {*g*<sub>*s*</sub>},
-
-*σ*(*s*) = ∑<sub>*r*</sub>*w*<sub>*r*</sub>max<sub>*v* ∈ *V*<sub>*s*</sub></sub>⟨*q*<sub>*r*</sub>, *v*⟩.
-
-Memory *m* at first-stage pool position *ρ*<sub>*m*</sub> (0-based)
-scores a soft maximum over its first 8 members plus a rank prior:
-
-LI(*m*) = *α* ⋅ *τ*log ∑<sub>*s* ∈ *m*</sub>*e*<sup>*σ*(*s*)/*τ*</sup> + *β* ⋅ log (1 + *ρ*<sub>*m*</sub>)/log 101.
-
-The shipped constants are *α* = 20.46,
-*τ* = *e*<sup>−3.456</sup> ≈ 0.032 and *β* = −0.308. The rank prior is
-how the rerank blends with the first stage. At position 63 it subtracts
-0.28, which is worth about 0.014 of MaxSim similarity after the *α*
-scale: a small learned preference for the fused order, not a veto.
-
-**Depth and slots.** The rerank covers the top 64 candidates. Depth 64
-keeps its cost at 0.4 to 3 ms per query. A memory none of whose members
-has codes keeps its slot, and the coded memories reorder among the
-remaining slots. Uncoded memories come from towers without a trained map
-(audio) and from signals stored before migration 54. One global vector
-cannot compete with a code set, so moving these memories would bias
-against their modality. A query without position vectors keeps the
-engine order.
-
-The rerank runs after neighbour deferral on purpose. Deferring the
-neighbours of the reranked picks instead lowered Eval 1 packet recall
-from 0.938 to 0.892.
-
-**Training.** The model has 102,469 float32 weights (410 KB). It is
-distilled from the `ms-marco-MiniLM-L6-v2` cross-encoder with listwise
-KL at temperature 2, plus a multi-positive listwise loss on gold
-memories. Image members get soft labels through their BLIP captions and
-hard labels through MemLens gold. Training pools come from
-LongMemEval-S, the LongMemEval conversations of Eval 1, DolphinBench,
-MemLens and the BEAM 1M train conversations. Held-out splits are 30% of
-Eval 1 and BEAM 1M conversations, one DolphinBench persona, 20% of
-LongMemEval and MemLens questions, and the whole 108-question MemLens
-image evaluation set. LoCoMo is never trained on.
-<a href="#sec-experimental" class="quarto-xref">Section 15</a> separates
-trained-on and zero-shot benchmarks accordingly.
-
-**Effect.** Packet gold-turn recall rose on every set (PR #28,
-<a href="#sec-implementation" class="quarto-xref">Section 16</a>):
-
--   Eval 1: 0.846 to 0.938, and 0.878 to 0.955 on its conversations held
-    out from training.
--   LongMemEval-S: 0.808 to 0.992 (14 unseen questions 0.857 to 1.000).
--   LongMemEval-M: 0.770 to 0.894.
--   MemLens: text gold 0.415 to 0.575, image gold 0.344 to 0.396.
--   BEAM at a 34,800-byte budget: 0.615 / 0.413 / 0.274 to 0.696 / 0.518
-    / 0.369 at 100K / 1M / 10M. 100K and 10M were never trained on.
-
-End-to-end BEAM scores (gpt-6.1-sol low answer and judge) rose from
-0.816 / 0.778 / 0.667 to 0.843 / 0.799 / 0.699 (+0.027 \[+0.006,
-+0.049\], +0.021 \[+0.005, +0.036\], +0.033 \[+0.003, +0.063\]). Query
-p95 stayed within ×1.00 to ×1.14 of the engine without the rerank, from
-10k to 443k memories. The codes added 11% to Eval 1 store size.
-
-## Standing Memories
+## Modality-Agnostic Standing Memories
 
 Some statements must shape answers long after they leave query
 similarity: “Always include version numbers when I ask about libraries”,
-“From now on, answer in French”. The engine keeps them in a small set
-ranked on its own.
+“From now on, answer in French”, or the spoken-audio equivalent. The
+engine keeps them in a small set ranked on its own (`standing_signals`,
+capacity 256).
 
--   **Membership.** Membership belongs to the stored signal, not its
-    memory (`standing_signals`, migration 53, replacing the memory-level
-    set of migration 51). Under Natural retention a directive is one
-    turn of a grouped memory several kilobytes long, which a
-    memory-level check never admits.
--   **Detector.** A pattern check over the signal’s text, at most 480
-    bytes: a clause opening with *always*, *never*, *from now on*,
-    *going forward*, *whenever I*, *I prefer* and similar, optionally
-    after *please*. This is today’s only detector.
--   **Capacity.** The set keeps the newest 256 members.
--   **Query.** Every query ranks the members written before
-    *τ*<sub>*x*</sub> by RRF (*k* = 60) of two lists. One is the cosine
-    of *e*<sub>*q*</sub> to the member’s own stored vector. The other is
-    BM25 (*k*<sub>1</sub> = 1.2, *b* = 0.75) over the member’s 6-byte
-    word stems, with document frequencies from the set itself.
-    Store-wide frequencies would discount the topic words that tell
-    directives apart.
--   **Block.** The best 5, within 2 KiB, form a standing block
-    (`Context::standing_memory`) ahead of the retrieved memories. Each
-    entry holds only the directive signals of one memory.
+In `v3.0.0`, standing-directive detection and ranking are **100%
+embedding-space and modality-agnostic**
+(`src/operations/gemma2_standing_prototypes.cpp`,
+`src/operations/standing_memory_internal.hpp`), replacing the English
+regex and stem-BM25 ranker of `v2.0.0`:
 
-The block takes no retrieved slot. A consumer that cuts the retrieved
-list at *k* keeps the same *k* retrieved memories. When standing items
-took ranked slots instead, LongMemEval-M gold recall at *k* = 11 fell by
-0.087.
-
-On BEAM, PR #28 reports the share of instruction-following gold turns
-(the instruction and its acknowledgement) for the standing block
-(b5447e25) against the engine without it. The share rose from 0.44 /
-0.26 / 0.00 to 0.86 / 0.81 / 0.44 at 100K / 1M / 10M.
-<a href="#sec-implementation" class="quarto-xref">Section 16</a>
-reports, for the same channel, an overall gold-turn share gain of 0.070
-/ 0.075 / 0.053, no other category losing more than 0.01, and query p95
-within 0.98 / 0.96 / 1.14 of the engine without it.
+-   **Prototype score.** Two calibrated 768-d ridge prototypes
+    (*p*<sub>pos</sub>, *p*<sub>neg</sub>) are sliced to the active MRL
+    dimension *d* and L2-normalized. A signal embedding
+    *v*<sub>*s*</sub> scores
+    *δ*<sub>dir</sub>(*v*<sub>*s*</sub>) = cos (*v*<sub>*s*</sub>, *p*<sub>pos</sub>) − cos (*v*<sub>*s*</sub>, *p*<sub>neg</sub>)
+    and enters `standing_signals` when
+    *δ*<sub>dir</sub>(*v*<sub>*s*</sub>) exceeds the
+    dimension-calibrated threshold. Across validation corpora this
+    yields a **1.00% false-positive rate** on real conversational chat
+    and a **`+0.353` margin on spoken audio directives** with zero
+    lexical tokenization or language-specific rules.
+-   **Query ranking.** Every query ranks members written before
+    *τ*<sub>*x*</sub> purely in EmbeddingGemma-2’s unified space against
+    the query embedding.
+-   **Block.** The best 5 members, within 2 KiB, form
+    `Context::standing_memory` ahead of `retrieved_memory`, taking zero
+    retrieved anchor slots.
 
 ## Ranking Invariants
 
--   `source_id` and modality are never ranking inputs. Modality selects
-    only which tower map and which cross-modal populations apply.
+-   `source_id` and modality are **never** ranking inputs, routing
+    selectors, or branching conditions in retrieval.
 -   Only the open write unit, and with `as_of` everything that starts
     after *T*<sub>*q*</sub>, is excluded. `as_of` does not filter
     working memory, or the content of a retrieved memory that spans
-    *T*<sub>*q*</sub> (PR #31).
--   Every auxiliary channel adds candidates and rank mass and removes
-    none.
+    *T*<sub>*q*</sub>.
 -   Every stage ends in a deterministic tie order (score, then memory
     id).
+
+## Historical `v2.0.0` Hybrid & Reranker Channels (Removed in `v3.0.0`)
+
+Cortext `v2.0.0` (engine v5, built on 256-dim AIST-87M) used three
+auxiliary retrieval mechanisms that were deleted in the `v3.0.0` hard
+cutover (commit `e06b4cf4`, `-14,588` lines):
+
+1.  **FTS5 BM25 keyword channel (`memory_text_fts`,
+    `cortext_bm25_topk`).** Indexed porter-stemmed `unicode61` tokens
+    for text memories only and fused by RRF. On 256-dim AIST it rescued
+    rare names and numbers (+0.19 packet recall on Eval 1), but it was
+    text-only and English-stemmed. With 512-dim EmbeddingGemma-2 + ZCA
+    whitening, pure vector retrieval outperforms v2 AIST+FTS5+LI by
+    **+9.20 pp** `ev_8k` and **+10.82 pp** `ev_rr` on LoCoMo without any
+    lexical index
+    (<a href="#sec-v3-benchmarks" class="quarto-xref">Section 15.2</a>).
+2.  **Per-modality cross-modal z-score index
+    (`cross_modal_index_internal`).** Maintained separate per-modality
+    matrices and z-scored cross-modal cosines to compensate for AIST’s
+    severe modality gap. EmbeddingGemma-2’s shared MRL space plus
+    store-wide Rank-1 + ZCA outperforms v2’s cross-modal channel by
+    **+18.49 pp** (`t2i hit@8k`) on LoCoMo-Img, **+30.59 pp**
+    (`audio_ev hit@8k`) on LoCoMo-Aud, and **+10.00 pp** (`t2i hit`) on
+    MemLens-MM with zero per-modality indexes.
+3.  **Learned late-interaction MaxSim reranker (`AIST-87M-LI.gguf`,
+    0.10M params, `memory_signal_li_codes`).** Distilled from
+    `ms-marco-MiniLM-L6-v2` over AIST text/image positions (no audio
+    tower map) and trained on pools overlapping LongMemEval, MemLens,
+    DolphinBench, and BEAM 1M. Removing it eliminates benchmark-overlap
+    caveats, removes ~1 KB/member code storage, and makes `v3.0.0` 100%
+    zero-shot across all modalities while still beating `v2.0.0` on
+    every shared zero-shot benchmark
+    (<a href="#sec-v3-benchmarks" class="quarto-xref">Section 15.2</a>).
 
 # Hydration and Evidence Fitting
 
@@ -1702,23 +1726,33 @@ few older memories whose embeddings fall in a knob-derived similarity
 band, and the edge weight grows with similarity
 (<a href="#sec-advanced" class="quarto-xref">Section 10</a>). These
 edges are topical, not only corrections. Retrieval does not demote
-either endpoint. Hydration uses the edges in both directions:
+either endpoint. Hydration uses the edges in both directions through
+generalized multimodal `AttachedContent` loading (`src/cortext.cpp`), so
+superseded predecessors and superseding successors preserve text, image,
+and audio payloads uniformly rather than filtering to text-only blobs:
 
 -   **Predecessors.** For each of the top 11 anchors, the at most 2
     older memories it supersedes (strongest edges first) are attached
-    *before* the anchor’s own content. Each is clipped to 512 bytes,
-    under 4 KiB per packet. People do not lose the earlier version of a
-    fact when they learn the newer one. Recalling the update brings back
-    the episode it updated, and in these conversations the “obsolete”
-    turn is often exactly what the question asks about.
+    *before* the anchor’s own content. Each text payload is clipped to
+    512 bytes (media payloads pass through intact under the 480-byte
+    media budget charge), under 4 KiB per packet. People do not lose the
+    earlier version of a fact when they learn the newer one. Recalling
+    the update brings back the episode it updated, and in these
+    conversations the “obsolete” turn is often exactly what the question
+    asks about.
 -   **Successors.** For each of the top 11 anchors, the newest memory
-    that supersedes it is attached *after* its content. It is clipped to
-    512 bytes, under 4 KiB per packet, with one indexed lookup on the
-    edge target for all anchors. A question phrased like a fact’s first
-    statement retrieves that older version, while the latest restatement
-    ranks below it.
+    that supersedes it is attached *after* its content. Text is clipped
+    to 512 bytes (and multimodal payloads preserved via
+    `AttachedContent`), under 4 KiB per packet, with one indexed lookup
+    on the edge target for all anchors. A question phrased like a fact’s
+    first statement retrieves that older version, while the latest
+    restatement ranks below it.
 
 With both attachments, each anchor’s evidence reads oldest to newest.
+All hydration database reads are batched in `HydrateContext`, and raw
+payloads are served through a 64 MiB bounded BLAKE3 `BlobLruCache` so
+repeated queries and overlapping neighbour attachments avoid redundant
+object-store reads.
 
 **Effect.** Switching off supersession edges and predecessor hydration
 together changed 47/48 LongMemEval-S and 249/250 Eval 1 packets and cost
@@ -1800,7 +1834,7 @@ gold-turn share of its context matched the old 3 KiB cap (−0.002 /
 0.806 / 0.715 against 0.844 / 0.811 / 0.695. Unset, the whole memories
 overflow that reader, and gold share falls by 0.144 / 0.115 / 0.093
 (<a href="#sec-implementation" class="quarto-xref">Section 16</a>).
-Every v5 benchmark in
+Every `v3.0.0` (and historical `v2.0.0`/v5) benchmark in
 <a href="#sec-experimental" class="quarto-xref">Section 15</a> runs at
 the 34,800-byte budget.
 
@@ -1834,7 +1868,7 @@ Nothing in this section is a write gate: every closed unit is stored
 (<a href="#sec-thresholding" class="quarto-xref">Section 5</a>). Nothing
 here enters query ranking either. Retrieval
 (<a href="#sec-retrieval" class="quarto-xref">Section 6</a>) carries the
-v5 recall results.
+`v3.0.0` recall results.
 
 Each algorithm consists of a prior computation (executed at
 initialization) and a dynamic update (executed per signal).
@@ -1906,9 +1940,16 @@ variables:
 
 When emotion category centroids are available, the system projects input
 embeddings onto a discrete emotion space C = {anger, fear, joy, love,
-sadness, surprise}. Categories inspired by Russell (1980) circumplex
-model are projected onto the valence-arousal plane with the following
-coordinates:
+sadness, surprise}. In `v3.0.0`, these centroids live in
+`src/data/gemma2_centroid_vectors.cpp` as unified 768-d EmbeddingGemma-2
+vectors sliced to the active MRL dimension (`128/256/512/768`) and
+L2-normalized — replacing the split 256-d text/audio AIST centroids of
+`v2.0.0`. The unified centroids achieve **100% held-out text
+classification accuracy** across all MRL dimensions (`128` through
+`768`) and transfer zero-shot to spoken audio (valence **0.987** for joy
+vs **0.006** for anger). Categories inspired by Russell (1980)
+circumplex model are projected onto the valence-arousal plane with the
+following coordinates:
 
     v_map = {anger: −0.9, fear: −0.8, sadness: −0.9,
              joy: +0.9, love: +0.8, surprise: 0.0}
@@ -2729,15 +2770,17 @@ latency and commitment, not by modality.
 2.  **Long-term memory (LTM)** is the durable store. Each closed unit is
     a `LONG_TERM` row in `memories`, with its pooled representative
     embedding. Its signals are `signals` rows with object-store
-    payloads, addressed by BLAKE3 content id. Four per-payload or
-    per-memory indexes serve retrieval
+    payloads, addressed by BLAKE3 content id. Two per-signal vector
+    tables serve `v3.0.0` retrieval
     (<a href="#sec-retrieval" class="quarto-xref">Section 6</a>):
-    -   `memory_signal_vectors`: one shared-space vector per payload;
-    -   `memory_signal_li_codes`: late-interaction codes per payload;
-    -   `memory_text_fts`: FTS5 keyword index over long-term text;
-    -   `standing_signals`: the standing set.
+    -   `memory_signal_vectors`: one shared-space EmbeddingGemma-2
+        vector per stored member signal;
+    -   `standing_signals`: the modality-agnostic embedding-space
+        standing set.
 
     The only edges are directed `supersedes` edges in `associations`.
+    (The `v2.0.0` `memory_text_fts` and `memory_signal_li_codes` tables
+    were removed in `v3.0.0`.)
 
 There is no processor-local short-term shadow graph and no fact
 assertion store. Clustering consolidation no longer writes `ASSOCIATION`
@@ -2749,15 +2792,15 @@ traverses them.
 The control flow is:
 
 ``` text
-signal embedding
+signal embedding (EmbeddingGemma-2, 512d MRL)
   -> accumulator update and boundary segmentation
-  -> on a boundary: LTM unit write (+ indexes, + supersedes edges)
+  -> on a boundary: LTM unit write (+ member vectors, + standing check, + supersedes edges, + mu_hat update)
   -> WM admission of the closed unit
 query embedding
-  -> hybrid retrieval over LTM (@sec-retrieval)
-  -> hydration and evidence fitting (@sec-hydration)
+  -> Rank-1 + ZCA retrieval over LTM (adjoint Stage-1 ANN -> batched GEMM Stage-2, @sec-retrieval)
+  -> batched multimodal hydration and evidence fitting (@sec-hydration)
 Consolidate()
-  -> seal and recenter the sparse retrieval route (@sec-optimization)
+  -> seal and recenter the sparse retrieval route + refresh ZCA whitening operator (@sec-optimization)
 ```
 
 Every step is embedding-only or metadata-only and modality-agnostic, and
@@ -3259,12 +3302,15 @@ retention-aware write gate.
 # Consolidation as Route Maintenance
 
 `Consolidate()` is now a maintenance call. It seals and recenters the
-sparse retrieval route on a maintenance-only transaction path beside the
-normal signal pipeline. Clustering consolidation is gone: shallow replay
-into `ASSOCIATION` centroids and the typed-edge graph build were removed
-in the 2026-10 engine ablation (see “Clustering Consolidation (Removed)”
-below). Earlier hard cuts had already removed the generative
-consolidation stack.
+sparse retrieval route and refreshes the closed-form Regularized ZCA
+Whitening operator
+(<a href="#sec-zca" class="quarto-xref">Section 6.3</a>) on a
+maintenance-only transaction path beside the normal signal pipeline.
+Clustering consolidation is gone: shallow replay into `ASSOCIATION`
+centroids and the typed-edge graph build were removed in the 2026-10
+engine ablation (see “Clustering Consolidation (Removed)” below).
+Earlier hard cuts had already removed the generative consolidation
+stack.
 
 ## Complementary Learning Systems Split
 
@@ -3277,8 +3323,9 @@ matters for the product:
 -   **Bounded live state:** working memory supports immediate continuity
     without scanning the whole store.
 -   **Slow maintenance:** explicit `Consolidate()` calls, made during
-    observed throughput troughs, seal the incremental sparse-route epoch
-    and recenter its activation entry.
+    observed throughput troughs, seal the incremental sparse-route
+    epoch, recenter its activation entry, and refresh the ZCA whitening
+    operator over resident vectors.
 
 The engine no longer keeps a slow durable graph tier. Its clustering
 produced no measurable quality gain (see below).
@@ -3474,8 +3521,9 @@ metrics.
 ## Latency Discipline
 
 Maintenance work is the sparse-route seal (bounded by the dirty epoch
-delta) and one recenter. It does not scale with the number of stored
-memories, source text length or multimodal payload size.
+delta), one recenter, and an *O*(1) ZCA whitening refresh over at most
+8,192 stride-sampled resident vectors. It does not scale with the number
+of stored memories, source text length or multimodal payload size.
 
 # Reinforcement, Decay and Feedback (Removed)
 
@@ -3613,7 +3661,7 @@ engine ablation study (2026-10) removed the operation and its columns.
 With it switched off as part of the minor-feedback group, packets stayed
 byte-identical: Eval 1 0/250, LongMemEval-S 0/48, BEAM-10M 0/40.
 
-# Negative Results: Bio-Inspired Lifecycle Mechanisms Under Long-Horizon Ablation
+# Negative Results: Lifecycle Mechanisms and Retrieval Geometry Alternatives
 
 Earlier versions of this paper presented these memory-lifecycle
 mechanisms as the architecture’s core:
@@ -4047,42 +4095,467 @@ The composite score itself is live too
 (<a href="#sec-structural-metrics" class="quarto-xref">Section 9</a>).
 It is not a write gate.
 
+## Modality-Agnostic Retrieval Geometry Alternatives (December 2026)
+
+During the `v3.0.0` cutover to unified EmbeddingGemma-2 vectors, we
+tested three prominent embedding-space and fast-weight retrieval
+alternatives against store-wide Rank-1 anisotropy projection and
+closed-form Regularized ZCA Whitening
+(<a href="#sec-retrieval" class="quarto-xref">Section 6</a>). None
+survived controlled head-to-head ablation.
+
+<table>
+<colgroup>
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+</colgroup>
+<thead>
+<tr>
+<th>Candidate mechanism</th>
+<th>Hypothesis</th>
+<th>Measured outcome</th>
+<th>Disposition</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Per-modality mean-centering (Liang et al. modality gap removal)</td>
+<td>Subtracting per-modality means closes the cross-modal gap</td>
+<td>Monotonically degraded cross-modal <code>t2i</code> MRR
+(<code>-1.56 pp</code> to <code>-11.02 pp</code>) across every tested
+<span class="math inline"><em>α</em> &gt; 0</span>, whereas unified
+store-wide Rank-1 + ZCA improved both unimodal and cross-modal
+retrieval</td>
+<td>Rejected; unified store-wide Rank-1 + ZCA retained</td>
+</tr>
+<tr>
+<td>Online associative fast weights (<code>W_delta</code>,
+<code>M_titans</code>, <code>H_ortho</code>)</td>
+<td>Online outer-product fast-weight memory improves multi-hop
+recall</td>
+<td>Zero net gain even on LoCoMo Multi-Hop (<code>-0.2 pp</code> to
+<code>-8.8 pp</code>), while doubling ANN lookup latency
+(<code>1.01 -&gt; 2.17 ms</code> at 500k vectors)</td>
+<td>Rejected</td>
+</tr>
+<tr>
+<td>From-scratch Top-K Sparse Autoencoder (<code>SAE_recon</code>,
+<code>SAE_jepa</code>, Neural-IDF)</td>
+<td>Learned sparse dictionary decorrelates concepts better than linear
+whitening</td>
+<td>Beat Rank-1 alone (<code>+2.1 pp</code>), but lost head-to-head to
+closed-form Regularized ZCA on every major benchmark
+(<code>+1.98 pp</code> vs <code>+3.31 pp</code> LoCoMo RR); stacking SAE
+on top of ZCA yielded <code>+0.06 pp</code> (noise)</td>
+<td>Rejected; closed-form ZCA retained</td>
+</tr>
+</tbody>
+</table>
+
+The common lesson mirrors the October lifecycle ablation: closed-form
+second-order geometry (*P* = *I* − *β**μ̂**μ̂*<sup>⊤</sup> followed by
+*W* = (*C* + *ε*<sub>eff</sub>*I*)<sup>−1/2</sup> queried via its exact
+adjoint) outperformed both modality-split heuristics and learned online
+or dictionary adapters at a fraction of the latency and complexity, with
+zero training data and zero index rebuilds.
+
 # Experimental Results
 
 This section records the evidence for the current engine, newest first.
-It opens with the October 2026 v5 benchmarks, then the 2026-10 engine
-ablation (summarized in
-<a href="#sec-negative" class="quarto-xref">Section 14</a>), then the
-earlier hard-cut, release and research-branch records. Older adapter-era
-and internal-decoder experiments are preserved in git history, not in
-the current manuscript, because those systems are no longer part of the
-runtime being evaluated. Results older than October 2026 were measured
-on engines that still contained mechanisms
-<a href="#sec-negative" class="quarto-xref">Section 14</a> later
-removed; each such subsection says so.
+It opens with the December 2026 **`v3.0.0` 100% zero-shot benchmarks and
+retrieval ablations**
+(<a href="#sec-v3-benchmarks" class="quarto-xref">Section 15.2</a>),
+followed by the historical October 2026 `v2.0.0` (engine v5, AIST-87M +
+trained late-interaction reranker) benchmarks
+(<a href="#sec-v5-benchmarks" class="quarto-xref">Section 15.3</a>), the
+2026-10 engine ablation (summarized in
+<a href="#sec-negative" class="quarto-xref">Section 14</a>), and earlier
+hard-cut, release, and research-branch records. Older adapter-era and
+internal-decoder experiments are preserved in git history, not in the
+current manuscript, because those systems are no longer part of the
+runtime being evaluated.
 
 ## Current Evaluation Scope
 
-The evaluated system is the v5 engine described in
-<a href="#sec-overview" class="quarto-xref">Section 3</a>. It contains:
+The evaluated system is the `v3.0.0` pure modality-agnostic engine
+described in <a href="#sec-overview" class="quarto-xref">Section 3</a>.
+It contains:
 
+-   unified **EmbeddingGemma-2 Q8_0** multimodal encoding
+    (`llama.cpp v1.1.0`, 512-dim MRL default, dynamic `n_ctx`
+    512-\>8192, `image_max_tokens=70`, lazy `mmproj`, asymmetric
+    text-only prefixes);
 -   online boundary segmentation, storage of every closed unit, working
-    memory and `supersedes` edges;
--   multi-granularity hybrid retrieval with late-interaction reranking
+    memory, unified 768d-\>MRL affect centroids, embedding-space
+    standing directives, and `supersedes` edges;
+-   store-wide Rank-1 anisotropy projection (*β* = 0.70) and closed-form
+    Regularized ZCA Whitening
+    (*W* = (*C* + *ε*<sub>eff</sub>*I*)<sup>−1/2</sup>) with exact
+    adjoint Stage-1 ANN queries and batched GEMM Stage-2 rescoring, plus
+    optional reference-time seeds
     (<a href="#sec-retrieval" class="quarto-xref">Section 6</a>);
--   hydration and evidence fitting
+-   batched multimodal hydration (`HydrateContext`, `AttachedContent`,
+    64 MiB BLAKE3 `BlobLruCache`) and evidence fitting
     (<a href="#sec-hydration" class="quarto-xref">Section 7</a>);
--   explicit maintenance (sparse-route seal and recenter); and
--   C and C++ entry points in this repository, with Python, Go, Dart,
-    JavaScript and WebAssembly packages in sibling repositories,
-    exposing only the retained processing, retrieval, consolidation,
-    reset and embedding APIs.
+-   explicit maintenance (sparse-route seal/recenter and ZCA refresh);
+    and
+-   C and C++ entry points in this repository (unchanged from `v2.0.0`),
+    with Python, Go, Dart, JavaScript, and WebAssembly packages in
+    sibling repositories.
 
-## v5 End-to-End Benchmarks
+No trained reranker, FTS5 lexical sidecar, per-modality cross-modal
+index, or write/read-time LLM call exists anywhere in `v3.0.0`. Every
+`v3.0.0` result below is **100% zero-shot**.
 
-These results are copied from the README Benchmarks section and the v5
-pull request (PR #28). They were measured in October 2026 on the v5
-engine, macOS arm64.
+## v3.0.0 Zero-Shot Benchmarks and Ablations
+
+Measured December 2026 on macOS arm64 (`feat/gemma2-modality-agnostic`).
+
+### End-to-End QA Protocol
+
+Each benchmark’s conversations were replayed into the engine as they
+happened: live ingest, `Natural` retention, and `Consolidate()` when
+recommended. Each question was asked against the final store, and the
+retrieved packet (capped at a 34,800-byte evidence budget, ~8k tokens)
+was sent to `gpt-6.1-sol` at low reasoning effort for both answering and
+judging using each benchmark’s published QA prompts. Cortext made **zero
+LLM calls** on write or read and used **no trained reranker** (100%
+zero-shot). Judge batch validation achieved **100% agreement** (`20/20`)
+on both LoCoMo and BEAM 100K AMB.
+
+### LoCoMo: Exact Same-Pipeline Comparison (1,540 Questions)
+
+All four systems ran on the exact same LoCoMo conversations (1,540
+questions, categories 1–4), answer model (`gpt-6.1-sol` low), judge, and
+34,800-byte evidence budget. Mem0 OSS and Graphiti used the same local
+EmbeddingGemma-2 Q8_0 embedder and `gpt-6.1-sol` low for write-time
+extraction.
+
+<table>
+<colgroup>
+<col style="width: 9%" />
+<col style="width: 12%" />
+<col style="width: 12%" />
+<col style="width: 12%" />
+<col style="width: 12%" />
+<col style="width: 12%" />
+<col style="width: 12%" />
+<col style="width: 12%" />
+</colgroup>
+<thead>
+<tr>
+<th>System</th>
+<th style="text-align: right;">Overall</th>
+<th style="text-align: right;">Multi-hop (n=282)</th>
+<th style="text-align: right;">Temporal (n=321)</th>
+<th style="text-align: right;">Single-hop (n=841)</th>
+<th style="text-align: right;">Open-domain (n=96)</th>
+<th style="text-align: right;">Recall p50 / p95</th>
+<th style="text-align: right;">Write-time LLM calls</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Cortext v3.0.0</strong> (EmbeddingGemma-2 + ZCA)</td>
+<td style="text-align: right;"><strong>90.2%</strong> (1,389/1,540)</td>
+<td style="text-align: right;"><strong>92.6%</strong> (261/282)</td>
+<td style="text-align: right;">87.5% (281/321)</td>
+<td style="text-align: right;"><strong>93.3%</strong> (785/841)</td>
+<td style="text-align: right;"><strong>64.6%</strong> (62/96)</td>
+<td style="text-align: right;">19.5 / 25.0 ms</td>
+<td style="text-align: right;"><strong>0</strong></td>
+</tr>
+<tr>
+<td>Mem0 OSS 2.2.1</td>
+<td style="text-align: right;">89.0%</td>
+<td style="text-align: right;">91.8%</td>
+<td style="text-align: right;"><strong>89.1%</strong></td>
+<td style="text-align: right;">91.0%</td>
+<td style="text-align: right;">62.5%</td>
+<td style="text-align: right;">167 / 250 ms</td>
+<td style="text-align: right;">544 calls (5.7M tokens)</td>
+</tr>
+<tr>
+<td>Cortext v2.0.0 (AIST+LI, historical)</td>
+<td style="text-align: right;">86.2%</td>
+<td style="text-align: right;">83.3%</td>
+<td style="text-align: right;">85.1%</td>
+<td style="text-align: right;">90.0%</td>
+<td style="text-align: right;"><strong>64.6%</strong></td>
+<td style="text-align: right;"><strong>9.7 / 13.7 ms</strong></td>
+<td style="text-align: right;"><strong>0</strong></td>
+</tr>
+<tr>
+<td>Graphiti 0.31.1</td>
+<td style="text-align: right;">81.0%</td>
+<td style="text-align: right;">89.0%</td>
+<td style="text-align: right;">78.8%</td>
+<td style="text-align: right;">81.3%</td>
+<td style="text-align: right;">61.5%</td>
+<td style="text-align: right;">143 / 157 ms</td>
+<td style="text-align: right;">4,151 calls (14.4M tokens)</td>
+</tr>
+</tbody>
+</table>
+
+`v3.0.0` advances Cortext by **+4.0 pp** over `v2.0.0` (including **+9.3
+pp** on Multi-hop) and outperforms Mem0 OSS 2.2.1 by **+1.2 pp** overall
+— leading on Multi-hop, Single-hop, and Open-domain — with zero
+write-time LLM calls and ~8.5x lower median recall latency.
+
+### BEAM 100K AMB (400 Questions, 1,051 Nuggets, Zero-Shot)
+
+On BEAM 100K under the AMB rubric, Cortext `v3.0.0` scores **75.4%**
+overall (macro **75.41%**, recall p50 / p95 **23.8 / 77.9 ms**, mean
+27.1 ms), exceeding published Hindsight (**73.4%**), historical Cortext
+`v2.0.0` (**72.2%**), and Honcho (**63.0%**). Per-category scores
+(`n = 40` each):
+
+<table>
+<colgroup>
+<col style="width: 21%" />
+<col style="width: 28%" />
+<col style="width: 21%" />
+<col style="width: 28%" />
+</colgroup>
+<thead>
+<tr>
+<th>Category</th>
+<th style="text-align: right;">v3.0.0 Score</th>
+<th>Category</th>
+<th style="text-align: right;">v3.0.0 Score</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>preference_following</code></td>
+<td style="text-align: right;"><strong>95.0%</strong></td>
+<td><code>multi_session_reasoning</code></td>
+<td style="text-align: right;">70.9%</td>
+</tr>
+<tr>
+<td><code>information_extraction</code></td>
+<td style="text-align: right;"><strong>90.4%</strong></td>
+<td><code>event_ordering</code></td>
+<td style="text-align: right;">69.4%</td>
+</tr>
+<tr>
+<td><code>instruction_following</code></td>
+<td style="text-align: right;"><strong>90.0%</strong></td>
+<td><code>summarization</code></td>
+<td style="text-align: right;">64.5%</td>
+</tr>
+<tr>
+<td><code>temporal_reasoning</code></td>
+<td style="text-align: right;"><strong>75.0%</strong></td>
+<td><code>contradiction_resolution</code></td>
+<td style="text-align: right;">64.4%</td>
+</tr>
+<tr>
+<td><code>knowledge_update</code></td>
+<td style="text-align: right;"><strong>74.4%</strong></td>
+<td><code>abstention</code></td>
+<td style="text-align: right;">60.0%</td>
+</tr>
+</tbody>
+</table>
+
+### MemLens-MM Single-Shot Multimodal QA (108 Questions, 648 Real Images)
+
+On the 108-question MemLens-MM real-image evaluation set (strict
+single-shot QA with 648 retrieved images attached directly to
+`gpt-6.1-sol` low, 1–9 images per question, mean 6.0; no agent loop, no
+captioning pipeline, 100% zero-shot):
+
+-   **Overall accuracy (`n = 108`):** **56.5%** (`61/108`; recall p50 /
+    p95 **83.4 / 90.3 ms**), vs published Mem0 **43.2%** (text
+    captions), MemOS **36.5%**, and MemAgent-7B **32.8%**.
+-   **Gold image attached (`n = 90` image-evidence questions):** **71/90
+    (78.9%)**; accuracy when gold image attached **56.3%** vs **42.1%**
+    when missed.
+-   **Answer refusal (`n = 10`):** **10/10 (100.0%)**; answerable subset
+    (`n = 98`): **52.0%** (`51/98`); image-evidence subset (`n = 90`):
+    **53.3%** (`48/90`); text control (`n = 8`): **37.5%** (`3/8`).
+-   **By question type:** `answer_refusal` **100.0%** (10/10),
+    `temporal_reasoning` **58.3%** (14/24), `multi_session_reasoning`
+    **57.1%** (16/28), `knowledge_update` **50.0%** (9/18),
+    `information_extraction` **42.9%** (12/28).
+
+*Protocol distinction:* The historical `v2.0.0` MemLens figure of 72.3%
+below was evaluated on the 195-question multi-turn agentic MemLens
+subset with a late-interaction reranker whose training data overlapped
+MemLens (unseen 56 q: 78.6%). `v3.0.0`’s 56.5% is strict single-shot
+zero-shot QA over the 108 real-image questions and is reported
+separately rather than conflated.
+
+### Zero-Shot Retrieval Ablation (`v3.0.0 ZCA` vs `Rank-1` vs `Raw 512d` vs `v2.0.0 AIST+LI`)
+
+Controlled C++ packet-retrieval ablation across text, image, and
+spoken-audio corpora
+(`--slots 1 --threads 2 --top-k 100 --retention natural --evidence-budget-bytes 34800`,
+100% zero-shot):
+
+<table>
+<colgroup>
+<col style="width: 11%" />
+<col style="width: 11%" />
+<col style="width: 15%" />
+<col style="width: 15%" />
+<col style="width: 15%" />
+<col style="width: 15%" />
+<col style="width: 15%" />
+</colgroup>
+<thead>
+<tr>
+<th>Benchmark / Slice</th>
+<th>Metric</th>
+<th style="text-align: right;"><code>v2.0.0</code>
+(<code>AIST_LI</code>)</th>
+<th style="text-align: right;"><code>v3.0.0</code> Raw
+(<code>OPT_D512</code>)</th>
+<th style="text-align: right;"><code>v3.0.0</code> Rank-1
+(<code>RANK1_B70</code>)</th>
+<th style="text-align: right;"><strong><code>v3.0.0</code>
+ZCA</strong></th>
+<th style="text-align: right;"><code>ZCA</code> vs
+<code>v2.0.0</code></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>LoCoMo (<code>n=1,533</code>)</td>
+<td><code>ev_8k</code></td>
+<td style="text-align: right;">72.80%</td>
+<td style="text-align: right;">77.69%</td>
+<td style="text-align: right;">79.78%</td>
+<td style="text-align: right;"><strong>82.00%</strong></td>
+<td style="text-align: right;"><strong>+9.20 pp</strong> (<span
+class="math inline"><em>p</em> = 2.5 × 10<sup>−14</sup></span>)</td>
+</tr>
+<tr>
+<td>LoCoMo (<code>n=1,533</code>)</td>
+<td><code>ev_rr</code></td>
+<td style="text-align: right;">59.80%</td>
+<td style="text-align: right;">65.90%</td>
+<td style="text-align: right;">68.15%</td>
+<td style="text-align: right;"><strong>70.62%</strong></td>
+<td style="text-align: right;"><strong>+10.82 pp</strong></td>
+</tr>
+<tr>
+<td>LoCoMo (<code>n=1,533</code>)</td>
+<td><code>ev_any</code></td>
+<td style="text-align: right;">89.17%</td>
+<td style="text-align: right;">88.45%</td>
+<td style="text-align: right;">89.76%</td>
+<td style="text-align: right;"><strong>91.00%</strong></td>
+<td style="text-align: right;"><strong>+1.83 pp</strong></td>
+</tr>
+<tr>
+<td>LoCoMo-Img (<code>t2i</code>, <code>n=795</code>)</td>
+<td><code>hit@8k</code></td>
+<td style="text-align: right;">40.38%</td>
+<td style="text-align: right;">56.60%</td>
+<td style="text-align: right;">58.49%</td>
+<td style="text-align: right;"><strong>58.87%</strong></td>
+<td style="text-align: right;"><strong>+18.49 pp</strong> (<span
+class="math inline"><em>p</em> = 6.3 × 10<sup>−34</sup></span>)</td>
+</tr>
+<tr>
+<td>LoCoMo-Img (<code>t2i</code>, <code>n=795</code>)</td>
+<td><code>rr</code></td>
+<td style="text-align: right;">28.13%</td>
+<td style="text-align: right;">46.85%</td>
+<td style="text-align: right;">49.52%</td>
+<td style="text-align: right;"><strong>50.23%</strong></td>
+<td style="text-align: right;"><strong>+22.10 pp</strong></td>
+</tr>
+<tr>
+<td>LoCoMo-Img (<code>qa</code>, <code>n=1,532</code>)</td>
+<td><code>hit@8k</code></td>
+<td style="text-align: right;">78.46%</td>
+<td style="text-align: right;">80.16%</td>
+<td style="text-align: right;">82.57%</td>
+<td style="text-align: right;"><strong>84.86%</strong></td>
+<td style="text-align: right;"><strong>+6.40 pp</strong> (<span
+class="math inline"><em>p</em> = 2.0 × 10<sup>−8</sup></span>)</td>
+</tr>
+<tr>
+<td>LoCoMo-Img (<code>qa</code>, <code>n=1,532</code>)</td>
+<td><code>rr</code></td>
+<td style="text-align: right;">61.63%</td>
+<td style="text-align: right;">66.39%</td>
+<td style="text-align: right;">68.11%</td>
+<td style="text-align: right;"><strong>71.63%</strong></td>
+<td style="text-align: right;"><strong>+10.00 pp</strong></td>
+</tr>
+<tr>
+<td>LoCoMo-Aud (<code>audio_ev</code>, <code>n=170</code>)</td>
+<td><code>hit@8k</code></td>
+<td style="text-align: right;">57.65%</td>
+<td style="text-align: right;">88.82%</td>
+<td style="text-align: right;">87.06%</td>
+<td style="text-align: right;"><strong>88.24%</strong></td>
+<td style="text-align: right;"><strong>+30.59 pp</strong> (<span
+class="math inline"><em>p</em> = 9.0 × 10<sup>−12</sup></span>)</td>
+</tr>
+<tr>
+<td>LoCoMo-Aud (<code>audio_ev</code>, <code>n=170</code>)</td>
+<td><code>rr</code></td>
+<td style="text-align: right;">39.28%</td>
+<td style="text-align: right;">59.94%</td>
+<td style="text-align: right;">58.10%</td>
+<td style="text-align: right;"><strong>60.91%</strong></td>
+<td style="text-align: right;"><strong>+21.64 pp</strong></td>
+</tr>
+<tr>
+<td>LoCoMo-Aud (<code>mixed_ev</code>, <code>n=15</code>)</td>
+<td><code>hit@8k</code></td>
+<td style="text-align: right;">60.00%</td>
+<td style="text-align: right;">80.00%</td>
+<td style="text-align: right;">80.00%</td>
+<td style="text-align: right;"><strong>93.33%</strong></td>
+<td style="text-align: right;"><strong>+33.33 pp</strong></td>
+</tr>
+<tr>
+<td>MemLens-MM (<code>t2i</code>, <code>n=90</code>)</td>
+<td><code>hit</code></td>
+<td style="text-align: right;">64.44%</td>
+<td style="text-align: right;">63.33%</td>
+<td style="text-align: right;">65.56%</td>
+<td style="text-align: right;"><strong>74.44%</strong></td>
+<td style="text-align: right;"><strong>+10.00 pp</strong> (<span
+class="math inline"><em>p</em> = 0.035</span>)</td>
+</tr>
+<tr>
+<td>MemLens-MM (<code>t2i</code>, <code>n=90</code>)</td>
+<td><code>rr</code></td>
+<td style="text-align: right;">33.02%</td>
+<td style="text-align: right;">31.05%</td>
+<td style="text-align: right;">32.95%</td>
+<td style="text-align: right;"><strong>35.70%</strong></td>
+<td style="text-align: right;"><strong>+2.68 pp</strong></td>
+</tr>
+</tbody>
+</table>
+
+Every stage of the `v3.0.0` geometry stack contributes monotonically:
+EmbeddingGemma-2 512d MRL outperforms v2 AIST+FTS5+LI on text, image,
+and audio; store-wide Rank-1 projection (*β* = 0.70) adds `+2.09 pp`
+`ev_8k` / `+2.25 pp` `ev_rr` on LoCoMo and `+2.67 pp` `rr` on LoCoMo-Img
+`t2i`; and closed-form Regularized ZCA adds another `+2.22 pp` `ev_8k`
+(*p* = 0.0015) / `+2.47 pp` `ev_rr` on LoCoMo, `+2.28 pp` `hit@8k`
+(*p* = 0.00056) on LoCoMo-Img `qa`, `+2.81 pp` `rr` on LoCoMo-Aud
+`audio_ev`, and `+8.89 pp` `hit` (*p* = 0.0078) on MemLens-MM `t2i` —
+all with zero HNSW rebuilds and 1.0000 adjoint Stage-1 Top-64 recall.
+
+## Historical v2.0.0 (Engine v5, AIST+LI) End-to-End Benchmarks
+
+The tables below preserve the October 2026 `v2.0.0` (engine v5,
+AIST-87M + FTS5 + trained late-interaction reranker) measurements as
+historical baselines. They were measured on macOS arm64 prior to the
+`v3.0.0` cutover.
 
 **Protocol.** Each benchmark’s conversations were replayed into the
 engine as they happened: live ingest, Natural retention, and
@@ -6878,10 +7351,20 @@ signal the processor keeps every source with an open unit and at most
 256 closed sources, evicting the least recently active closed ones; an
 evicted source restarts from fresh state exactly as it would after an
 engine restart. Hosts that mint one `source_id` per turn or per call
-therefore hold constant per-source memory instead of ~4.5 KB per id. The
-AIST text encoder’s repeat-text cache is a 256 KiB byte-bounded LRU for
-the same reason: benchmark streams repeat fewer than 0.6% of their
-texts, so an unbounded map grew with every ingested turn.
+therefore hold constant per-source memory instead of ~4.5 KB per id. In
+`v3.0.0`, the unified **EmbeddingGemma-2 Q8_0** encoder
+(`include/cortext/models/embeddinggemma2_encoder.hpp`,
+`src/models/embeddinggemma2_encoder.cpp`) runs natively in-process
+through `llama.cpp v1.1.0` (`libllama` + `libmtmd` + `libggml`, with
+embedded Metal GPU on macOS), starts at `n_ctx = 512` and auto-expands
+in power-of-2 buckets up to `8192`, caps vision soft tokens at
+`image_max_tokens = 70` by default, and lazily loads
+`mmproj-embeddinggemma-2-Q8_0.gguf` on the first image or audio signal.
+Payload hydration uses batched `HydrateContext` SQL reads, generalized
+multimodal `AttachedContent` for supersession attachments, and a 64 MiB
+bounded BLAKE3 `BlobLruCache` (`src/cortext.cpp`). `sqlite-vec` `vec0`
+tables are configured with dynamic dimensions (default 512d MRL) and
+`chunk_size=128`.
 
 SQLite parameters are checked at bind time, including exact
 statement/argument counts, so `SQLITE_TOOBIG`, `SQLITE_RANGE`, and
@@ -7095,9 +7578,9 @@ retrieval or ingestion API. SQLite-backed routing is the normal internal
 path, with a private rollback switch retained for experiments. Natural
 and Durable update the same current-memory surface and Durable adds only
 its post-commit SQLite checkpoint barrier. Routing consumes only the
-256-dimensional post-encoding vector and memory identity, so modality
-and the opaque `source_id` never select graph structure, capacity, or
-rank behavior.
+*d*-dimensional post-encoding vector (*d* = 512 default in `v3.0.0`) and
+memory identity, so modality and the opaque `source_id` never select
+graph structure, capacity, or rank behavior.
 
 Every operational work limit is derived from the three public knobs.
 After clamping *F*, *S*, and *T* independently to \[0, 1\], the
@@ -7512,8 +7995,10 @@ Consolidation is explicit. The runtime does not schedule it
 automatically and does not expose mode variants. Callers invoke
 `Consolidate()` or inject a signal with `force_consolidation=true`; the
 signal dispatcher then runs no operations, and the processor seals and
-recenters the sparse retrieval route. Clustering consolidation was
-removed in the 2026-10 engine ablation
+recenters the sparse retrieval route and refreshes the closed-form
+Regularized ZCA Whitening operator
+(<a href="#sec-zca" class="quarto-xref">Section 6.3</a>). Clustering
+consolidation was removed in the 2026-10 engine ablation
 (<a href="#sec-consolidation" class="quarto-xref">Section 12</a>). The
 normal core, storage, retrieval, feedback, episode, object-store,
 working-memory, signal-counter, and rate-observation paths are not
@@ -7529,35 +8014,65 @@ class="quarto-xref">Section 10.12</a>).
 
 <a href="#sec-retrieval" class="quarto-xref">Section 6</a> and
 <a href="#sec-hydration" class="quarto-xref">Section 7</a> specify the
-v5 retrieval and hydration algorithms. This section records
-implementation detail and stage measurements behind them.
+current `v3.0.0` retrieval and hydration algorithms. In `v3.0.0`,
+ephemeral retrieval executes:
 
-Read-only (ephemeral) text queries add a lexical seed channel to the
-vector seeds. Each stored long-term text memory is indexed in a
-contentless SQLite FTS5 table (`memory_text_fts`, rowid = memory id,
-porter-stemmed `unicode61` tokens) inside the savepoint that writes the
-memory, so the index commits, rolls back, and is deleted with it; the
-text itself stays in the object store. A query ORs its non-stopword
-words (at most 16, each a quoted FTS5 string), dropping words whose
-index term occurs in more than max (64, 0.05*N*) of the *N* memories:
-such terms carry little BM25 weight, and their posting lists dominated
-query time on a 22.6k-turn store (FTS5 time per query fell from about 14
-ms to 2 ms). A connection-local scratch FTS5 table with the index’s
-tokenizer maps query words to index terms, and an `fts5vocab` table
-supplies their document frequencies. The query takes the 20 best
-`bm25()` hits that pass the same seed eligibility as vector seeds
-(long-term, vector-seed eligible, written before the exclusion time).
-Vector seed ranks and lexical ranks are fused by reciprocal rank,
-∑1/(60 + *r*), which orders the output; the semantic score of every
-candidate is unchanged. The channel targets turns that share a query’s
-rare words (names, numbers) but sit far down the vector ranking: on the
-250-case packet-sufficiency evaluation, gold-turn recall in the packet
-rose from 0.60 to 0.79 and judged sufficiency rose by 0.13 (train) and
-0.22 (test); on the 48 LongMemEval-M haystacks (about 4.9k turns each)
-packet recall rose from 0.41 to 0.67 and judged sufficiency from 0.53 to
-0.82, with query p95 and ingest time within 2% of the vector-only
-engine. Ingest-time retrieval stays vector-only; lexical seeds there
-cost per-turn time without improving recall.
+1.  **Incremental Rank-1 mean tracking** (`0.42 us` per stored vector, 2
+    KB RAM at *d* = 512) and **lazy closed-form ZCA operator
+    maintenance** (`src/operations/zca_whitening_internal.cpp`, ~1 MB
+    *W* matrix, stride-sampled up to 8,192 resident LTM + member vectors
+    with zero SQL reads).
+2.  **Exact adjoint Stage-1 candidate generation** over untouched raw
+    vectors in the resident surface/HNSW route and int8 member index,
+    followed by **one batched GEMM Stage-2 rescore** (`ScoreColumns`,
+    ~1.1 ms) over the bounded top-64 unit and top-64 member candidates.
+3.  **Optional reference-time seed channel**
+    (`src/operations/temporal_seed_internal.cpp`) fused by RRF
+    (*k* = 60, weight 0.5) when `RetrievalTime` is set.
+4.  **Modality-agnostic embedding-space standing directives**
+    (`src/operations/gemma2_standing_prototypes.cpp`, 768d-\>MRL ridge
+    prototypes, capacity 256, top-5 block within 2 KiB) ranked purely in
+    the unified embedding space.
+5.  **Batched multimodal hydration** (`HydrateContext`,
+    `AttachedContent`, 64 MiB BLAKE3 `BlobLruCache`) and evidence
+    fitting.
+
+The paragraphs immediately below preserve the historical `v2.0.0`
+(engine v5, AIST-87M) stage-by-stage implementation notes for the FTS5
+keyword channel, reference-time channel, late-interaction reranker,
+regex standing detector, member scoring, and evidence fitting. The FTS5
+channel, late-interaction reranker, and regex/BM25 standing detector
+were removed in `v3.0.0` (commit `e06b4cf4`, `-14,588` lines);
+reference-time seeds, member scoring, supersession hydration, and
+evidence fitting remain active in `v3.0.0`.
+
+*(Historical v2.0.0 stage record:)* Read-only (ephemeral) text queries
+in v2.0.0 added a lexical seed channel to the vector seeds. Each stored
+long-term text memory is indexed in a contentless SQLite FTS5 table
+(`memory_text_fts`, rowid = memory id, porter-stemmed `unicode61`
+tokens) inside the savepoint that writes the memory, so the index
+commits, rolls back, and is deleted with it; the text itself stays in
+the object store. A query ORs its non-stopword words (at most 16, each a
+quoted FTS5 string), dropping words whose index term occurs in more than
+max (64, 0.05*N*) of the *N* memories: such terms carry little BM25
+weight, and their posting lists dominated query time on a 22.6k-turn
+store (FTS5 time per query fell from about 14 ms to 2 ms). A
+connection-local scratch FTS5 table with the index’s tokenizer maps
+query words to index terms, and an `fts5vocab` table supplies their
+document frequencies. The query takes the 20 best `bm25()` hits that
+pass the same seed eligibility as vector seeds (long-term, vector-seed
+eligible, written before the exclusion time). Vector seed ranks and
+lexical ranks are fused by reciprocal rank, ∑1/(60 + *r*), which orders
+the output; the semantic score of every candidate is unchanged. The
+channel targets turns that share a query’s rare words (names, numbers)
+but sit far down the vector ranking: on the 250-case packet-sufficiency
+evaluation, gold-turn recall in the packet rose from 0.60 to 0.79 and
+judged sufficiency rose by 0.13 (train) and 0.22 (test); on the 48
+LongMemEval-M haystacks (about 4.9k turns each) packet recall rose from
+0.41 to 0.67 and judged sufficiency from 0.53 to 0.82, with query p95
+and ingest time within 2% of the vector-only engine. Ingest-time
+retrieval stays vector-only; lexical seeds there cost per-turn time
+without improving recall.
 
 A query may carry a reference time *T* (`Cortext::RetrievalTime`), in
 the past or the future, as signal metadata compared with stored memory
@@ -8021,11 +8536,12 @@ throughput.
 # Systems Architecture and Performance
 
 This section describes the storage and execution machinery that keeps
-the v5 engine realtime at hundreds of thousands of stored turns. It
-covers only surviving architecture. The full optimization ledger,
-including micro-optimizations and proof traces for subsystems the
-2026-10 ablation later removed, is preserved verbatim in Appendix E
-(`docs/paper/appendix/optimization_ledger.qmd`).
+the `v3.0.0` engine realtime at scale. It covers only surviving
+architecture (noting where `v2.0.0` mechanisms were superseded). The
+full historical optimization ledger through engine v5 (`v2.0.0`),
+including micro-optimizations and proof traces for subsystems removed in
+the 2026-10 ablation and the `v3.0.0` cutover, is preserved verbatim in
+Appendix E (`docs/paper/appendix/optimization_ledger.qmd`).
 
 The design rule throughout is that SQLite stays authoritative. Every
 resident structure below is a cache or index that can be rebuilt from
@@ -8197,28 +8713,41 @@ duplicate in the seed set. A 256-vector orthogonal-basis regression
 requires exact comparisons to stay below a quarter of the all-pairs
 count.
 
-## FTS5 Top-k Collector
+## ZCA Whitening Operator, Storage Chunking, and Hydration Cache (`v3.0.0`)
 
-The keyword channel
-(<a href="#sec-retrieval" class="quarto-xref">Section 6</a>) runs BM25
-over a contentless FTS5 index. Two changes keep it bounded on large
-stores.
+Cortext `v3.0.0` replaces the `v2.0.0` FTS5 top-k collector,
+per-modality cross-modal matrices, and late-interaction code tables with
+four lightweight systems components:
 
--   **Document-frequency cut.** Query words whose index term occurs in
-    more than max (64, 0.05*N*) of *N* memories are dropped before the
-    query runs. Their posting lists dominated query time but carry
-    little BM25 weight. On a 22.6k-turn store, FTS5 time per query fell
-    from about 14 ms to 2 ms. The df probe itself stops at the cut.
--   **Top-k collector.** FTS5’s `ORDER BY rank` scores every matching
-    row with `bm25()`, one document-size read each, and sorts them all.
-    One six-word question matched 32.8k rows: 2 ms to match and 42 ms to
-    rank. The engine registers an FTS5 auxiliary function,
-    `cortext_bm25_topk`, that computes the same score term for term and
-    keeps the best 2 × 20 + 4 rows in a heap. The over-fetch covers hits
-    that later fail seed eligibility. It also skips the document-size
-    read and the score of a row whose upper bound cannot enter the heap.
-    At 443k turns, query CPU fell from 57.9/100.9 ms to 24.6/37.6 ms
-    (p50/p95) (PR #28).
+-   **Rank-1 running mean and ZCA whitening matrix.** The store-wide
+    mean *μ̂* updates in `0.42 us` (2 KB RAM at *d* = 512). The ZCA
+    matrix *W* ∈ ℝ<sup>*d* × *d*</sup> occupies ~1 MB at *d* = 512,
+    builds in *O*(1) store time from at most 8,192 stride-sampled
+    resident vectors (zero SQL reads), and rebuilds lazily on dirty
+    drift or eagerly on `Consolidate()`. Stage 1 queries untouched raw
+    HNSW/`vec0` vectors with the exact adjoint *q*<sub>ann</sub> (zero
+    HNSW rebuilds, 1.0000 recall at Top-64), and Stage 2 rescores
+    bounded candidates with one batched GEMM (~1.1 ms).
+-   **`sqlite-vec` `chunk_size=128` and dynamic dimensions.** Virtual
+    `vec0` tables size automatically to the active MRL dimension
+    (`128/256/512/768`, default `512`) and use `chunk_size=128` for
+    compact page locality.
+-   **64 MiB bounded BLAKE3 `BlobLruCache` and batched
+    `HydrateContext`.** Object-store payloads decoded during hydration
+    are cached by BLAKE3 content id inside a 64 MiB LRU cache, and
+    metadata/attachment queries execute in batched SQL lookups rather
+    than per-anchor round-trips.
+-   **Dynamic encoder context and lazy `mmproj`.**
+    `EmbeddingGemma2Encoder` starts at `n_ctx = 512` (auto-expanding up
+    to `8192` only when a payload requires it), caps vision soft tokens
+    at `image_max_tokens = 70`, and defers loading the 554.8 MB
+    `mmproj-embeddinggemma-2-Q8_0.gguf` projector until the first image
+    or audio signal.
+
+*(Historical `v2.0.0` note: the FTS5 document-frequency cut and
+`cortext_bm25_topk` collector from v2.0.0/PR #28 — which cut 443k-turn
+keyword CPU from 57.9/100.9 ms to 24.6/37.6 ms — were retired in
+`v3.0.0` along with `memory_text_fts`.)*
 
 ## Resident Surfaces
 
@@ -8246,54 +8775,71 @@ incrementally instead of reloading.
 reloaded; loaded as a stream at open</td>
 </tr>
 <tr>
+<td>Rank-1 running mean</td>
+<td>store-wide sum &amp; unit mean <span
+class="math inline"><em>μ̂</em></span> (2 KB at 512d)</td>
+<td>incremental <code>0.42 us</code> update on write</td>
+</tr>
+<tr>
+<td>ZCA whitening state</td>
+<td>symmetric <span
+class="math inline"><em>W</em> ∈ ℝ<sup><em>d</em> × <em>d</em></sup></span>
+(~1 MB at 512d) + <span
+class="math inline"><em>μ</em><sub><em>r</em>1</sub></span></td>
+<td><span class="math inline"><em>O</em>(1)</span> stride sample (<span
+class="math inline"> ≤ 8, 192</span> resident LTM + member vectors),
+lazy dirty rebuild + <code>Consolidate()</code> refresh</td>
+</tr>
+<tr>
 <td>member index</td>
-<td>int8 codes (dimension + 4 bytes) of the member signals of
-multi-signal long-term memories</td>
+<td>int8 codes (<span class="math inline"><em>d</em> + 4</span> bytes)
+of the member signals of multi-signal long-term memories</td>
 <td>reads signal ids above its mark; a WAL store starts a warm read on
 its own connection and thread at open, and the first query adopts
 it</td>
 </tr>
 <tr>
-<td>cross-modal populations</td>
-<td>one aligned matrix per stored modality of long-term signal
-vectors</td>
-<td>loaded on first use by a query of another modality; then reads only
-rows above a long-term mark</td>
-</tr>
-<tr>
 <td>standing set</td>
-<td>at most 256 directive signals with their word stems</td>
-<td>maintained in the writing transaction</td>
+<td>at most 256 directive signals with stored embeddings</td>
+<td>maintained in the writing transaction via unified embedding-space
+prototypes</td>
 </tr>
 <tr>
 <td>sparse route</td>
-<td>resident node graph of the published generation</td>
-<td>replaced row-for-row by each committed seal</td>
+<td>resident node graph of the published generation (queried via exact
+ZCA adjoint <span
+class="math inline"><em>q</em><sub>ann</sub></span>)</td>
+<td>replaced row-for-row by each committed seal; zero rebuilds on ZCA
+refresh</td>
+</tr>
+<tr>
+<td>blob cache</td>
+<td>64 MiB bounded BLAKE3 <code>BlobLruCache</code></td>
+<td>populated and evicted during batched
+<code>HydrateContext</code></td>
 </tr>
 </tbody>
 </table>
 
-What these surfaces bought, by the stage measurements in PR #28 and
-<a href="#sec-implementation" class="quarto-xref">Section 16</a>:
+What the persistent retrieval surfaces bought in earlier stage
+measurements (PR #28 and
+<a href="#sec-implementation" class="quarto-xref">Section 16</a>):
 
 -   Keeping the retrieval surface across queries took the query median
     at 20k turns from 690 ms to 14.9 ms.
 -   Streaming the surface at open took 443k-turn reopen RSS from 6.77 to
     4.57 GB.
--   Resident cross-modal populations took queries over 125k image
-    vectors from 204/243 ms to 20/26 ms.
 -   Reading the member index at open, and advancing it past non-member
-    rows, took 443k-turn queries from 400 ms to 30.7/44.5 ms p50/p95.
-    The first query after open at BEAM-10M takes 26 ms instead of 54 ms.
-
-The late-interaction codes are not resident. A query reads them for its
-top 64 candidates only, by one indexed statement.
+    rows, took 443k-turn queries from 400 ms to 30.7/44.5 ms p50/p95
+    (`v2.0.0`). The first query after open at BEAM-10M takes 26 ms
+    instead of 54 ms.
 
 ## Latency Summary
 
-All rows are measurements already reported in the repository. They come
-from different stages and stores, so read each row on its own rather
-than as one benchmark run.
+All rows are measurements already reported in the repository. Rows are
+labeled by engine version (`v3.0.0` EmbeddingGemma-2 + ZCA vs historical
+`v2.0.0` AIST+LI) so each measurement is read on its own store and
+protocol.
 
 <table>
 <colgroup>
@@ -8305,7 +8851,7 @@ than as one benchmark run.
 <thead>
 <tr>
 <th>Path</th>
-<th>Store</th>
+<th>Engine / Store</th>
 <th>Measurement</th>
 <th>Source</th>
 </tr>
@@ -8313,58 +8859,74 @@ than as one benchmark run.
 <tbody>
 <tr>
 <td>recall (end to end)</td>
-<td>LoCoMo, 1,540 questions</td>
+<td><strong>v3.0.0</strong>, LoCoMo (1,540 q)</td>
+<td><strong>19.5 / 25.0 ms</strong> p50 / p95 (mean 19.8 ms)</td>
+<td><a href="#sec-v3-benchmarks"
+class="quarto-xref">Section 15.2</a></td>
+</tr>
+<tr>
+<td>recall (end to end)</td>
+<td><strong>v3.0.0</strong>, BEAM 100K AMB (400 q)</td>
+<td><strong>23.8 / 77.9 ms</strong> p50 / p95 (mean 27.1 ms)</td>
+<td><a href="#sec-v3-benchmarks"
+class="quarto-xref">Section 15.2</a></td>
+</tr>
+<tr>
+<td>recall (end to end, multimodal)</td>
+<td><strong>v3.0.0</strong>, MemLens-MM (108 q, 648 images)</td>
+<td><strong>83.4 / 90.3 ms</strong> p50 / p95 (mean 83.3 ms)</td>
+<td><a href="#sec-v3-benchmarks"
+class="quarto-xref">Section 15.2</a></td>
+</tr>
+<tr>
+<td>Rank-1 mean update</td>
+<td><strong>v3.0.0</strong>, 512d</td>
+<td><code>0.42 us</code> per vector, 2 KB RAM</td>
+<td><a href="#sec-rank1" class="quarto-xref">Section 6.2</a></td>
+</tr>
+<tr>
+<td>ZCA Stage-2 GEMM rescore</td>
+<td><strong>v3.0.0</strong>, 512d, top-64 candidates</td>
+<td>~1.1 ms per query (~1 MB <span class="math inline"><em>W</em></span>
+matrix)</td>
+<td><a href="#sec-zca" class="quarto-xref">Section 6.3</a></td>
+</tr>
+<tr>
+<td>recall (end to end)</td>
+<td>v2.0.0 (historical), LoCoMo (1,540 q)</td>
 <td>9.7 / 13.7 ms p50 / p95</td>
-<td>README Benchmarks</td>
+<td><a href="#sec-v5-benchmarks"
+class="quarto-xref">Section 15.3</a></td>
 </tr>
 <tr>
 <td>query</td>
-<td>443k-turn chain, v5</td>
+<td>v2.0.0 (historical), 443k-turn chain</td>
 <td>30.7 / 44.5 ms p50 / p95; reopen RSS 4.57 GB</td>
 <td>PR #28</td>
 </tr>
 <tr>
 <td>route search</td>
-<td>111k-turn BEAM chain</td>
+<td>v2.0.0 (historical), 111k-turn BEAM chain</td>
 <td>3.8 / 4.6 ms p50 / p95 (was 16.4 / 24.8)</td>
 <td><a href="#sec-implementation"
 class="quarto-xref">Section 16</a></td>
 </tr>
 <tr>
-<td>keyword channel CPU</td>
-<td>443k turns</td>
-<td>24.6 / 37.6 ms p50 / p95 (was 57.9 / 100.9)</td>
-<td>PR #28</td>
-</tr>
-<tr>
-<td>late-interaction rerank</td>
-<td>10k to 443k memories</td>
-<td>0.4 to 3 ms per query; query p95 ×1.00 to ×1.14</td>
-<td>PR #28, <a href="#sec-retrieval"
-class="quarto-xref">Section 6</a></td>
-</tr>
-<tr>
 <td>first query after open</td>
-<td>BEAM-10M</td>
+<td>v2.0.0 (historical), BEAM-10M</td>
 <td>26 ms (was 54)</td>
 <td><a href="#sec-implementation"
 class="quarto-xref">Section 16</a></td>
 </tr>
 <tr>
 <td>Natural ingest</td>
-<td>BEAM-10M conversation 7</td>
+<td>v2.0.0 (historical), BEAM-10M conv 7</td>
 <td>8.8 / 19.7 / 67.4 ms p50 / p95 / max</td>
 <td>PR #28</td>
 </tr>
 <tr>
-<td>image turn ingest</td>
-<td>native image tower</td>
-<td>22.9 / 27.9 ms</td>
-<td>PR #28</td>
-</tr>
-<tr>
 <td>consolidation (maintenance)</td>
-<td>BEAM-10M conversation 7</td>
+<td>v2.0.0 (historical), BEAM-10M conv 7</td>
 <td>26.0 / 32.6 ms wall p50 / p95</td>
 <td>PR #28</td>
 </tr>
@@ -8377,9 +8939,6 @@ class="quarto-xref">Section 16</a></td>
 </tr>
 </tbody>
 </table>
-
-Realtime targets were p95 under 50, 100 and 150 ms at 10k, 100k and 200k
-memories, and every reranker configuration stayed inside them (PR #28).
 
 ## Remaining Costs
 
@@ -8405,38 +8964,42 @@ badly an unmeasured one fails.
 
 # Conclusion and Future Directions
 
-Cortext stores what it observed and puts its effort into retrieval.
-Online segmentation decides what a memory is, and every closed unit is
-kept. Retrieval works at three granularities over unit vectors, member
-vectors and late-interaction codes, and fuses dense, keyword,
-cross-modal and temporal evidence by reciprocal rank. A 0.1M-parameter
-reranker over a frozen encoder reorders the head of the pool. Hydration
-then rebuilds the context around each hit and fits it to the reader’s
-budget. With no language model on either path, this reaches 86.2% on
-LoCoMo under a shared pipeline, 2.8 points behind a system that spends
-544 model calls at write time, with recall about 17× faster.
+Cortext stores what it observed and puts its effort into retrieval
+geometry and hydration. Online segmentation decides what a memory is,
+and every closed unit is kept. In `v3.0.0`, one frozen multimodal
+encoder (**EmbeddingGemma-2 Q8_0**, 512-dim MRL) maps text, audio, and
+images into a single shared space; store-wide Rank-1 anisotropy
+projection and closed-form Regularized ZCA Whitening reshape that space
+with exact Stage-1 adjoint queries and zero HNSW rebuilds; and hydration
+rebuilds surrounding context, supersession chains, and
+embedding-detected standing directives within the caller’s byte budget.
+With no language model on either path and no trained reranker, this
+reaches **90.2%** on LoCoMo under a shared pipeline — surpassing Mem0
+OSS (89.0%, 544 LLM calls) and Graphiti (81.0%, 4,151 LLM calls) while
+recalling ~8.5x faster than Mem0 — alongside **75.4%** on BEAM 100K AMB
+and **56.5%** on single-shot MemLens-MM.
 
-The negative result matters as much as the system. The bio-inspired
-lifecycle mechanisms that earlier versions of this paper put at the
-centre did not survive long-horizon ablation. Short-horizon judged
-screens had also attributed effects to mechanisms whose packets never
-changed. We recommend two practices to memory-system work: diff packets
-before judging, and ablate on the engine that ships.
+The negative results matter as much as the positive ones. Neither the
+bio-inspired lifecycle mechanisms of earlier versions nor per-modality
+mean-centering, online associative fast weights, or from-scratch Sparse
+Autoencoders survived controlled ablation against simpler closed-form
+geometry. We retain two practices for memory-system engineering: diff
+packets before judging, and ablate on the engine that ships.
 
 Future work:
 
 1.  **A measured forgetting policy.** The store grows without bound. Any
     tiering or eviction must first be gated on packet recall over
     month-scale timestamps.
-2.  **Out-of-pool gold.** At BEAM 1M and 10M, 42% and 67% of gold turns
-    never enter the candidate pool. This, not reranking, is the next
-    recall lever.
-3.  **Reranker coverage.** The reranker needs an audio position map and
-    re-encoding of stored codes when the reranker model changes.
-4.  **Zero-shot evaluation.** The reranker should be evaluated on more
-    benchmarks it was never trained on.
-5.  **Standing-directive detection.** The current detector is a pattern
-    check, and a learned one could replace it.
+2.  **Out-of-pool gold at multi-million-token scale.** At BEAM 1M and
+    10M, recovering out-of-pool gold turns remains the primary recall
+    lever.
+3.  **Browser WASM EmbeddingGemma-2 runtime.** Bringing `llama.cpp` +
+    `libmtmd` multimodal inference cleanly into `cortext.wasm`.
+4.  **Online incremental ZCA / low-rank updates at 1M+ scale.**
+    Evaluating streaming covariance updates beyond the current
+    8,192-vector stride sample when stores span millions of
+    heterogeneous memories.
 
 # References
 
@@ -8802,17 +9365,19 @@ fixed at step 1. All `Δt` calculations use this fixed value.
 # Appendix E. Optimization Ledger (Historical)
 
 This appendix preserves, verbatim below the rule, the full optimization
-ledger that was the manuscript’s performance section through engine v5.
-It records micro-optimizations, `TRACE[...]` proof anchors and
-experiments for every subsystem that existed at the time, including
-subsystems the 2026-10 engine ablation later removed (retrieval-induced
-inhibition, reconsolidation, emotional cascade, synaptic tagging,
-clustering consolidation, graph expansion). It is a historical record,
-not a description of the current engine.
+ledger that was the manuscript’s performance section through engine v5
+(`v2.0.0`, prior to the `v3.0.0` EmbeddingGemma-2 + ZCA cutover). It
+records micro-optimizations, `TRACE[...]` proof anchors and experiments
+for every subsystem that existed at the time, including subsystems the
+2026-10 engine ablation later removed (retrieval-induced inhibition,
+reconsolidation, emotional cascade, synaptic tagging, clustering
+consolidation, graph expansion) as well as the `v2.0.0`
+AIST/FTS5/late-interaction subsystems retired in `v3.0.0`. It is a
+historical record, not a description of the current `v3.0.0` engine.
 <a href="#sec-optimization" class="quarto-xref">Section 17</a>
-summarizes the surviving architecture. The ledger’s own first heading is
-demoted to keep section identifiers unique; its body is otherwise
-unchanged.
+summarizes the surviving `v3.0.0` architecture. The ledger’s own first
+heading is demoted to keep section identifiers unique; its body is
+otherwise unchanged.
 
 ------------------------------------------------------------------------
 

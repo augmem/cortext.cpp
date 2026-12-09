@@ -1,10 +1,11 @@
 # Systems Architecture and Performance {#sec-optimization}
 
-This section describes the storage and execution machinery that keeps the v5
-engine realtime at hundreds of thousands of stored turns. It covers only
-surviving architecture. The full optimization ledger, including
-micro-optimizations and proof traces for subsystems the 2026-10 ablation later
-removed, is preserved verbatim in Appendix E
+This section describes the storage and execution machinery that keeps the
+`v3.0.0` engine realtime at scale. It covers only surviving architecture
+(noting where `v2.0.0` mechanisms were superseded). The full historical
+optimization ledger through engine v5 (`v2.0.0`), including micro-optimizations
+and proof traces for subsystems removed in the 2026-10 ablation and the
+`v3.0.0` cutover, is preserved verbatim in Appendix E
 (`docs/paper/appendix/optimization_ledger.qmd`).
 
 The design rule throughout is that SQLite stays authoritative. Every resident
@@ -162,25 +163,36 @@ work bounded at the cost of an occasional duplicate in the seed set. A
 256-vector orthogonal-basis regression requires exact comparisons to stay
 below a quarter of the all-pairs count.
 
-## FTS5 Top-k Collector
+## ZCA Whitening Operator, Storage Chunking, and Hydration Cache (`v3.0.0`)
 
-The keyword channel (@sec-retrieval) runs BM25 over a contentless FTS5 index.
-Two changes keep it bounded on large stores.
+Cortext `v3.0.0` replaces the `v2.0.0` FTS5 top-k collector, per-modality
+cross-modal matrices, and late-interaction code tables with four lightweight
+systems components:
 
-* **Document-frequency cut.** Query words whose index term occurs in more than
-  $\max(64, 0.05N)$ of $N$ memories are dropped before the query runs. Their
-  posting lists dominated query time but carry little BM25 weight. On a
-  22.6k-turn store, FTS5 time per query fell from about 14 ms to 2 ms. The df
-  probe itself stops at the cut.
-* **Top-k collector.** FTS5's `ORDER BY rank` scores every matching row with
-  `bm25()`, one document-size read each, and sorts them all. One six-word
-  question matched 32.8k rows: 2 ms to match and 42 ms to rank. The engine
-  registers an FTS5 auxiliary function, `cortext_bm25_topk`, that computes the
-  same score term for term and keeps the best $2 \times 20 + 4$ rows in a heap.
-  The over-fetch covers hits that later fail seed eligibility. It also skips
-  the document-size read and the score of a row whose upper bound cannot
-  enter the heap. At 443k turns, query CPU fell from 57.9/100.9 ms to
-  24.6/37.6 ms (p50/p95) (PR #28).
+* **Rank-1 running mean and ZCA whitening matrix.** The store-wide mean
+  $\hat{\mu}$ updates in `0.42 us` (2 KB RAM at $d = 512$). The ZCA matrix
+  $W \in \mathbb{R}^{d \times d}$ occupies ~1 MB at $d = 512$, builds in
+  $O(1)$ store time from at most 8,192 stride-sampled resident vectors (zero
+  SQL reads), and rebuilds lazily on dirty drift or eagerly on `Consolidate()`.
+  Stage 1 queries untouched raw HNSW/`vec0` vectors with the exact adjoint
+  $q_{\text{ann}}$ (zero HNSW rebuilds, 1.0000 recall at Top-64), and Stage 2
+  rescores bounded candidates with one batched GEMM (~1.1 ms).
+* **`sqlite-vec` `chunk_size=128` and dynamic dimensions.** Virtual `vec0`
+  tables size automatically to the active MRL dimension (`128/256/512/768`,
+  default `512`) and use `chunk_size=128` for compact page locality.
+* **64 MiB bounded BLAKE3 `BlobLruCache` and batched `HydrateContext`.**
+  Object-store payloads decoded during hydration are cached by BLAKE3 content
+  id inside a 64 MiB LRU cache, and metadata/attachment queries execute in
+  batched SQL lookups rather than per-anchor round-trips.
+* **Dynamic encoder context and lazy `mmproj`.** `EmbeddingGemma2Encoder`
+  starts at `n_ctx = 512` (auto-expanding up to `8192` only when a payload
+  requires it), caps vision soft tokens at `image_max_tokens = 70`, and defers
+  loading the 554.8 MB `mmproj-embeddinggemma-2-Q8_0.gguf` projector until the
+  first image or audio signal.
+
+*(Historical `v2.0.0` note: the FTS5 document-frequency cut and `cortext_bm25_topk`
+collector from v2.0.0/PR #28 — which cut 443k-turn keyword CPU from 57.9/100.9 ms
+to 24.6/37.6 ms — were retired in `v3.0.0` along with `memory_text_fts`.)*
 
 ## Resident Surfaces
 
@@ -190,46 +202,43 @@ instead of reloading.
 | Surface | Contents | Maintenance |
 |---|---|---|
 | retrieval surface | current long-term vector and metadata per memory | kept across read-only queries and across `Flush()`, not reloaded; loaded as a stream at open |
-| member index | int8 codes (dimension + 4 bytes) of the member signals of multi-signal long-term memories | reads signal ids above its mark; a WAL store starts a warm read on its own connection and thread at open, and the first query adopts it |
-| cross-modal populations | one aligned matrix per stored modality of long-term signal vectors | loaded on first use by a query of another modality; then reads only rows above a long-term mark |
-| standing set | at most 256 directive signals with their word stems | maintained in the writing transaction |
-| sparse route | resident node graph of the published generation | replaced row-for-row by each committed seal |
+| Rank-1 running mean | store-wide sum & unit mean $\hat{\mu}$ (2 KB at 512d) | incremental `0.42 us` update on write |
+| ZCA whitening state | symmetric $W \in \mathbb{R}^{d \times d}$ (~1 MB at 512d) + $\mu_{r1}$ | $O(1)$ stride sample ($\le 8{,}192$ resident LTM + member vectors), lazy dirty rebuild + `Consolidate()` refresh |
+| member index | int8 codes ($d + 4$ bytes) of the member signals of multi-signal long-term memories | reads signal ids above its mark; a WAL store starts a warm read on its own connection and thread at open, and the first query adopts it |
+| standing set | at most 256 directive signals with stored embeddings | maintained in the writing transaction via unified embedding-space prototypes |
+| sparse route | resident node graph of the published generation (queried via exact ZCA adjoint $q_{\text{ann}}$) | replaced row-for-row by each committed seal; zero rebuilds on ZCA refresh |
+| blob cache | 64 MiB bounded BLAKE3 `BlobLruCache` | populated and evicted during batched `HydrateContext` |
 
-What these surfaces bought, by the stage measurements in PR #28 and @sec-implementation:
+What the persistent retrieval surfaces bought in earlier stage measurements
+(PR #28 and @sec-implementation):
 
 * Keeping the retrieval surface across queries took the query median at 20k
   turns from 690 ms to 14.9 ms.
 * Streaming the surface at open took 443k-turn reopen RSS from 6.77 to 4.57 GB.
-* Resident cross-modal populations took queries over 125k image vectors from
-  204/243 ms to 20/26 ms.
 * Reading the member index at open, and advancing it past non-member rows,
-  took 443k-turn queries from 400 ms to 30.7/44.5 ms p50/p95. The first query after open at
-  BEAM-10M takes 26 ms instead of 54 ms.
-
-The late-interaction codes are not resident. A query reads them for its top 64
-candidates only, by one indexed statement.
+  took 443k-turn queries from 400 ms to 30.7/44.5 ms p50/p95 (`v2.0.0`). The
+  first query after open at BEAM-10M takes 26 ms instead of 54 ms.
 
 ## Latency Summary
 
-All rows are measurements already reported in the repository. They come from
-different stages and stores, so read each row on its own rather than as one
-benchmark run.
+All rows are measurements already reported in the repository. Rows are labeled
+by engine version (`v3.0.0` EmbeddingGemma-2 + ZCA vs historical `v2.0.0`
+AIST+LI) so each measurement is read on its own store and protocol.
 
-| Path | Store | Measurement | Source |
+| Path | Engine / Store | Measurement | Source |
 |---|---|---|---|
-| recall (end to end) | LoCoMo, 1,540 questions | 9.7 / 13.7 ms p50 / p95 | README Benchmarks |
-| query | 443k-turn chain, v5 | 30.7 / 44.5 ms p50 / p95; reopen RSS 4.57 GB | PR #28 |
-| route search | 111k-turn BEAM chain | 3.8 / 4.6 ms p50 / p95 (was 16.4 / 24.8) | @sec-implementation |
-| keyword channel CPU | 443k turns | 24.6 / 37.6 ms p50 / p95 (was 57.9 / 100.9) | PR #28 |
-| late-interaction rerank | 10k to 443k memories | 0.4 to 3 ms per query; query p95 ×1.00 to ×1.14 | PR #28, @sec-retrieval |
-| first query after open | BEAM-10M | 26 ms (was 54) | @sec-implementation |
-| Natural ingest | BEAM-10M conversation 7 | 8.8 / 19.7 / 67.4 ms p50 / p95 / max | PR #28 |
-| image turn ingest | native image tower | 22.9 / 27.9 ms | PR #28 |
-| consolidation (maintenance) | BEAM-10M conversation 7 | 26.0 / 32.6 ms wall p50 / p95 | PR #28 |
+| recall (end to end) | **v3.0.0**, LoCoMo (1,540 q) | **19.5 / 25.0 ms** p50 / p95 (mean 19.8 ms) | @sec-v3-benchmarks |
+| recall (end to end) | **v3.0.0**, BEAM 100K AMB (400 q) | **23.8 / 77.9 ms** p50 / p95 (mean 27.1 ms) | @sec-v3-benchmarks |
+| recall (end to end, multimodal) | **v3.0.0**, MemLens-MM (108 q, 648 images) | **83.4 / 90.3 ms** p50 / p95 (mean 83.3 ms) | @sec-v3-benchmarks |
+| Rank-1 mean update | **v3.0.0**, 512d | `0.42 us` per vector, 2 KB RAM | @sec-rank1 |
+| ZCA Stage-2 GEMM rescore | **v3.0.0**, 512d, top-64 candidates | ~1.1 ms per query (~1 MB $W$ matrix) | @sec-zca |
+| recall (end to end) | v2.0.0 (historical), LoCoMo (1,540 q) | 9.7 / 13.7 ms p50 / p95 | @sec-v5-benchmarks |
+| query | v2.0.0 (historical), 443k-turn chain | 30.7 / 44.5 ms p50 / p95; reopen RSS 4.57 GB | PR #28 |
+| route search | v2.0.0 (historical), 111k-turn BEAM chain | 3.8 / 4.6 ms p50 / p95 (was 16.4 / 24.8) | @sec-implementation |
+| first query after open | v2.0.0 (historical), BEAM-10M | 26 ms (was 54) | @sec-implementation |
+| Natural ingest | v2.0.0 (historical), BEAM-10M conv 7 | 8.8 / 19.7 / 67.4 ms p50 / p95 / max | PR #28 |
+| consolidation (maintenance) | v2.0.0 (historical), BEAM-10M conv 7 | 26.0 / 32.6 ms wall p50 / p95 | PR #28 |
 | `Flush()` under disk pressure | synthetic, 8 writers | at most 5 ms (foreground checkpoint 99 to 161 ms) | @sec-implementation |
-
-Realtime targets were p95 under 50, 100 and 150 ms at 10k, 100k and 200k
-memories, and every reranker configuration stayed inside them (PR #28).
 
 ## Remaining Costs
 

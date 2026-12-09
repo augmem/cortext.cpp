@@ -20,7 +20,7 @@ changes 171 (Jaccard 0.975). It reaches behavior through four paths:
 
 Nothing in this section is a write gate: every closed unit is stored
 (@sec-thresholding). Nothing here enters query ranking either. Retrieval
-(@sec-retrieval) carries the v5 recall results.
+(@sec-retrieval) carries the `v3.0.0` recall results.
 
 Each algorithm consists of a prior computation (executed at initialization) and a dynamic update (executed per signal).
 
@@ -92,8 +92,15 @@ score_gain = exp(2S)
 
 When emotion category centroids are available, the system projects input
 embeddings onto a discrete emotion space C = {anger, fear, joy, love, sadness,
-surprise}. Categories inspired by @russell1980circumplex circumplex model are
-projected onto the valence-arousal plane with the following coordinates:
+surprise}. In `v3.0.0`, these centroids live in
+`src/data/gemma2_centroid_vectors.cpp` as unified 768-d EmbeddingGemma-2
+vectors sliced to the active MRL dimension (`128/256/512/768`) and
+L2-normalized — replacing the split 256-d text/audio AIST centroids of `v2.0.0`.
+The unified centroids achieve **100% held-out text classification accuracy**
+across all MRL dimensions (`128` through `768`) and transfer zero-shot to
+spoken audio (valence **0.987** for joy vs **0.006** for anger). Categories
+inspired by @russell1980circumplex circumplex model are projected onto the
+valence-arousal plane with the following coordinates:
 
 ```
 v_map = {anger: −0.9, fear: −0.8, sadness: −0.9,

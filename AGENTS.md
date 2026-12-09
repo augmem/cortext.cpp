@@ -38,13 +38,13 @@ cortext is the memory engine powering augmem.ai for augmenting human and LLM mem
 - Emscripten - optional WASM toolchain in `cmake/EmscriptenToolchain.cmake`.
 ## Key Dependencies
 - `opentelemetry-cpp` v1.24.0 - opt-out tracing/metrics/logging API dependency fetched in `CMakeLists.txt` and used in `src/telemetry/telemetry.cpp`.
-- `ggml` - required AIST GGUF kernel backend for audio/image-capable native builds in `CMakeLists.txt`, `src/models/aist_gguf_encoder.cpp`, and `src/models/ggml_support.hpp`.
-- `sqlite-vec` - embedded vector index for 256-dim embeddings in `CMakeLists.txt`, `src/store/schema.cpp`, and `src/store/extension_loader.cpp`.
+- `llama.cpp` v1.1.0 (`libllama`, `libmtmd`, `libggml`) - native in-process EmbeddingGemma-2 Q8_0 multimodal encoder backend fetched via CMake `FetchContent` (or prebuilt via `CORTEXT_LLAMA_CPP_PREFIX`) and used in `include/cortext/models/embeddinggemma2_encoder.hpp` and `src/models/embeddinggemma2_encoder.cpp` (with embedded Metal GPU on macOS).
+- `sqlite-vec` - embedded vector index for dynamic-dimension (default 512-dim MRL) embeddings (`chunk_size=128`) in `CMakeLists.txt`, `src/store/schema.cpp`, and `src/store/extension_loader.cpp`.
 - `sqlite-objstore` - blob/object payload storage in `CMakeLists.txt`, `src/store/schema.cpp`, `src/store/extension_loader.cpp`, and `src/operations/memory_storage.cpp`.
 - Node.js headers / N-API v8 - optional Node addon build path in `CMakeLists.txt` and `ffi/node/addon.cpp`.
 ## Configuration
 - Build toggles are controlled through CMake options in `CMakeLists.txt` and presets in `CMakePresets.json`.
-- Runtime model discovery is handled by encoder/backend resolution in `src/encoder/text_encoder_factory.hpp`, using bundled/default assets or `CORTEXT_AIST_MODEL_PATH` for explicit overrides.
+- Runtime model discovery is handled by encoder/backend resolution in `src/encoder/text_encoder_factory.hpp`, using `CORTEXT_GEMMA2_MODEL_PATH`, `$CORTEXT_MODEL_DIR`, `models/embeddinggemma-2-GGUF/`, or `~/.cache/cortext/models/embeddinggemma-2-GGUF/` (plus sibling `mmproj-embeddinggemma-2-Q8_0.gguf` or `CORTEXT_GEMMA2_MMPROJ_PATH`).
 - Important runtime overrides are read from environment variables in:
 - `.env` files: not detected by filename in the repo root during this scan.
 - Root build graph: `CMakeLists.txt`
@@ -52,9 +52,8 @@ cortext is the memory engine powering augmem.ai for augmenting human and LLM mem
 - CI build recipe: `.github/workflows/build.yml`
 - Language packages: standalone repos `augmem/cortext.{py,ts,go,dart,wasm}`
 ## Model and Runtime Assets
-- AIST GGUF release model in `models/AIST-87M-GGUF/`
-- Optional fallback/demo embedding assets in `models/mdbr-leaf-ir/`
-- Preferred text encoder resolution is implemented in `src/encoder/text_encoder_factory.hpp`.
+- Tracked manifest in `models/manifest.json` (`schema: augmem.cortext.models.v2`) specifying EmbeddingGemma-2 Q8_0 GGUF assets (`embeddinggemma-2-Q8_0.gguf` and `mmproj-embeddinggemma-2-Q8_0.gguf`); fetch locally with `python3 scripts/download_model.py` or reassemble release shards with `python3 scripts/shard_model.py --reassemble`.
+- Preferred unified multimodal encoder resolution is implemented in `src/encoder/text_encoder_factory.hpp`.
 ## Platform Requirements
 - C++20-capable compiler and CMake are required by `README.md`, `CMakeLists.txt`, and `.github/workflows/build.yml`; SQLite is built from `third_party/sqlite`.
 - No hosted deployment target is defined in the repo.
@@ -157,9 +156,9 @@ cortext is the memory engine powering augmem.ai for augmenting human and LLM mem
 - Used by: `SignalProcessor`, `Cortext` hydration, store-focused tests such as `tests/store.test.cpp` and `tests/migration_core.test.cpp`.
 - Purpose: Encoders and local model adapters.
 - Location: `include/cortext/encoder/*.hpp`, `include/cortext/models/*.hpp`, `src/encoder/*.hpp`, and `src/models/*.cpp`
-- Contains: `Encoder`, AIST GGUF embedding support, and local model pinning.
-- Depends on: model assets under `models/`.
-- Used by: the composition layer in `src/cortext.cpp` and targeted AIST/model-pin tests.
+- Contains: `Encoder`, native EmbeddingGemma-2 (`llama.cpp` + `libmtmd`) multimodal embedding support, and local model pinning.
+- Depends on: EmbeddingGemma-2 GGUF assets fetched into `models/embeddinggemma-2-GGUF/` (tracked checksums in `models/manifest.json`).
+- Used by: the composition layer in `src/cortext.cpp` and targeted `[gemma2]` encoder/model-pin tests.
 - Purpose: Optional binaries for manual use, experiments, telemetry smoke tests, and research sweeps.
 - Location: `examples/`, `tools/`, `scripts/`
 - Contains: benchmark programs, topical-chat analysis, sqlite telemetry smoke test, offline label/text tools, Python/bash experiment harnesses.
@@ -183,7 +182,7 @@ cortext is the memory engine powering augmem.ai for augmenting human and LLM mem
 - Examples: `include/cortext/store/store.hpp`, `include/cortext/store/sqlite_store.hpp`
 - Pattern: Interface + SQLite implementation with nested transactions/savepoints.
 - Purpose: Hide model-specific runtime details from the processing pipeline.
-- Examples: `include/cortext/encoder/encoder.hpp`, `include/cortext/models/aist_gguf_encoder.hpp`, `include/cortext/models/embedding_model_pin.hpp`
+- Examples: `include/cortext/encoder/encoder.hpp`, `include/cortext/models/embeddinggemma2_encoder.hpp`, `include/cortext/models/embedding_model_pin.hpp`
 - Pattern: Runtime-selected strategy objects passed into `SignalProcessor::Config`.
 ## Entry Points
 - Location: `src/cortext.cpp`
@@ -232,7 +231,7 @@ No project skills found. Add skills to any of: `.claude/skills/`, `.agents/skill
 - `examples/`: runnable demos and analysis tooling (e.g., `examples/topical_chat_analysis`).
 - `scripts/` + `tools/`: experiment harnesses and generators (e.g., `scripts/run_memory_harness.py`).
 - `docs/paper/sections/`: manuscript source; `docs/paper/_manuscript/` is generated output.
-- `models/` + `third_party/`: runtime assets (AIST, sqlite extensions, optional audio/runtime support).
+- `models/` + `third_party/`: tracked `models/manifest.json` (fetch EmbeddingGemma-2 GGUFs via `scripts/download_model.py`), sqlite extensions (`sqlite`, `sqlite-vec`, `sqlite-objstore`).
 
 ## Build, Test, and Development Commands
 - Configure/build:

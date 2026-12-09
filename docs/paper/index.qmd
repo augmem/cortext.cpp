@@ -1,10 +1,10 @@
 ---
 title: "Cortext: LLM-Free Long-Horizon Memory"
-subtitle: "Online Segmentation, Multi-Granularity Hybrid Retrieval and Late-Interaction Reranking"
+subtitle: "Online Segmentation, Unified Multimodal Embeddings, and Closed-Form ZCA Retrieval"
 author:
   - name: "Gabriel Willen"
     affiliation: "augmem.ai / Cortext Research"
-date: "October 2026"
+date: "December 2026"
 bibliography: references.bib
 ---
 
@@ -14,40 +14,58 @@ We present Cortext, a local multimodal memory engine that stores and recalls
 long conversational and sensory streams without calling a language model on
 either path.
 
-*Write path.* An online Bayesian change-point segmenter over embedding
-statistics closes each source stream into coherent units, and every closed
-unit is stored. A stored unit is indexed at three granularities: a pooled unit
-vector, one shared-space vector per member signal, and 16 int8
-late-interaction codes per text or image payload, up to 16. Its text also
-enters an FTS5 keyword index.
+*Write path.* Every signal — text, spoken audio, or image — is mapped by one
+frozen multimodal encoder (**EmbeddingGemma-2 Q8_0**, 512-dim MRL via in-process
+`llama.cpp v1.1.0`) into a single shared vector space, with asymmetric task
+prefixes on text only and zero prefix on standalone image or audio. An online
+Bayesian change-point segmenter over embedding statistics closes each source
+stream into coherent units, and every closed unit is stored. A stored unit is
+indexed at two granularities: a pooled unit vector and one shared-space vector
+per member signal, plus modality-agnostic embedding-space standing directives
+and unified 768d->MRL affect centroids. No FTS5 lexical sidecar, per-modality
+cross-modal index, English regex, or trained reranker exists in the runtime.
 
-*Read path.* A query builds a dense seed list over pooled unit vectors, into
-which best-member hits are merged. When auxiliary channels return hits, it
-fuses that list by reciprocal-rank fusion with BM25 keyword seeds, one
-gap-corrected list per other stored modality, and an optional reference-time
-list. A 0.1M-parameter
-late-interaction MaxSim reranker over frozen AIST-87M position features then
-reorders the top 64. Hydration attaches adjacent turns, superseded
-predecessors and superseding successors, each with its own timestamp, and fits
-the packet to a caller-supplied byte budget.
+*Read path.* Store-wide **Rank-1 anisotropy projection**
+($P = I - \beta \hat{\mu}\hat{\mu}^\top$, $\beta = 0.70$) and **closed-form
+Regularized ZCA Whitening** ($W = (C + \varepsilon_{\text{eff}} I)^{-1/2}$ over
+all resident LTM and member vectors, with adaptive trace-scaled
+$\varepsilon_{\text{eff}} = \operatorname{tr}(C)(0.05 + 15/N)$) reshape the
+unified space with zero HNSW rebuilds: Stage 1 queries untouched raw vectors
+via the exact adjoint vector $q_{\text{ann}} = \operatorname{norm}(P W^2 (r_1(q) - \mu_{r1}))$
+(1.0000 recall at Top-64), and Stage 2 rescores bounded unit and member
+candidates with one batched GEMM (~1.1 ms). An optional reference-time channel
+fuses by reciprocal rank when set. Hydration attaches adjacent turns,
+superseded predecessors and superseding successors across all modalities, each
+with its own timestamp, and fits the packet to a caller-supplied byte budget.
 
-*Results.* Under one shared answer model, judge and 34,800-byte budget on
-LoCoMo, Cortext scores 86.2%, against 89.0% for Mem0 and 81.0% for Graphiti.
-It makes zero write-time model calls and recalls in 9.7 ms at the median.
+*Results.* Under one shared answer model (`gpt-6.1-sol` low), judge and
+34,800-byte budget — 100% zero-shot with no trained reranker and zero
+write-time LLM calls — Cortext `v3.0.0` scores **90.2%** (1,389/1,540) on
+LoCoMo (beating Mem0 OSS 2.2.1 at 89.0% with 544 LLM calls / 5.7M tokens,
+Cortext v2.0.0 AIST+LI at 86.2%, and Graphiti 0.31.1 at 81.0% with 4,151 LLM
+calls / 14.4M tokens) at 19.5 / 25.0 ms recall p50 / p95. On BEAM 100K AMB it
+reaches **75.4%** (vs Hindsight 73.4%, Cortext v2.0.0 72.2%, Honcho 63.0%). On
+MemLens-MM single-shot multimodal QA (648 real images attached directly) it
+reaches **56.5%** (gold image attached in 78.9% of image-evidence questions;
+100.0% answer refusal) vs published Mem0 43.2%, MemOS 36.5%, and MemAgent-7B
+32.8%.
 
-*Negative result.* A leave-one-out ablation on evaluations of up to 111k turns
-tested the bio-inspired lifecycle mechanisms of earlier versions: strength
-decay and eviction, reconsolidation, clustering consolidation,
-retrieval-induced forgetting, synaptic tagging and neuromodulation. Each was
-inert at its defaults or hurt recall once it fired. Eviction alone cut packet
-recall from 0.630 to 0.086. We report which benchmarks overlap the reranker's
-training data. The original three-knob control design (Focus, Sensitivity,
-Stability) remains as a macro-control surface over a calibrated default
-profile.
+*Negative results.* Two systematic ablation programs shaped the engine
+(@sec-negative). First, the October 2026 leave-one-out study on evaluations up
+to 111k turns removed the bio-inspired lifecycle mechanisms of earlier versions
+(strength decay and eviction, reconsolidation, clustering consolidation,
+retrieval-induced forgetting, synaptic tagging, and NE/DA neuromodulation);
+eviction alone had cut packet recall from 0.630 to 0.086. Second, the December
+2026 modality-agnostic retrieval study found that per-modality mean-centering
+monotonically degraded cross-modal text-to-image MRR ($-1.56$ to $-11.02$ pp),
+online associative fast weights (`W_delta`, `M_titans`, `H_ortho`) yielded zero
+net gain while doubling ANN latency, and from-scratch Top-K Sparse Autoencoders
+lost head-to-head to closed-form Regularized ZCA on every major benchmark. The
+original three-knob control design (Focus, Sensitivity, Stability) remains as a
+macro-control surface over a calibrated default profile.
 
-**Keywords:** long-term memory, event segmentation, hybrid retrieval,
-reciprocal-rank fusion, late interaction, multimodal retrieval, negative
-results
+**Keywords:** long-term memory, event segmentation, multimodal retrieval,
+ZCA whitening, anisotropy projection, Matryoshka embeddings, negative results
 
 # Introduction
 
@@ -60,18 +78,22 @@ as the model. It rewrites what was said into what a model inferred, and it
 cannot run on a device without one.
 
 Cortext takes the other path. It stores what was observed, as segmented
-units of the original signals, and puts the work into retrieval and
-hydration. Neither path calls a language model. The only learned components
-are a frozen multimodal encoder (AIST-87M) and a 0.1M-parameter
-late-interaction reranker over its per-position features.
+units of the original signals, and puts the work into retrieval geometry and
+hydration. Neither path calls a language model. In `v3.0.0`, the **only**
+learned component in the entire runtime is one frozen unified multimodal
+encoder (**EmbeddingGemma-2 Q8_0**, 512-dim MRL via in-process `llama.cpp v1.1.0`).
+There is no trained reranker, no lexical FTS5 sidecar, no per-modality
+cross-modal index, and no language-specific regex.
 
-This paper is a rewrite of the earlier Cortext specification, which presented
-a three-knob (F, S, T) cognitive architecture: twelve metrics blended by
-recursive least squares, mood and affect, a homeostatic write threshold, and a
-family of bio-inspired lifecycle mechanisms. Long-horizon ablation showed the
-lifecycle mechanisms did not earn their place (@sec-negative), and removing
-the write threshold raised recall. What drives recall in the current (v5)
-engine is a different set of mechanisms. The paper is organized around them.
+This paper traces the evolution of the Cortext architecture from its earlier
+three-knob (F, S, T) bio-inspired specification, through the `v2.0.0` (engine
+v5) pruned hybrid/late-interaction design, to the current **`v3.0.0` pure
+modality-agnostic engine**. Long-horizon ablation showed the bio-inspired
+lifecycle mechanisms did not earn their place (@sec-negative), and the `v3.0.0`
+cutover (`-14,588` lines) showed that a unified multimodal encoder paired with
+store-wide Rank-1 anisotropy projection and closed-form Regularized ZCA
+Whitening outperforms the previous AIST-87M + FTS5 + trained late-interaction
+stack across text, image, and audio retrieval — 100% zero-shot.
 
 The contributions are:
 
@@ -80,42 +102,47 @@ The contributions are:
    drift, coherence, topic shift and inter-arrival gaps decides unit
    boundaries per source stream. The write rule is
    `write_memory = force_write ∨ should_flush`.
-2. **Multi-granularity hybrid retrieval** (@sec-retrieval). Dense seeds
-   score pooled unit vectors, and best-member hits raise or join them in the
-   same list. Reciprocal-rank fusion (k = 60) then combines that list with
-   FTS5 BM25, one z-gated list per other stored modality, and a
-   reference-time list, whenever any of those returns hits.
-3. **A modality-agnostic late-interaction reranker** (@sec-retrieval). Each
-   stored member keeps up to 16 int8 spherical k-means codes of its encoder
-   positions, at most about 1 KB. Queries rerank the top 64 by gated MaxSim with a
-   learned first-stage rank prior, in 0.4 to 3 ms.
-4. **Hydration and evidence fitting** (@sec-hydration):
+2. **Pure modality-agnostic unified multimodal representation**
+   (@sec-overview, @sec-retrieval). EmbeddingGemma-2 Q8_0 maps text, audio,
+   and images into one 512-dim MRL space (`128/256/512/768` configurable),
+   with asymmetric task prefixes on text only, dynamic auto-expanding context
+   (`512 -> 8192`), lazy `mmproj` loading, unified 768d->MRL affect centroids,
+   and embedding-space standing-directive prototypes.
+3. **Rank-1 anisotropy projection and closed-form Regularized ZCA Whitening**
+   (@sec-retrieval). Store-wide Rank-1 projection ($P = I - \beta \hat{\mu}\hat{\mu}^\top$,
+   $\beta = 0.70$) followed by closed-form Regularized ZCA Whitening over all
+   resident LTM and member vectors ($W = (C + \varepsilon_{\text{eff}} I)^{-1/2}$)
+   eliminates anisotropy and cross-modal hubness without any training or index
+   rebuilds: Stage 1 uses the exact adjoint ANN query
+   $q_{\text{ann}} = \operatorname{norm}(P W^2 (r_1(q) - \mu_{r1}))$ (1.0000
+   recall at Top-64), and Stage 2 rescores bounded unit and member candidates
+   in ~1.1 ms via one batched GEMM. An optional reference-time channel fuses by
+   reciprocal rank when set.
+4. **Multimodal hydration and evidence fitting** (@sec-hydration):
    * contiguity with adjacent turns;
-   * superseded-predecessor and superseding-successor attachment through
-     `supersedes` edges;
-   * standing directives outside the ranked list;
+   * generalized multimodal superseded-predecessor and superseding-successor
+     attachment (`AttachedContent`) through `supersedes` edges;
+   * embedding-space standing directives outside the ranked list;
    * per-blob content timestamps;
    * a per-call evidence budget that trims grouped units to their best
      members before dropping whole memories.
-5. **Negative results** (@sec-negative). A leave-one-out study removed:
-   * forgetting through strength decay and eviction;
-   * reconsolidation;
-   * clustering consolidation;
-   * retrieval-induced forgetting;
-   * synaptic tagging;
-   * the NE-like and DA-like neuromodulators;
-   * meta-learned priors and several feedback loops.
-
-   It also found that short-horizon blind-judge screens had reported harm
-   from removing mechanisms whose packets were byte-identical.
+5. **Two families of negative results** (@sec-negative):
+   * *Bio-inspired lifecycle mechanisms (2026-10):* forgetting/eviction,
+     reconsolidation, clustering consolidation, retrieval-induced forgetting,
+     synaptic tagging, NE/DA neuromodulators, meta-learned priors, and
+     multiple feedback loops were inert at defaults or harmful when fired.
+   * *Learned/per-modality retrieval geometry alternatives (2026-12):*
+     per-modality mean-centering degraded cross-modal `t2i` MRR across all
+     $\alpha > 0$, online associative fast weights (`W_delta`, `M_titans`,
+     `H_ortho`) gave zero net gain while doubling ANN latency, and
+     from-scratch Top-K Sparse Autoencoders lost head-to-head to closed-form
+     ZCA on every major benchmark.
 6. **Realtime systems design** (@sec-optimization):
-   * a content-addressed embedding arena;
-   * a sparse in-memory route;
+   * a content-addressed embedding arena and `vec0` `chunk_size=128`;
+   * a sparse in-memory HNSW route queried via exact ZCA adjoints (zero rebuilds);
+   * a 64 MiB bounded BLAKE3 `BlobLruCache` and batched `HydrateContext`;
    * off-thread WAL checkpointing;
-   * sound family-collapse bounds;
-   * a top-k BM25 collector.
-
-   Together these keep query p95 at 44.5 ms on a 443k-turn store.
+   * sound family-collapse bounds.
 
 @sec-overview gives the whole pipeline and says exactly what the three knobs
 still influence. @sec-math fixes notation and the knob maps. Then come
@@ -158,19 +185,25 @@ further evidence for a calibrated change-point posterior
 (@sec-thresholding). Because it operates on embeddings, the same segmenter
 serves text turns, audio chunks and images.
 
-## Hybrid and Late-Interaction Retrieval
+## Embedding Geometry, Anisotropy Removal, and Historical Hybrid Retrieval
 
-BM25 [@robertson2009probabilistic] remains a strong lexical baseline, and
-fusing lexical and dense rankings by reciprocal rank [@cormack2009reciprocal]
-is a robust, training-free way to combine them. Cortext uses RRF with the
-standard k = 60 over the dense list (with member hits merged in), the
-keyword list, the per-modality cross-modal lists and the temporal list. Late-interaction retrieval
-[@khattab2020colbert] scores a query against a document's per-token vectors
-by MaxSim. Cortext applies it as a reranker over frozen encoder positions of
-any modality. Each stored member compresses its positions to at most 16 int8
-spherical k-means codes, which keeps storage near 1 KB per payload without a
-shared codebook. The sparse candidate route follows the HNSW construction
-[@malkov2018efficient].
+Earlier (`v2.0.0`) builds of Cortext combined dense vectors with FTS5 BM25
+[@robertson2009probabilistic] via reciprocal-rank fusion [@cormack2009reciprocal]
+and reranked the top 64 with a ColBERT-style [@khattab2020colbert]
+late-interaction model over frozen AIST-87M position features. While effective
+on text, that stack introduced language-specific tokenization, a trained
+reranker with benchmark overlap, per-modality cross-modal z-score tables, and
+incomplete audio coverage.
+
+Cortext `v3.0.0` replaces the entire hybrid/reranker stack with unified
+multimodal Matryoshka embeddings (**EmbeddingGemma-2**) paired with store-wide
+Rank-1 anisotropy projection and closed-form Regularized ZCA Whitening
+(@sec-retrieval). Because ZCA is applied as an exact adjoint query on Stage 1
+and a single batched GEMM on Stage 2 over untouched raw stored vectors, it
+preserves the HNSW candidate route [@malkov2018efficient] with zero index
+rebuilds and works identically across text, image, and spoken audio. Reciprocal-rank
+fusion ($k = 60$) [@cormack2009reciprocal] is retained solely when an explicit
+reference-time channel is active.
 
 ## Working Memory Models
 
@@ -262,37 +295,38 @@ score (@sec-structural-metrics).
 
 # Conclusion and Future Directions
 
-Cortext stores what it observed and puts its effort into retrieval. Online
-segmentation decides what a memory is, and every closed unit is kept.
-Retrieval works at three granularities over unit vectors, member vectors and
-late-interaction codes, and fuses dense, keyword, cross-modal and temporal
-evidence by reciprocal rank. A 0.1M-parameter reranker over a frozen encoder
-reorders the head of the pool. Hydration then rebuilds the context around
-each hit and fits it to the reader's budget. With no language model on
-either path, this reaches 86.2% on LoCoMo under a shared pipeline, 2.8 points
-behind a system that spends 544 model calls at write time, with recall about
-17× faster.
+Cortext stores what it observed and puts its effort into retrieval geometry and
+hydration. Online segmentation decides what a memory is, and every closed unit
+is kept. In `v3.0.0`, one frozen multimodal encoder (**EmbeddingGemma-2 Q8_0**,
+512-dim MRL) maps text, audio, and images into a single shared space; store-wide
+Rank-1 anisotropy projection and closed-form Regularized ZCA Whitening reshape
+that space with exact Stage-1 adjoint queries and zero HNSW rebuilds; and
+hydration rebuilds surrounding context, supersession chains, and
+embedding-detected standing directives within the caller's byte budget. With no
+language model on either path and no trained reranker, this reaches **90.2%**
+on LoCoMo under a shared pipeline — surpassing Mem0 OSS (89.0%, 544 LLM calls)
+and Graphiti (81.0%, 4,151 LLM calls) while recalling ~8.5x faster than Mem0 —
+alongside **75.4%** on BEAM 100K AMB and **56.5%** on single-shot MemLens-MM.
 
-The negative result matters as much as the system. The bio-inspired
-lifecycle mechanisms that earlier versions of this paper put at the centre
-did not survive long-horizon ablation. Short-horizon judged screens had also
-attributed effects to mechanisms whose packets never changed. We recommend
-two practices to memory-system work: diff packets before judging, and ablate
-on the engine that ships.
+The negative results matter as much as the positive ones. Neither the
+bio-inspired lifecycle mechanisms of earlier versions nor per-modality
+mean-centering, online associative fast weights, or from-scratch Sparse
+Autoencoders survived controlled ablation against simpler closed-form geometry.
+We retain two practices for memory-system engineering: diff packets before
+judging, and ablate on the engine that ships.
 
 Future work:
 
 1. **A measured forgetting policy.** The store grows without bound. Any
    tiering or eviction must first be gated on packet recall over month-scale
    timestamps.
-2. **Out-of-pool gold.** At BEAM 1M and 10M, 42% and 67% of gold turns never
-   enter the candidate pool. This, not reranking, is the next recall lever.
-3. **Reranker coverage.** The reranker needs an audio position map and
-   re-encoding of stored codes when the reranker model changes.
-4. **Zero-shot evaluation.** The reranker should be evaluated on more
-   benchmarks it was never trained on.
-5. **Standing-directive detection.** The current detector is a pattern
-   check, and a learned one could replace it.
+2. **Out-of-pool gold at multi-million-token scale.** At BEAM 1M and 10M,
+   recovering out-of-pool gold turns remains the primary recall lever.
+3. **Browser WASM EmbeddingGemma-2 runtime.** Bringing `llama.cpp` + `libmtmd`
+   multimodal inference cleanly into `cortext.wasm`.
+4. **Online incremental ZCA / low-rank updates at 1M+ scale.** Evaluating
+   streaming covariance updates beyond the current 8,192-vector stride sample
+   when stores span millions of heterogeneous memories.
 
 # References {.unnumbered}
 

@@ -37,7 +37,7 @@ across text tokens, audio chunks, video frames, or any signal stream.
 Each source stream maintains accumulator state:
 
 ```
-μ_acc ← 256d running mean embedding
+μ_acc ← d-dimensional running mean embedding (d = 512 default MRL)
 c_t ← temporal context vector (slow drift; @sec-temporal-context)
 drift_acc ← accumulated drift within memory
 s_sum ← sum of accumulator scores in memory

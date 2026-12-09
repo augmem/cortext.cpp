@@ -1,15 +1,17 @@
 # Appendix E. Optimization Ledger (Historical) {#sec-app-ledger .unnumbered}
 
 This appendix preserves, verbatim below the rule, the full optimization ledger
-that was the manuscript's performance section through engine v5. It records
+that was the manuscript's performance section through engine v5 (`v2.0.0`,
+prior to the `v3.0.0` EmbeddingGemma-2 + ZCA cutover). It records
 micro-optimizations, `TRACE[...]` proof anchors and experiments for every
 subsystem that existed at the time, including subsystems the 2026-10 engine
 ablation later removed (retrieval-induced inhibition, reconsolidation,
 emotional cascade, synaptic tagging, clustering consolidation, graph
-expansion). It is a historical record, not a description of the current
-engine. @sec-optimization summarizes the surviving architecture. The ledger's
-own first heading is demoted to keep section identifiers unique; its body is
-otherwise unchanged.
+expansion) as well as the `v2.0.0` AIST/FTS5/late-interaction subsystems
+retired in `v3.0.0`. It is a historical record, not a description of the
+current `v3.0.0` engine. @sec-optimization summarizes the surviving `v3.0.0`
+architecture. The ledger's own first heading is demoted to keep section
+identifiers unique; its body is otherwise unchanged.
 
 ---
 

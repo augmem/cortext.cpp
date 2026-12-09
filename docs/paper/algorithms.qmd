@@ -6,13 +6,15 @@ bibliography: references.bib
 
 # Abstract {.unnumbered}
 
-This document is the algorithmic specification for Cortext, a local
-multimodal memory engine with no language model on its write or read path. It
-is a technical reference for implementation. It covers online boundary
-segmentation, multi-granularity hybrid retrieval with late-interaction
-reranking, hydration and evidence fitting, the Focus (F), Sensitivity (S)
-and Stability (T) macro-control surface, and the record of mechanisms removed
-by long-horizon ablation.
+This document is the algorithmic specification for Cortext (`v3.0.0`), a local
+modality-agnostic multimodal memory engine with no language model and no
+trained reranker on its write or read path. It is a technical reference for
+implementation. It covers online boundary segmentation, unified
+EmbeddingGemma-2 representation, store-wide Rank-1 anisotropy projection and
+closed-form Regularized ZCA Whitening retrieval, multimodal hydration and
+evidence fitting, the Focus (F), Sensitivity (S) and Stability (T)
+macro-control surface, and the record of mechanisms removed by long-horizon
+ablation.
 
 {{< include sections/overview.qmd >}}
 

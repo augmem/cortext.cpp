@@ -72,12 +72,13 @@ signal_gap ← now_s() − to_s(last_signal_ts)  # seconds
 
 The segmentation, working-memory, retrieval-breadth, supersession, streaming
 and route-capacity parameters are closed-form functions of the three knobs
-(F, S, T) and of stream state. The v5 recall and hydration mechanisms are
-not. Their constants were fixed by ablation and hill-climbing on long-horizon
-evaluations (@sec-retrieval, @sec-hydration):
+(F, S, T) and of stream state. The `v3.0.0` recall geometry and hydration
+constants are not. Their defaults were calibrated by zero-shot ablation on
+multimodal long-horizon evaluations (@sec-retrieval, @sec-hydration):
 
-* RRF k = 60 and the per-channel limits;
-* the late-interaction depth of 64;
+* Rank-1 projection $\beta = 0.70$ and ZCA whitening parameters ($\varepsilon_0 = 0.05$,
+  $c = 15.0$, $p = 0.50$, Stage-1 floor 64, covariance sample cap 8,192);
+* temporal-channel RRF $k = 60$ and weight 0.5;
 * the contiguity, supersession and standing budgets;
 * the 480-byte media charge.
 
@@ -141,7 +142,7 @@ recent_memory_centroids ← tail(recent_memory_centroids, win_mem_ctx(T))
 
 ## The Three-Knob Philosophy
 
-Cortext exposes three continuous control parameters. In v5 they are a
+Cortext exposes three continuous control parameters. In `v3.0.0` they remain a
 macro-control surface over a calibrated default profile (F = S = T = 0.5,
 the evaluated operating point), not the mechanism that decides what is
 stored or recalled (@sec-overview).
@@ -199,7 +200,7 @@ target `lerp(0.2, 5.0, S)` writes per minute for the dynamic threshold
 controller. Both were removed with the controller (@sec-spike-threshold).
 Other fixed values appear as schema invariants, vector dimensions, parser
 guardrails, numeric epsilons, migration defaults, benchmark protocol
-settings and the v5 recall constants listed above. None of these is an
+settings and the `v3.0.0` recall constants listed above. None of these is an
 additional user-facing knob.
 
 ### Retrieval Breadth
@@ -237,15 +238,17 @@ selected_k(F,T) = round(lerp(20, 8, RetrievalFocusBias(F))
                         * lerp(1.08, 0.92, RetrievalStabilityBias(T)))   # 11 at neutral
 ```
 
-Dense vector relevance is the first-stage score:
+Dense vector relevance is the base similarity score:
 
 ```
 score(m) = map01(cos(q, embedding(m)))
 ```
 
-For queries, member, keyword, cross-modal and temporal channels then join
-this list by reciprocal-rank fusion, and a late-interaction model reranks the
-head of the pool (@sec-retrieval).
+For `Ephemeral` queries in `v3.0.0`, Stage-1 seeding queries untouched raw
+vectors with the exact Rank-1 + ZCA adjoint vector $q_{\text{ann}}$, Stage-2
+rescores bounded unit and member candidates in exact ZCA-whitened cosine via
+one batched GEMM, and an optional reference-time channel joins by reciprocal-rank
+fusion when set (@sec-retrieval).
 
 Earlier builds added an event-time recency tie-break,
 `(1 − semantic) × 10^-6 × temporal_rank(m)`. The round-3 ablation (2026-10)

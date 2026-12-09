@@ -201,14 +201,15 @@ and commitment, not by modality.
 2. **Long-term memory (LTM)** is the durable store. Each closed unit is a
    `LONG_TERM` row in `memories`, with its pooled representative embedding.
    Its signals are `signals` rows with object-store payloads, addressed by
-   BLAKE3 content id. Four per-payload or per-memory indexes serve retrieval
+   BLAKE3 content id. Two per-signal vector tables serve `v3.0.0` retrieval
    (@sec-retrieval):
-   * `memory_signal_vectors`: one shared-space vector per payload;
-   * `memory_signal_li_codes`: late-interaction codes per payload;
-   * `memory_text_fts`: FTS5 keyword index over long-term text;
-   * `standing_signals`: the standing set.
+   * `memory_signal_vectors`: one shared-space EmbeddingGemma-2 vector per
+     stored member signal;
+   * `standing_signals`: the modality-agnostic embedding-space standing set.
 
-   The only edges are directed `supersedes` edges in `associations`.
+   The only edges are directed `supersedes` edges in `associations`. (The
+   `v2.0.0` `memory_text_fts` and `memory_signal_li_codes` tables were removed
+   in `v3.0.0`.)
 
 There is no processor-local short-term shadow graph and no fact assertion
 store. Clustering consolidation no longer writes `ASSOCIATION` centroids,
@@ -218,15 +219,15 @@ may still hold such rows, and the runtime neither writes nor traverses them.
 The control flow is:
 
 ```text
-signal embedding
+signal embedding (EmbeddingGemma-2, 512d MRL)
   -> accumulator update and boundary segmentation
-  -> on a boundary: LTM unit write (+ indexes, + supersedes edges)
+  -> on a boundary: LTM unit write (+ member vectors, + standing check, + supersedes edges, + mu_hat update)
   -> WM admission of the closed unit
 query embedding
-  -> hybrid retrieval over LTM (@sec-retrieval)
-  -> hydration and evidence fitting (@sec-hydration)
+  -> Rank-1 + ZCA retrieval over LTM (adjoint Stage-1 ANN -> batched GEMM Stage-2, @sec-retrieval)
+  -> batched multimodal hydration and evidence fitting (@sec-hydration)
 Consolidate()
-  -> seal and recenter the sparse retrieval route (@sec-optimization)
+  -> seal and recenter the sparse retrieval route + refresh ZCA whitening operator (@sec-optimization)
 ```
 
 Every step is embedding-only or metadata-only and modality-agnostic, and no

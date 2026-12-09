@@ -74,22 +74,30 @@ At write time each new memory gets directed `supersedes` edges to the few
 older memories whose embeddings fall in a knob-derived similarity band, and
 the edge weight grows with similarity (@sec-advanced). These edges are
 topical, not only corrections. Retrieval does not demote either endpoint.
-Hydration uses the edges in both directions:
+Hydration uses the edges in both directions through generalized multimodal
+`AttachedContent` loading (`src/cortext.cpp`), so superseded predecessors and
+superseding successors preserve text, image, and audio payloads uniformly
+rather than filtering to text-only blobs:
 
 * **Predecessors.** For each of the top 11 anchors, the at most 2 older
   memories it supersedes (strongest edges first) are attached *before* the
-  anchor's own content. Each is clipped to 512 bytes, under 4 KiB per packet.
-  People do not lose the earlier version of a fact when they learn the newer
-  one. Recalling the update brings back the episode it updated, and in these
-  conversations the "obsolete" turn is often exactly what the question asks
-  about.
+  anchor's own content. Each text payload is clipped to 512 bytes (media
+  payloads pass through intact under the 480-byte media budget charge), under
+  4 KiB per packet. People do not lose the earlier version of a fact when they
+  learn the newer one. Recalling the update brings back the episode it updated,
+  and in these conversations the "obsolete" turn is often exactly what the
+  question asks about.
 * **Successors.** For each of the top 11 anchors, the newest memory that
-  supersedes it is attached *after* its content. It is clipped to 512 bytes,
-  under 4 KiB per packet, with one indexed lookup on the edge target for all
-  anchors. A question phrased like a fact's first statement retrieves that
-  older version, while the latest restatement ranks below it.
+  supersedes it is attached *after* its content. Text is clipped to 512 bytes
+  (and multimodal payloads preserved via `AttachedContent`), under 4 KiB per
+  packet, with one indexed lookup on the edge target for all anchors. A
+  question phrased like a fact's first statement retrieves that older version,
+  while the latest restatement ranks below it.
 
-With both attachments, each anchor's evidence reads oldest to newest.
+With both attachments, each anchor's evidence reads oldest to newest. All
+hydration database reads are batched in `HydrateContext`, and raw payloads are
+served through a 64 MiB bounded BLAKE3 `BlobLruCache` so repeated queries and
+overlapping neighbour attachments avoid redundant object-store reads.
 
 **Effect.** Switching off supersession edges and predecessor hydration
 together changed 47/48 LongMemEval-S and 249/250 Eval 1 packets and cost
@@ -166,5 +174,5 @@ reader's budget passed (34,800 bytes), the gold-turn share of its context
 matched the old 3 KiB cap (−0.002 / +0.001 / +0.002 at 100K / 1M / 10M). The
 end-to-end score was 0.842 / 0.806 / 0.715 against 0.844 / 0.811 / 0.695.
 Unset, the whole memories overflow that reader, and gold share falls by
-0.144 / 0.115 / 0.093 (@sec-implementation). Every v5 benchmark in
-@sec-experimental runs at the 34,800-byte budget.
+0.144 / 0.115 / 0.093 (@sec-implementation). Every `v3.0.0` (and historical
+`v2.0.0`/v5) benchmark in @sec-experimental runs at the 34,800-byte budget.

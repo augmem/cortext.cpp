@@ -67,9 +67,17 @@ keeps every source with an open unit and at most 256 closed sources, evicting
 the least recently active closed ones; an evicted source restarts from fresh
 state exactly as it would after an engine restart. Hosts that mint one
 `source_id` per turn or per call therefore hold constant per-source memory
-instead of ~4.5 KB per id. The AIST text encoder's repeat-text cache is a
-256 KiB byte-bounded LRU for the same reason: benchmark streams repeat fewer
-than 0.6% of their texts, so an unbounded map grew with every ingested turn.
+instead of ~4.5 KB per id. In `v3.0.0`, the unified **EmbeddingGemma-2 Q8_0**
+encoder (`include/cortext/models/embeddinggemma2_encoder.hpp`,
+`src/models/embeddinggemma2_encoder.cpp`) runs natively in-process through
+`llama.cpp v1.1.0` (`libllama` + `libmtmd` + `libggml`, with embedded Metal GPU
+on macOS), starts at `n_ctx = 512` and auto-expands in power-of-2 buckets up to
+`8192`, caps vision soft tokens at `image_max_tokens = 70` by default, and
+lazily loads `mmproj-embeddinggemma-2-Q8_0.gguf` on the first image or audio
+signal. Payload hydration uses batched `HydrateContext` SQL reads, generalized
+multimodal `AttachedContent` for supersession attachments, and a 64 MiB bounded
+BLAKE3 `BlobLruCache` (`src/cortext.cpp`). `sqlite-vec` `vec0` tables are
+configured with dynamic dimensions (default 512d MRL) and `chunk_size=128`.
 
 SQLite parameters are checked at bind time, including exact statement/argument
 counts, so `SQLITE_TOOBIG`, `SQLITE_RANGE`, and allocation failures cannot be
@@ -264,9 +272,9 @@ The sparse route is wired into the existing
 ingestion API. SQLite-backed routing is the normal internal path, with a private
 rollback switch retained for experiments. Natural and Durable update the same
 current-memory surface and Durable adds only its post-commit SQLite checkpoint
-barrier. Routing consumes only the 256-dimensional post-encoding vector and
-memory identity, so modality and the opaque `source_id` never select graph
-structure, capacity, or rank behavior.
+barrier. Routing consumes only the $d$-dimensional post-encoding vector
+($d = 512$ default in `v3.0.0`) and memory identity, so modality and the opaque
+`source_id` never select graph structure, capacity, or rank behavior.
 
 Every operational work limit is derived from the three public knobs. After
 clamping $F$, $S$, and $T$ independently to $[0,1]$, the candidate capacity and
@@ -659,7 +667,8 @@ probes can inspect retrieval without mutating the durable store.
 Consolidation is explicit. The runtime does not schedule it automatically and
 does not expose mode variants. Callers invoke `Consolidate()` or inject a
 signal with `force_consolidation=true`; the signal dispatcher then runs no
-operations, and the processor seals and recenters the sparse retrieval route.
+operations, and the processor seals and recenters the sparse retrieval route
+and refreshes the closed-form Regularized ZCA Whitening operator (@sec-zca).
 Clustering consolidation was removed in the 2026-10 engine ablation
 (@sec-consolidation). The normal core, storage, retrieval, feedback, episode,
 object-store, working-memory, signal-counter, and rate-observation paths are not
@@ -671,11 +680,35 @@ point and topology footprint (@sec-emotional-consolidation).
 
 ## Retrieval Implementation
 
-@sec-retrieval and @sec-hydration specify the v5 retrieval and hydration
-algorithms. This section records implementation detail and stage
-measurements behind them.
+@sec-retrieval and @sec-hydration specify the current `v3.0.0` retrieval and
+hydration algorithms. In `v3.0.0`, ephemeral retrieval executes:
 
-Read-only (ephemeral) text queries add a lexical seed channel to the vector
+1. **Incremental Rank-1 mean tracking** (`0.42 us` per stored vector, 2 KB RAM
+   at $d = 512$) and **lazy closed-form ZCA operator maintenance**
+   (`src/operations/zca_whitening_internal.cpp`, ~1 MB $W$ matrix, stride-sampled
+   up to 8,192 resident LTM + member vectors with zero SQL reads).
+2. **Exact adjoint Stage-1 candidate generation** over untouched raw vectors
+   in the resident surface/HNSW route and int8 member index, followed by **one
+   batched GEMM Stage-2 rescore** (`ScoreColumns`, ~1.1 ms) over the bounded
+   top-64 unit and top-64 member candidates.
+3. **Optional reference-time seed channel** (`src/operations/temporal_seed_internal.cpp`)
+   fused by RRF ($k = 60$, weight 0.5) when `RetrievalTime` is set.
+4. **Modality-agnostic embedding-space standing directives**
+   (`src/operations/gemma2_standing_prototypes.cpp`, 768d->MRL ridge
+   prototypes, capacity 256, top-5 block within 2 KiB) ranked purely in the
+   unified embedding space.
+5. **Batched multimodal hydration** (`HydrateContext`, `AttachedContent`, 64 MiB
+   BLAKE3 `BlobLruCache`) and evidence fitting.
+
+The paragraphs immediately below preserve the historical `v2.0.0` (engine v5,
+AIST-87M) stage-by-stage implementation notes for the FTS5 keyword channel,
+reference-time channel, late-interaction reranker, regex standing detector,
+member scoring, and evidence fitting. The FTS5 channel, late-interaction
+reranker, and regex/BM25 standing detector were removed in `v3.0.0` (commit
+`e06b4cf4`, `-14,588` lines); reference-time seeds, member scoring,
+supersession hydration, and evidence fitting remain active in `v3.0.0`.
+
+*(Historical v2.0.0 stage record:)* Read-only (ephemeral) text queries in v2.0.0 added a lexical seed channel to the vector
 seeds. Each stored long-term text memory is indexed in a contentless SQLite
 FTS5 table (`memory_text_fts`, rowid = memory id, porter-stemmed
 `unicode61` tokens) inside the savepoint that writes the memory, so the index
