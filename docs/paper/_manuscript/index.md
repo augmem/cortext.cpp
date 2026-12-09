@@ -4212,6 +4212,12 @@ index, or write/read-time LLM call exists anywhere in `v3.0.0`. Every
 ## v3.0.0 Zero-Shot Benchmarks and Ablations
 
 Measured December 2026 on macOS arm64 (`feat/gemma2-modality-agnostic`).
+The checkout-auditable aggregate JSON artifacts for this section are
+tracked at `docs/paper/artifacts/v3_gemma2_zca/qa_judge_summary.json`
+(end-to-end QA judge scores and latencies) and
+`docs/paper/artifacts/v3_gemma2_zca/retrieval_zca_ablation.json`
+(four-arm retrieval ablation config, arm means, paired diffs/CIs/McNemar
+*p*-values, LoCoMo categories, and ZCA latency summaries).
 
 ### End-to-End QA Protocol
 
@@ -4395,7 +4401,8 @@ separately rather than conflated.
 Controlled C++ packet-retrieval ablation across text, image, and
 spoken-audio corpora
 (`--slots 1 --threads 2 --top-k 100 --retention natural --evidence-budget-bytes 34800`,
-100% zero-shot):
+100% zero-shot; tracked aggregate report in
+`docs/paper/artifacts/v3_gemma2_zca/retrieval_zca_ablation.json`):
 
 <table>
 <colgroup>
@@ -7423,16 +7430,17 @@ and borrowed supersession candidates) holds an 8-byte handle to an
 immutable float32 row instead of its own copy. Rows are
 content-addressed bitwise and reference-counted, so the
 retrieval-surface, historical, and current entries of one memory share a
-single 1 KiB row, a reconstruction is a new row (copy-on-write), and a
-rollback snapshot copies handles rather than vectors. Stored embedding
-rows are append-only in SQLite (inserted and deleted, never updated),
-which is what makes content addressing exact. Rows sit in 64-byte
-aligned chunks that never move; exact scans read them in place,
-replacing the two flat search buffers that duplicated every historical
-and current vector, and evaluate the same per-row Eigen expressions as
-those buffers did, so ranking is bit-identical. The cosine-family
-collapse keeps only a side table of block norms per historical entry and
-re-expands the normalized vector from the row on use.
+single 4*d*-byte row (2 KiB at *d* = 512), a reconstruction is a new row
+(copy-on-write), and a rollback snapshot copies handles rather than
+vectors. Stored embedding rows are append-only in SQLite (inserted and
+deleted, never updated), which is what makes content addressing exact.
+Rows sit in 64-byte aligned chunks that never move; exact scans read
+them in place, replacing the two flat search buffers that duplicated
+every historical and current vector, and evaluate the same per-row Eigen
+expressions as those buffers did, so ranking is bit-identical. The
+cosine-family collapse keeps only a side table of block norms per
+historical entry and re-expands the normalized vector from the row on
+use.
 
 ### Retrieval-inhibition state (removed)
 
@@ -7544,13 +7552,15 @@ The replacement evaluation seam is an explicit private live-surface
 mutation trace. It is disabled by default and enabled only by the replay
 harness. After each successful process event it records ordered
 long-term surface upserts and removals as memory identity, embedding
-identity, and the 256-dimensional post-encoding vector;
-consolidation-phase mutations are recorded separately after the process
-phase. Normal execution neither stores nor copies these vectors. The
-trace carries no routing branch for `source_id` or modality, and its raw
-vectors remain private. A paired capture-off/capture-on replay must
-retain exact public behavior and logical SQLite content before the trace
-can be used as candidate evidence.
+identity, and the *d*-dimensional post-encoding vector (*d* = 512
+default in `v3.0.0`; 256-dimensional in the historical `v2.0.0`
+capture); consolidation-phase mutations are recorded separately after
+the process phase. Normal execution neither stores nor copies these
+vectors. The trace carries no routing branch for `source_id` or
+modality, and its raw vectors remain private. A paired
+capture-off/capture-on replay must retain exact public behavior and
+logical SQLite content before the trace can be used as candidate
+evidence.
 
 The direct-control harness now observes the engine rather than
 reimplementing its eligibility rules. On explicitly enabled benchmark
@@ -7797,18 +7807,18 @@ Within one activation query, the row-addressed route stores each
 persisted node’s exact query distance beside that query’s local node
 view. Higher-level descent, level-zero expansion, best-set maintenance,
 and the final exact activation rerank reuse that value instead of
-recomputing the same 256-element distance. The canonical cache is
-query-local and bounded by the same 9*C* maximum fetched-node ceiling;
-snapshot materialization is separately bounded by *A*, and both are
-discarded after the call. Pending updated embeddings use a separate
-distance evaluation from their older persisted row, so an identity
-cannot reuse a stale vector merely because its numeric ID is unchanged.
-The route records both visited nodes and exact distance evaluations, and
-requires the latter to be at most the unique union of canonical,
-snapshot, and knob-bounded pending-delta rows. This changes only
-repeated arithmetic: activated identities, order, downstream
-eligibility, SQLite authority, and Natural/Durable ownership are
-unchanged.
+recomputing the same *d*-element distance (*d* = 512 default in
+`v3.0.0`). The canonical cache is query-local and bounded by the same
+9*C* maximum fetched-node ceiling; snapshot materialization is
+separately bounded by *A*, and both are discarded after the call.
+Pending updated embeddings use a separate distance evaluation from their
+older persisted row, so an identity cannot reuse a stale vector merely
+because its numeric ID is unchanged. The route records both visited
+nodes and exact distance evaluations, and requires the latter to be at
+most the unique union of canonical, snapshot, and knob-bounded
+pending-delta rows. This changes only repeated arithmetic: activated
+identities, order, downstream eligibility, SQLite authority, and
+Natural/Durable ownership are unchanged.
 
 SQLite remains canonical for both memory data and the row-addressed
 graph. Active graph metadata and node rows are separate from an
@@ -8532,6 +8542,175 @@ consolidation/tiering/eviction semantics, storage/index backend, or
 public state ownership. They do not depend on hidden decoder calls, and
 the current result must not be described as flat storage or flat
 throughput.
+
+## OpenTelemetry Cardinality Analysis
+
+`v3.0.0` emits opt-out OpenTelemetry spans, counters, histograms, and
+structured logs through `include/cortext/telemetry/telemetry.hpp` (no-op
+by default when no SDK provider is registered). Every signal added or
+modified across the `v3.0.0` encoder, whitening, retrieval, and
+hydration paths is audited to keep time-series and attribute cardinality
+strictly *O*(1) with respect to store size, signal count, `source_id`
+diversity, and payload content:
+
+<table>
+<colgroup>
+<col style="width: 18%" />
+<col style="width: 18%" />
+<col style="width: 18%" />
+<col style="width: 18%" />
+<col style="width: 25%" />
+</colgroup>
+<thead>
+<tr>
+<th>Subsystem</th>
+<th>Signal</th>
+<th>Kind</th>
+<th>Bounded Attributes / Observations</th>
+<th style="text-align: right;">Max Series Cardinality</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>EmbeddingGemma2Encoder</code></td>
+<td><code>cortext.encoder.encode</code></td>
+<td>Span</td>
+<td><code>backend</code>, <code>modality</code>, <code>role</code>,
+<code>dim</code></td>
+<td style="text-align: right;">48</td>
+</tr>
+<tr>
+<td><code>EmbeddingGemma2Encoder</code></td>
+<td><code>cortext.encoder.gemma2.ctx_expansions_total</code></td>
+<td>Counter</td>
+<td>none</td>
+<td style="text-align: right;">1</td>
+</tr>
+<tr>
+<td><code>EmbeddingGemma2Encoder</code></td>
+<td><code>cortext.encoder.gemma2.{initialized,ctx_expanded,mmproj_loaded}</code></td>
+<td>Log (<code>Info</code>)</td>
+<td><code>backend</code>, <code>dim</code>, <code>native_dim</code>,
+<code>prev_n_ctx</code>/<code>n_ctx</code> (5 power-of-2 buckets),
+<code>mmproj_loaded</code>, <code>supports_vision</code>,
+<code>supports_audio</code>, <code>image_max_tokens</code> (config
+bound)</td>
+<td style="text-align: right;">bounded config</td>
+</tr>
+<tr>
+<td><code>ZcaWhitening</code></td>
+<td><code>cortext.retrieval.zca_rebuilds_total</code></td>
+<td>Counter</td>
+<td>none</td>
+<td style="text-align: right;">1</td>
+</tr>
+<tr>
+<td><code>ZcaWhitening</code></td>
+<td><code>cortext.retrieval.zca.rebuild_failed</code></td>
+<td>Counter</td>
+<td><code>reason</code></td>
+<td style="text-align: right;">3</td>
+</tr>
+<tr>
+<td><code>ZcaWhitening</code></td>
+<td><code>cortext.retrieval.zca_eps_eff</code></td>
+<td>Histogram</td>
+<td>value observation (<span
+class="math inline"><em>ε</em><sub>eff</sub></span>), no label
+attributes</td>
+<td style="text-align: right;">1</td>
+</tr>
+<tr>
+<td><code>GraphAugmentedRetrieveCandidates</code></td>
+<td><code>cortext.retrieval.anisotropy_proj_queries_total</code></td>
+<td>Counter</td>
+<td>none</td>
+<td style="text-align: right;">1</td>
+</tr>
+<tr>
+<td><code>GraphAugmentedRetrieveCandidates</code></td>
+<td><code>cortext.retrieval.zca_queries_total</code></td>
+<td>Counter</td>
+<td>none</td>
+<td style="text-align: right;">1</td>
+</tr>
+<tr>
+<td><code>GraphAugmentedRetrieveCandidates</code></td>
+<td><code>cortext.retrieval.reference_time_queries_total</code>,
+<code>cortext.retrieval.as_of_queries_total</code></td>
+<td>Counter</td>
+<td>none</td>
+<td style="text-align: right;">1 each</td>
+</tr>
+<tr>
+<td><code>GraphAugmentedRetrieveCandidates</code></td>
+<td><code>cortext.graph_retrieval</code></td>
+<td>Log (<code>Debug</code>)</td>
+<td><code>rank1_active</code>, <code>zca_active</code> (plus per-event
+counts)</td>
+<td style="text-align: right;">4 flag states</td>
+</tr>
+<tr>
+<td><code>GraphAugmentedRetrieveCandidates</code></td>
+<td><code>cortext.graph_retrieval.*_unavailable</code></td>
+<td>Log (<code>Warn</code>/<code>Debug</code>)</td>
+<td><code>error_code</code></td>
+<td style="text-align: right;">bounded enum</td>
+</tr>
+<tr>
+<td><code>Cortext</code> hydration</td>
+<td><code>cortext.api.*</code>, <code>cortext.encode</code>,
+<code>cortext.hydrate</code></td>
+<td>Span</td>
+<td>bounded API/phase names</td>
+<td style="text-align: right;">fixed</td>
+</tr>
+<tr>
+<td><code>Cortext</code> hydration</td>
+<td><code>cortext.hydrate.blob_cache_{hits,misses}_total</code></td>
+<td>Counter</td>
+<td>none</td>
+<td style="text-align: right;">1 each</td>
+</tr>
+<tr>
+<td><code>Cortext</code> hydration</td>
+<td><code>cortext.evidence_budget.{fits,memories_trimmed,memories_dropped}_total</code></td>
+<td>Counter</td>
+<td>none</td>
+<td style="text-align: right;">1 each</td>
+</tr>
+<tr>
+<td><code>Cortext</code> hydration</td>
+<td>hydration degradation warnings</td>
+<td>Log (<code>Warn</code>)</td>
+<td><code>component</code> (<code>"cortext"</code>),
+<code>error_code</code></td>
+<td style="text-align: right;">bounded enum</td>
+</tr>
+</tbody>
+</table>
+
+Each telemetry attribute has an explicitly bounded discrete domain:
+
+-   `backend`  ∈ {`gemma2`} (1 value).
+-   `modality`  ∈ {`text`, `audio`, `image`, `multimodal`} (4 values).
+-   `role`  ∈ {`document`, `query`, `unspecified`} (3 values).
+-   `dim`  ∈ {128, 256, 512, 768} (4 supported Matryoshka dimensions).
+-   `reason`
+     ∈ {`non_finite_matrix`, `non_finite_eps`, `eigensolver_failed`} (3
+    failure modes on `cortext.retrieval.zca.rebuild_failed`).
+-   `rank1_active`  ∈ {`false`, `true`} and `zca_active`
+     ∈ {`false`, `true`} (2 values each).
+-   `error_code`: fixed closed enum of error categories (never raw
+    exception text).
+
+**Cardinality invariants:** zero unbounded entity identifiers
+(`memory_id`, `signal_id`, `source_id`, or BLAKE3 blob keys), zero raw
+`e.what()` exception strings, and zero arbitrary continuous
+floating-point values are emitted as telemetry attributes. Continuous
+scalar quantities (such as *ε*<sub>eff</sub> in
+`cortext.retrieval.zca_eps_eff`) are recorded strictly as histogram
+observations rather than attribute labels.
 
 # Systems Architecture and Performance
 

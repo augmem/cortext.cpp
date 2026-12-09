@@ -9,8 +9,19 @@ the tag or publish the release.
   default vector dimensionality (256d -> 512d MRL), storage schema, and model
   packaging format cut over cleanly to **EmbeddingGemma-2 Q8_0** on
   `llama.cpp v1.1.0`.
-- Public API surface: `include/cortext/cortext.hpp` and `include/cortext/capi.h`
-  signatures are **unchanged** from `v2.0.0`.
+- Public facade vs. extension headers: the **facade** public headers
+  (`include/cortext/cortext.hpp` and `include/cortext/capi.h`) are
+  **byte-for-byte unchanged** from `v2.0.0`. Lower-level internal/extension
+  C++ headers installed under `include/cortext/` carry breaking `v3.0.0`
+  changes (`include/cortext/encoder/encoder.hpp`, removal of
+  `include/cortext/models/aist_gguf_encoder.hpp` replaced by
+  `include/cortext/models/embeddinggemma2_encoder.hpp`,
+  `include/cortext/data/centroids.hpp`, `include/cortext/signal.hpp`,
+  `include/cortext/processor.hpp`,
+  `include/cortext/processor/accumulator_state.hpp`,
+  `include/cortext/processor/processor_context.hpp`, and
+  `include/cortext/store/schema.hpp` where `ApplyMigrations` default dimension
+  changed from `256` to `512`).
 - Release source: the integrated commit that the annotated `v3.0.0` tag points
   to. The GitHub release and shared native assets are rebuilt from that exact
   commit.
@@ -95,11 +106,19 @@ the tag or publish the release.
 - **Zig build requirement:** Zig builds now require
   `-Dllama-cpp-prefix=/path/to/llama.cpp-v1.1.0-install`; CMake builds fetch
   `llama.cpp v1.1.0` automatically when `CORTEXT_LLAMA_CPP_PREFIX` is unset.
-- **WebAssembly:** EmbeddingGemma-2 browser WASM support is deferred to the
-  `cortext.wasm` `v3.0` follow-up; the C++ WASM build covers the model-free
-  core/VFS smoke path.
-- **Public C++ & C ABI unchanged:** `include/cortext/cortext.hpp` and
-  `include/cortext/capi.h` require zero call-site changes from `v2.0.0`.
+- **WebAssembly:** Emscripten browser support for `EmbeddingGemma2Encoder` is
+  deferred to the `cortext.wasm` `v3.0` follow-up; native C++, C, Python, Go,
+  TypeScript/Node, and Dart builds are the `v3.0.0` shipping targets.
+- **Public facade vs. lower-level extension headers:** the facade headers
+  `include/cortext/cortext.hpp` and `include/cortext/capi.h` are byte-for-byte
+  unchanged from `v2.0.0` and require zero call-site changes for facade/C ABI
+  consumers. Consumers compiling directly against lower-level C++ extension
+  headers under `include/cortext/` must update for the `v3.0.0` breaking
+  changes listed under Release State (`encoder/encoder.hpp`,
+  `models/aist_gguf_encoder.hpp` -> `models/embeddinggemma2_encoder.hpp`,
+  `data/centroids.hpp`, `signal.hpp`, `processor.hpp`,
+  `processor/accumulator_state.hpp`, `processor/processor_context.hpp`, and
+  `store/schema.hpp` `ApplyMigrations` default dim `256 -> 512`).
 
 ## Verification
 

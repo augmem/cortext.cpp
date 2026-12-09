@@ -131,7 +131,7 @@ current supersession/seed surfaces, rollback snapshots, and borrowed
 supersession candidates) holds an 8-byte handle to an immutable float32 row
 instead of its own copy. Rows are content-addressed bitwise and
 reference-counted, so the retrieval-surface, historical, and current entries of
-one memory share a single 1 KiB row, a reconstruction is a new row
+one memory share a single $4d$-byte row (2 KiB at $d = 512$), a reconstruction is a new row
 (copy-on-write), and a rollback snapshot copies handles rather than vectors.
 Stored embedding rows are append-only in SQLite (inserted and deleted, never
 updated), which is what makes content addressing exact. Rows sit in 64-byte
@@ -241,8 +241,9 @@ informal approximation.
 The replacement evaluation seam is an explicit private live-surface mutation
 trace. It is disabled by default and enabled only by the replay harness. After
 each successful process event it records ordered long-term surface upserts and
-removals as memory identity, embedding identity, and the 256-dimensional
-post-encoding vector; consolidation-phase mutations are recorded separately
+removals as memory identity, embedding identity, and the $d$-dimensional
+post-encoding vector ($d = 512$ default in `v3.0.0`; 256-dimensional in the
+historical `v2.0.0` capture); consolidation-phase mutations are recorded separately
 after the process phase. Normal execution neither stores nor copies these
 vectors. The trace carries no routing branch for `source_id` or modality, and
 its raw vectors remain private. A paired capture-off/capture-on replay must
@@ -483,8 +484,8 @@ written by the prior implementation before removal-overlap clearing existed.
 Within one activation query, the row-addressed route stores each persisted
 node's exact query distance beside that query's local node view. Higher-level
 descent, level-zero expansion, best-set maintenance, and the final exact
-activation rerank reuse that value instead of recomputing the same 256-element
-distance. The canonical cache is query-local and bounded by the same $9C$ maximum
+activation rerank reuse that value instead of recomputing the same $d$-element
+distance ($d = 512$ default in `v3.0.0`). The canonical cache is query-local and bounded by the same $9C$ maximum
 fetched-node ceiling; snapshot materialization is separately bounded by $A$,
 and both are discarded after the call. Pending updated embeddings use a
 separate distance evaluation from their older persisted row, so an identity
@@ -1163,3 +1164,47 @@ corpus. Further asymptotic gains require an approved change to candidate
 semantics, consolidation/tiering/eviction semantics, storage/index backend, or
 public state ownership. They do not depend on hidden decoder calls, and the
 current result must not be described as flat storage or flat throughput.
+
+## OpenTelemetry Cardinality Analysis {#sec-otel-cardinality}
+
+`v3.0.0` emits opt-out OpenTelemetry spans, counters, histograms, and structured
+logs through `include/cortext/telemetry/telemetry.hpp` (no-op by default when no
+SDK provider is registered). Every signal added or modified across the `v3.0.0`
+encoder, whitening, retrieval, and hydration paths is audited to keep time-series
+and attribute cardinality strictly $O(1)$ with respect to store size, signal
+count, `source_id` diversity, and payload content:
+
+| Subsystem | Signal | Kind | Bounded Attributes / Observations | Max Series Cardinality |
+|---|---|---|---|---:|
+| `EmbeddingGemma2Encoder` | `cortext.encoder.encode` | Span | `backend`, `modality`, `role`, `dim` | 48 |
+| `EmbeddingGemma2Encoder` | `cortext.encoder.gemma2.ctx_expansions_total` | Counter | none | 1 |
+| `EmbeddingGemma2Encoder` | `cortext.encoder.gemma2.{initialized,ctx_expanded,mmproj_loaded}` | Log (`Info`) | `backend`, `dim`, `native_dim`, `prev_n_ctx`/`n_ctx` (5 power-of-2 buckets), `mmproj_loaded`, `supports_vision`, `supports_audio`, `image_max_tokens` (config bound) | bounded config |
+| `ZcaWhitening` | `cortext.retrieval.zca_rebuilds_total` | Counter | none | 1 |
+| `ZcaWhitening` | `cortext.retrieval.zca.rebuild_failed` | Counter | `reason` | 3 |
+| `ZcaWhitening` | `cortext.retrieval.zca_eps_eff` | Histogram | value observation ($\varepsilon_{\text{eff}}$), no label attributes | 1 |
+| `GraphAugmentedRetrieveCandidates` | `cortext.retrieval.anisotropy_proj_queries_total` | Counter | none | 1 |
+| `GraphAugmentedRetrieveCandidates` | `cortext.retrieval.zca_queries_total` | Counter | none | 1 |
+| `GraphAugmentedRetrieveCandidates` | `cortext.retrieval.reference_time_queries_total`, `cortext.retrieval.as_of_queries_total` | Counter | none | 1 each |
+| `GraphAugmentedRetrieveCandidates` | `cortext.graph_retrieval` | Log (`Debug`) | `rank1_active`, `zca_active` (plus per-event counts) | 4 flag states |
+| `GraphAugmentedRetrieveCandidates` | `cortext.graph_retrieval.*_unavailable` | Log (`Warn`/`Debug`) | `error_code` | bounded enum |
+| `Cortext` hydration | `cortext.api.*`, `cortext.encode`, `cortext.hydrate` | Span | bounded API/phase names | fixed |
+| `Cortext` hydration | `cortext.hydrate.blob_cache_{hits,misses}_total` | Counter | none | 1 each |
+| `Cortext` hydration | `cortext.evidence_budget.{fits,memories_trimmed,memories_dropped}_total` | Counter | none | 1 each |
+| `Cortext` hydration | hydration degradation warnings | Log (`Warn`) | `component` (`"cortext"`), `error_code` | bounded enum |
+
+Each telemetry attribute has an explicitly bounded discrete domain:
+
+* `backend` $\in \{\texttt{gemma2}\}$ (1 value).
+* `modality` $\in \{\texttt{text}, \texttt{audio}, \texttt{image}, \texttt{multimodal}\}$ (4 values).
+* `role` $\in \{\texttt{document}, \texttt{query}, \texttt{unspecified}\}$ (3 values).
+* `dim` $\in \{128, 256, 512, 768\}$ (4 supported Matryoshka dimensions).
+* `reason` $\in \{\texttt{non\_finite\_matrix}, \texttt{non\_finite\_eps}, \texttt{eigensolver\_failed}\}$ (3 failure modes on `cortext.retrieval.zca.rebuild_failed`).
+* `rank1_active` $\in \{\texttt{false}, \texttt{true}\}$ and `zca_active` $\in \{\texttt{false}, \texttt{true}\}$ (2 values each).
+* `error_code`: fixed closed enum of error categories (never raw exception text).
+
+**Cardinality invariants:** zero unbounded entity identifiers (`memory_id`,
+`signal_id`, `source_id`, or BLAKE3 blob keys), zero raw `e.what()` exception
+strings, and zero arbitrary continuous floating-point values are emitted as
+telemetry attributes. Continuous scalar quantities (such as $\varepsilon_{\text{eff}}$
+in `cortext.retrieval.zca_eps_eff`) are recorded strictly as histogram
+observations rather than attribute labels.

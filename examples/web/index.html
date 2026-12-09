@@ -14,14 +14,20 @@
           <span id="status">Loading module</span>
         </div>
 
+        <p class="note">
+          Browser EmbeddingGemma-2 inference requires the upcoming
+          <code>cortext.wasm</code> v3.0 Emscripten build (native builds are
+          the v3.0.0 shipping targets).
+        </p>
+
         <div class="row">
           <label class="field">
-            <span>AIST GGUF</span>
+            <span>EmbeddingGemma-2 GGUF (embeddinggemma-2-Q8_0.gguf)</span>
             <input id="model-file" type="file" accept=".gguf">
           </label>
           <label class="field">
-            <span>Late-interaction GGUF (AIST-87M-LI.gguf)</span>
-            <input id="li-model-file" type="file" accept=".gguf">
+            <span>Multimodal projector GGUF, optional (mmproj-embeddinggemma-2-Q8_0.gguf)</span>
+            <input id="mmproj-file" type="file" accept=".gguf">
           </label>
         </div>
 

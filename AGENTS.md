@@ -58,7 +58,7 @@ cortext is the memory engine powering augmem.ai for augmenting human and LLM mem
 - C++20-capable compiler and CMake are required by `README.md`, `CMakeLists.txt`, and `.github/workflows/build.yml`; SQLite is built from `third_party/sqlite`.
 - No hosted deployment target is defined in the repo.
 - The shipping artifact is a native shared/static library plus optional examples/tools built locally from `CMakeLists.txt`.
-- CI only verifies Linux native build/test on GitHub Actions in `.github/workflows/build.yml`.
+- GitHub Actions CI in `.github/workflows/build.yml` runs `ubuntu-native`, `macos-native` (embedded Metal), `arch-native`, `ubuntu-sanitizers` (ASan + UBSan), `ubuntu-gemma2-integration` (verified EmbeddingGemma-2 Q8_0 integration tests), and `model-manifest-check` (manifest schema/checksum verification, shard roundtrip, and Python unit tests).
 <!-- GSD:stack-end -->
 
 <!-- GSD:conventions-start source:CONVENTIONS.md -->

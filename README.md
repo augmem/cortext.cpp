@@ -193,7 +193,7 @@ Requirements:
 
 - C++20 compiler
 - CMake 3.16+
-- Git and Python 3 for dependency/model bootstrap
+- Git and Python 3.10+ for dependency/model bootstrap
 
 Standard Release build (auto-fetches `llama.cpp v1.1.0` via CMake FetchContent
 with static `libllama`/`libmtmd`/`libggml` and embedded Metal GPU on macOS):
@@ -699,12 +699,13 @@ working-memory state.
 
 ## WebAssembly
 
-Browser WASM support for EmbeddingGemma-2 (`llama.cpp` + `libmtmd` in
-Emscripten) is deferred to the `cortext.wasm` `v3.0` follow-up release. The
-core C++ WASM build script (`./build-wasm.sh`) and Node smoke test
-(`node tests/wasm/smoke.mjs build-wasm/dist/wasm`) cover the model-free engine
-and SQLite/VFS storage path; see [augmem/cortext.wasm](https://github.com/augmem/cortext.wasm)
-for browser package status.
+`EmbeddingGemma2Encoder` requires a native (non-Emscripten) build in `v3.0.0`
+(native C++, C, Python, Go, TypeScript/Node, and Dart builds are the `v3.0.0`
+shipping targets). Browser WebAssembly support for EmbeddingGemma-2
+(`llama.cpp` + `libmtmd` under Emscripten) is tracked as a post-`v3.0.0`
+follow-up in [augmem/cortext.wasm](https://github.com/augmem/cortext.wasm).
+`examples/web/` and `tests/wasm/smoke.mjs` are retained as the browser demo
+and smoke harness for that upcoming `cortext.wasm` `v3.0` Emscripten build.
 
 ## Tradeoffs
 

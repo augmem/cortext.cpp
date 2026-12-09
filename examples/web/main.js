@@ -1,11 +1,12 @@
 import createCortextModule from "../../build-wasm/dist/wasm/cortext.js";
+// Browser demo for the upcoming cortext.wasm v3.0 EmbeddingGemma-2 Emscripten build.
 // Thin demo wrapper (language package: github.com/augmem/cortext.wasm)
 import { CortextWasm } from "./cortext-wasm.js";
 
 const statusEl = document.querySelector("#status");
 const outputEl = document.querySelector("#output");
 const modelInput = document.querySelector("#model-file");
-const liModelInput = document.querySelector("#li-model-file");
+const mmprojInput = document.querySelector("#mmproj-file");
 const signalInput = document.querySelector("#signal");
 const mediaInput = document.querySelector("#media-file");
 const budgetInput = document.querySelector("#evidence-budget");
@@ -61,13 +62,13 @@ createButton.addEventListener("click", async () => {
     }
     const file = modelInput.files?.[0];
     if (file) {
-      setStatus("Loading model");
+      setStatus("Loading EmbeddingGemma-2 model");
       await runtime.writeModelFile(file);
     }
-    const liFile = liModelInput.files?.[0];
-    if (liFile) {
-      setStatus("Loading late-interaction model");
-      await runtime.writeLateInteractionModelFile(liFile);
+    const mmprojFile = mmprojInput.files?.[0];
+    if (mmprojFile) {
+      setStatus("Loading multimodal projector");
+      await runtime.writeMmprojFile(mmprojFile);
     }
     handle = runtime.createContext();
     processButton.disabled = false;

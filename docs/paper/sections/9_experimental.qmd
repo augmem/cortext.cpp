@@ -38,7 +38,13 @@ below is **100% zero-shot**.
 
 ## v3.0.0 Zero-Shot Benchmarks and Ablations {#sec-v3-benchmarks}
 
-Measured December 2026 on macOS arm64 (`feat/gemma2-modality-agnostic`).
+Measured December 2026 on macOS arm64 (`feat/gemma2-modality-agnostic`). The
+checkout-auditable aggregate JSON artifacts for this section are tracked at
+`docs/paper/artifacts/v3_gemma2_zca/qa_judge_summary.json` (end-to-end QA
+judge scores and latencies) and
+`docs/paper/artifacts/v3_gemma2_zca/retrieval_zca_ablation.json` (four-arm
+retrieval ablation config, arm means, paired diffs/CIs/McNemar $p$-values,
+LoCoMo categories, and ZCA latency summaries).
 
 ### End-to-End QA Protocol
 
@@ -113,7 +119,8 @@ real-image questions and is reported separately rather than conflated.
 
 Controlled C++ packet-retrieval ablation across text, image, and spoken-audio
 corpora (`--slots 1 --threads 2 --top-k 100 --retention natural
---evidence-budget-bytes 34800`, 100% zero-shot):
+--evidence-budget-bytes 34800`, 100% zero-shot; tracked aggregate report in
+`docs/paper/artifacts/v3_gemma2_zca/retrieval_zca_ablation.json`):
 
 | Benchmark / Slice | Metric | `v2.0.0` (`AIST_LI`) | `v3.0.0` Raw (`OPT_D512`) | `v3.0.0` Rank-1 (`RANK1_B70`) | **`v3.0.0` ZCA** | `ZCA` vs `v2.0.0` |
 |---|---|---:|---:|---:|---:|---:|
