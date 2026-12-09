@@ -184,14 +184,7 @@ jobs:
             tests/python
 
       - name: Type-check Python scripts
-        run: |
-          mypy \
-            scripts/download_model.py \
-            scripts/shard_model.py \
-            scripts/build_release_assets.py \
-            tools/centroid_vectors/build_gemma2_centroids.py \
-            tools/centroid_vectors/build_gemma2_standing_prototypes.py \
-            tests/python
+        run: mypy
 
       - name: Byte-compile Python scripts
         run: |

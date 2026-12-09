@@ -10,15 +10,18 @@ import hashlib
 import io
 import json
 import os
+import re
 import tarfile
 import tempfile
 import unittest
 import urllib.request
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 import build_release_assets
 import download_model
+import run_ltm_ranking_benchmark
 import shard_model
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -594,6 +597,108 @@ class BuildReleaseAssetsTests(unittest.TestCase):
                     self.assertEqual(member.gid, 0)
                     self.assertEqual(member.uname, "")
                     self.assertEqual(member.gname, "")
+
+
+class BenchmarkAndMetadataTests(unittest.TestCase):
+    """Hermetic unit tests for benchmark helpers and repository version SSOT."""
+
+    def test_resolve_model_path_env_and_unset_fallback(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cortext-bench-model-") as tmp:
+            root = Path(tmp)
+            fake_home = root / "home"
+            fake_home.mkdir()
+
+            explicit_model = root / "explicit.gguf"
+            explicit_model.write_bytes(b"gguf")
+            missing_model = root / "missing.gguf"
+
+            with mock.patch.dict(
+                os.environ,
+                {"CORTEXT_GEMMA2_MODEL_PATH": str(explicit_model)},
+                clear=False,
+            ):
+                self.assertEqual(
+                    run_ltm_ranking_benchmark.resolve_model_path(),
+                    explicit_model.resolve(),
+                )
+
+            with mock.patch.dict(
+                os.environ,
+                {"CORTEXT_GEMMA2_MODEL_PATH": str(missing_model)},
+                clear=False,
+            ):
+                with self.assertRaisesRegex(
+                    RuntimeError,
+                    r"CORTEXT_GEMMA2_MODEL_PATH is not a file",
+                ):
+                    run_ltm_ranking_benchmark.resolve_model_path()
+
+            env_without_model = {
+                k: v for k, v in os.environ.items() if k != "CORTEXT_GEMMA2_MODEL_PATH"
+            }
+            with (
+                mock.patch.dict(os.environ, env_without_model, clear=True),
+                mock.patch.object(Path, "home", return_value=fake_home),
+            ):
+                with self.assertRaisesRegex(
+                    RuntimeError,
+                    r"set CORTEXT_GEMMA2_MODEL_PATH",
+                ):
+                    run_ltm_ranking_benchmark.resolve_model_path()
+
+                cached_model = (
+                    fake_home
+                    / "Library"
+                    / "Caches"
+                    / "augmem"
+                    / "cortext"
+                    / "models"
+                    / "embeddinggemma-2-GGUF"
+                    / "embeddinggemma-2-Q8_0.gguf"
+                )
+                cached_model.parent.mkdir(parents=True)
+                cached_model.write_bytes(b"cached-gguf")
+                self.assertEqual(
+                    run_ltm_ranking_benchmark.resolve_model_path(),
+                    cached_model,
+                )
+
+    def test_pyproject_version_matches_cmake_and_manifest(self) -> None:
+        pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        in_project = False
+        pyproject_version: str | None = None
+        for raw_line in pyproject_text.splitlines():
+            line = raw_line.strip()
+            if line.startswith("[") and line.endswith("]"):
+                in_project = line == "[project]"
+                continue
+            if in_project:
+                match = re.match(r'^version\s*=\s*"([^"]+)"\s*(?:#.*)?$', line)
+                if match is not None:
+                    pyproject_version = match.group(1)
+                    break
+        self.assertIsNotNone(pyproject_version, "missing [project].version in pyproject.toml")
+        assert pyproject_version is not None
+
+        cmake_text = (REPO_ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+        cmake_match = re.search(
+            r"project\s*\(\s*cortext\s+VERSION\s+([0-9]+\.[0-9]+\.[0-9]+[^\s)]*)",
+            cmake_text,
+        )
+        self.assertIsNotNone(cmake_match, "missing project(cortext VERSION ...) in CMakeLists.txt")
+        assert cmake_match is not None
+        cmake_version = cmake_match.group(1)
+
+        manifest_data = json.loads(
+            (REPO_ROOT / "models" / "manifest.json").read_text(encoding="utf-8")
+        )
+        manifest_version = manifest_data["cortext_version"]
+
+        self.assertEqual(
+            build_release_assets.validate_version(pyproject_version), pyproject_version
+        )
+        self.assertEqual(pyproject_version, cmake_version)
+        self.assertEqual(pyproject_version, manifest_version)
 
 
 if __name__ == "__main__":

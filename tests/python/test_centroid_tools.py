@@ -15,12 +15,13 @@ from pathlib import Path
 try:
     import numpy as np
 
-    import build_gemma2_centroids
-    import build_gemma2_standing_prototypes
-
     HAS_NUMPY = True
 except ModuleNotFoundError:
     HAS_NUMPY = False
+
+if HAS_NUMPY:
+    import build_gemma2_centroids
+    import build_gemma2_standing_prototypes
 
 
 @unittest.skipUnless(HAS_NUMPY, "numpy is required for centroid tool tests")
