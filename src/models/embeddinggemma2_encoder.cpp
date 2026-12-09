@@ -336,6 +336,17 @@ ResolveThreadCount (int requested)
   return static_cast<int> (std::min<unsigned int> (hw, 8u));
 }
 
+int
+NextContextBucket (int needed_tokens)
+{
+  int bucket = kMinContextTokens;
+  while (bucket < needed_tokens && bucket < kMaxContextTokens)
+    {
+      bucket *= 2;
+    }
+  return std::min (bucket, kMaxContextTokens);
+}
+
 #endif // CORTEXT_ENABLE_EMBEDDINGGEMMA2
 
 } // namespace
@@ -547,7 +558,7 @@ struct EmbeddingGemma2Encoder::Impl
       }
     if (config.n_ctx <= 0)
       {
-        config.n_ctx = 4096;
+        config.n_ctx = kMinContextTokens;
       }
     config.n_ctx = std::clamp (config.n_ctx, kMinContextTokens, kMaxContextTokens);
     threads = ResolveThreadCount (config.n_threads);
@@ -633,16 +644,18 @@ struct EmbeddingGemma2Encoder::Impl
   }
 
   void
-  CreateContextLocked (int target_n_ctx)
+  CreateContextLocked (int target_n_ctx, bool force_full_batch = false)
   {
     const int ctx_size
         = std::clamp (target_n_ctx, kMinContextTokens, kMaxContextTokens);
     const int batch_size
-        = config.n_batch > 0 ? std::clamp (config.n_batch, 64, ctx_size)
-                             : ctx_size;
+        = (!force_full_batch && config.n_batch > 0)
+              ? std::clamp (config.n_batch, 64, ctx_size)
+              : ctx_size;
     const int ubatch_size
-        = config.n_ubatch > 0 ? std::clamp (config.n_ubatch, 64, batch_size)
-                              : batch_size;
+        = (!force_full_batch && config.n_ubatch > 0)
+              ? std::clamp (config.n_ubatch, 64, batch_size)
+              : batch_size;
 
     llama_context_params cparams = llama_context_default_params ();
     cparams.n_ctx = static_cast<uint32_t> (ctx_size);
@@ -670,6 +683,25 @@ struct EmbeddingGemma2Encoder::Impl
     lctx = next_ctx;
     current_n_ctx = ctx_size;
     current_n_batch = batch_size;
+  }
+
+  void
+  ExpandContextLocked (int needed_tokens)
+  {
+    const int target = NextContextBucket (needed_tokens);
+    if (target <= current_n_ctx)
+      {
+        return;
+      }
+    const int prev = current_n_ctx;
+    CreateContextLocked (target, /*force_full_batch=*/true);
+    telemetry::AddCounter ("cortext.encoder.gemma2.ctx_expansions_total", 1);
+    telemetry::LogInfo (
+        "cortext.encoder.gemma2.ctx_expanded",
+        { telemetry::Attribute::String ("cortext.encoder.backend", "gemma2"),
+          telemetry::Attribute::Int64 ("cortext.encoder.prev_n_ctx", prev),
+          telemetry::Attribute::Int64 ("cortext.encoder.n_ctx",
+                                       current_n_ctx) });
   }
 
   void
@@ -792,6 +824,17 @@ struct EmbeddingGemma2Encoder::Impl
           }
       }
 
+    // Auto-expand context in power-of-2 buckets up to kMaxContextTokens so
+    // short inputs keep minimal Metal/CPU compute buffers while long inputs
+    // still run in a single bidirectional batch matching llama-server.
+    if (static_cast<int> (tokens.size ()) > current_n_ctx
+        && current_n_ctx < kMaxContextTokens)
+      {
+        const int needed = std::min (static_cast<int> (tokens.size ()),
+                                     kMaxContextTokens);
+        ExpandContextLocked (needed);
+      }
+
     // Safely truncate over-length text to current_n_ctx, preserving trailing EOS.
     if (static_cast<int> (tokens.size ()) > current_n_ctx)
       {
@@ -903,10 +946,7 @@ struct EmbeddingGemma2Encoder::Impl
       }
     if (static_cast<int> (total_tokens) > current_n_ctx)
       {
-        const int expanded = std::min (
-            kMaxContextTokens,
-            std::max (static_cast<int> (total_tokens) + 64, current_n_ctx * 2));
-        CreateContextLocked (expanded);
+        ExpandContextLocked (static_cast<int> (total_tokens));
       }
 
     // Build ONE unified llama_batch_ext combining text tokens and encoded
@@ -1264,6 +1304,17 @@ int
 EmbeddingGemma2Encoder::NativeEmbeddingDim () const
 {
   return impl_->native_dim;
+}
+
+int
+EmbeddingGemma2Encoder::CurrentContextTokens () const
+{
+#if defined(CORTEXT_ENABLE_EMBEDDINGGEMMA2)
+  std::lock_guard<std::mutex> lock (impl_->mutex);
+  return impl_->current_n_ctx;
+#else
+  return 0;
+#endif
 }
 
 bool

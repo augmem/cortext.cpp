@@ -37,19 +37,20 @@ struct EmbeddingGemma2Config
   /// When empty, auto-detected as a sibling `mmproj-*.gguf` of `model_path`.
   std::string mmproj_path;
   /// @brief MRL output embedding dimensionality (128, 256, 512, or 768).
-  int output_dim = 768;
+  int output_dim = 512;
   /// @brief Number of transformer layers to offload to GPU (99 = all layers).
   int n_gpu_layers = 99;
   /// @brief Worker thread count (0 = automatic).
   int n_threads = 0;
-  /// @brief Context window in tokens (defaults to 4096; auto-expands up to 8192 for media).
-  int n_ctx = 4096;
+  /// @brief Initial context window in tokens (defaults to 512; auto-expands in
+  /// power-of-2 buckets up to 8192 for longer text or media).
+  int n_ctx = 512;
   /// @brief Logical batch size (0 = match n_ctx).
   int n_batch = 0;
   /// @brief Physical micro-batch size (0 = match n_batch; must cover sequence for non-causal attention).
   int n_ubatch = 0;
-  /// @brief Vision soft-token budget upper bound (0 = model metadata default / 280).
-  int image_max_tokens = 0;
+  /// @brief Vision soft-token budget upper bound (default 70; 0 = model metadata default / 280).
+  int image_max_tokens = 70;
   /// @brief Vision soft-token budget lower bound (0 = model metadata default).
   int image_min_tokens = 0;
   /// @brief Defer loading mmproj until the first image or audio encode call.
@@ -112,6 +113,7 @@ public:
   int EmbeddingDim () const override;
   std::string_view BackendName () const override;
   int NativeEmbeddingDim () const;
+  int CurrentContextTokens () const;
   bool IsMmprojLoaded () const;
 
   void EncodeText (const std::string &text,

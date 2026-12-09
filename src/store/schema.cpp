@@ -95,6 +95,12 @@ BaselineStatements (int embedding_dim)
           "BaselineStatements requires embedding_dim > 0");
     }
   const std::string dim_str = std::to_string (embedding_dim);
+  // Keep 256d baseline DDL identical to the legacy migration chain (tested by
+  // tests/schema_baseline.test.cpp). Non-256d stores (e.g. 512d/768d) use a
+  // smaller 128-row vec0 chunk so small/medium DBs avoid a 4-6 MiB empty floor.
+  const std::string vec_chunk_opt
+      = embedding_dim == 256 ? std::string ()
+                             : std::string (", chunk_size=128");
   return {
       // ------------------------------------------------------------------
       // Object store payloads (sqlite-objstore) and episodes
@@ -223,14 +229,12 @@ BaselineStatements (int embedding_dim)
       "CREATE VIRTUAL TABLE embeddings USING vec0("
       "embedding_id INTEGER PRIMARY KEY,"
       "embedding float[" + dim_str + "],"
-      "+created_at integer"
-      ")",
+      "+created_at integer" + vec_chunk_opt + ")",
       "CREATE VIRTUAL TABLE current_memory_embeddings USING vec0("
       "memory_id INTEGER PRIMARY KEY,"
       "embedding float[" + dim_str + "],"
       "+embedding_id INTEGER,"
-      "+created_at INTEGER"
-      ")",
+      "+created_at INTEGER" + vec_chunk_opt + ")",
 
       // ------------------------------------------------------------------
       // Long-term graph memory edges

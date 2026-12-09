@@ -99,7 +99,29 @@ TEST_CASE ("EmbeddingGemma2Config parses env vars and auto-detects sibling mmpro
     cortext::testing::ScopedEnvVar m ("CORTEXT_GEMMA2_MODEL_PATH",
                                       fake_model.string ());
     cortext::testing::ScopedEnvVar mp ("CORTEXT_GEMMA2_MMPROJ_PATH");
-    cortext::testing::ScopedEnvVar dim ("CORTEXT_EMBEDDING_DIM", "512");
+    cortext::testing::ScopedEnvVar dim ("CORTEXT_EMBEDDING_DIM");
+    cortext::testing::ScopedEnvVar ngl ("CORTEXT_GEMMA2_GPU_LAYERS");
+    cortext::testing::ScopedEnvVar thr ("CORTEXT_GEMMA2_THREADS");
+    cortext::testing::ScopedEnvVar ctx ("CORTEXT_GEMMA2_CTX");
+    cortext::testing::ScopedEnvVar imax ("CORTEXT_GEMMA2_IMAGE_MAX_TOKENS");
+    cortext::testing::ScopedEnvVar lazy ("CORTEXT_GEMMA2_LAZY_MMPROJ");
+    cortext::testing::ScopedEnvVar mode ("CORTEXT_GEMMA2_PROMPT_MODE");
+
+    const auto defaults = EmbeddingGemma2Config::FromEnvironment ();
+    REQUIRE (defaults.model_path == fake_model.string ());
+    REQUIRE (defaults.mmproj_path == fake_mmproj.string ());
+    REQUIRE (defaults.output_dim == 512);
+    REQUIRE (defaults.n_ctx == 512);
+    REQUIRE (defaults.image_max_tokens == 70);
+    REQUIRE (defaults.lazy_mmproj == true);
+    REQUIRE (defaults.prompt_mode == EmbeddingGemma2PromptMode::Asymmetric);
+  }
+
+  {
+    cortext::testing::ScopedEnvVar m ("CORTEXT_GEMMA2_MODEL_PATH",
+                                      fake_model.string ());
+    cortext::testing::ScopedEnvVar mp ("CORTEXT_GEMMA2_MMPROJ_PATH");
+    cortext::testing::ScopedEnvVar dim ("CORTEXT_EMBEDDING_DIM", "768");
     cortext::testing::ScopedEnvVar ngl ("CORTEXT_GEMMA2_GPU_LAYERS", "32");
     cortext::testing::ScopedEnvVar thr ("CORTEXT_GEMMA2_THREADS", "4");
     cortext::testing::ScopedEnvVar ctx ("CORTEXT_GEMMA2_CTX", "2048");
@@ -111,13 +133,24 @@ TEST_CASE ("EmbeddingGemma2Config parses env vars and auto-detects sibling mmpro
     const auto cfg = EmbeddingGemma2Config::FromEnvironment ();
     REQUIRE (cfg.model_path == fake_model.string ());
     REQUIRE (cfg.mmproj_path == fake_mmproj.string ());
-    REQUIRE (cfg.output_dim == 512);
+    REQUIRE (cfg.output_dim == 768);
     REQUIRE (cfg.n_gpu_layers == 32);
     REQUIRE (cfg.n_threads == 4);
     REQUIRE (cfg.n_ctx == 2048);
     REQUIRE (cfg.image_max_tokens == 140);
     REQUIRE (cfg.lazy_mmproj == false);
     REQUIRE (cfg.prompt_mode == EmbeddingGemma2PromptMode::Raw);
+  }
+
+  {
+    cortext::testing::ScopedEnvVar m ("CORTEXT_GEMMA2_MODEL_PATH",
+                                      fake_model.string ());
+    cortext::testing::ScopedEnvVar dim ("CORTEXT_EMBEDDING_DIM", "256");
+    cortext::testing::ScopedEnvVar imax ("CORTEXT_GEMMA2_IMAGE_MAX_TOKENS",
+                                         "0");
+    const auto cfg = EmbeddingGemma2Config::FromEnvironment ();
+    REQUIRE (cfg.output_dim == 256);
+    REQUIRE (cfg.image_max_tokens == 0);
   }
 
   std::filesystem::remove_all (tmp_dir);
@@ -155,6 +188,21 @@ TEST_CASE ("ApplyMigrations creates dynamic vec0 tables for arbitrary dimensions
           "WHERE embedding MATCH ? AND k = 1",
           { vec });
       REQUIRE (rows.size () == 1);
+
+      const auto ddl_rows = store->Execute (
+          "SELECT sql FROM sqlite_schema "
+          "WHERE type = 'table' AND name = 'embeddings'",
+          {});
+      REQUIRE (ddl_rows.size () == 1);
+      const auto ddl = std::any_cast<std::string> (ddl_rows[0].at ("sql"));
+      if (dim == 256)
+        {
+          REQUIRE (ddl.find ("chunk_size=128") == std::string::npos);
+        }
+      else
+        {
+          REQUIRE (ddl.find ("chunk_size=128") != std::string::npos);
+        }
     }
 }
 
@@ -293,7 +341,119 @@ TEST_CASE ("EmbeddingGemma2Encoder native inference, MRL, lazy mmproj, and "
     x /= n256;
   REQUIRE (DotProduct (doc_emb_256, manual_slice) > 0.9999f);
 
-  // End-to-end Cortext 768d ingest + ephemeral retrieval with gemma2 (no AIST-LI).
+  // Default 512d encoder starts at n_ctx=512, auto-expands in power-of-2
+  // buckets with >=0.9999 cosine parity against a fixed n_ctx=4096 encoder,
+  // and uses image_max_tokens=70 by default.
+  {
+    EmbeddingGemma2Config cfg_dyn;
+    cfg_dyn.model_path = model_path.string ();
+    REQUIRE (cfg_dyn.output_dim == 512);
+    REQUIRE (cfg_dyn.n_ctx == 512);
+    REQUIRE (cfg_dyn.image_max_tokens == 70);
+
+    EmbeddingGemma2Config cfg_ref = cfg_dyn;
+    cfg_ref.n_ctx = 4096;
+
+    EmbeddingGemma2Encoder enc_dyn (cfg_dyn);
+    EmbeddingGemma2Encoder enc_ref (cfg_ref);
+    REQUIRE (enc_dyn.EmbeddingDim () == 512);
+    REQUIRE (enc_dyn.CurrentContextTokens () == 512);
+    REQUIRE (enc_ref.CurrentContextTokens () == 4096);
+
+    // Short text keeps n_ctx=512 and matches reference >= 0.9999.
+    std::vector<float> short_dyn, short_ref;
+    const std::string short_text
+        = "The northern lights are caused by charged particles from the sun.";
+    enc_dyn.EncodeText (short_text, short_dyn, EncodeRole::Document);
+    enc_ref.EncodeText (short_text, short_ref, EncodeRole::Document);
+    REQUIRE (enc_dyn.CurrentContextTokens () == 512);
+    REQUIRE (short_dyn.size () == 512);
+    REQUIRE (DotProduct (short_dyn, short_ref) >= 0.9999f);
+
+    // Medium-long text (>512 tokens, <1024 tokens) auto-expands to 1024 and
+    // matches reference >= 0.9999.
+    std::string med_text;
+    for (int i = 0; i < 120; ++i)
+      {
+        med_text += "aurora borealis geomagnetic storm solar wind ";
+      }
+    std::vector<float> med_dyn, med_ref;
+    enc_dyn.EncodeText (med_text, med_dyn, EncodeRole::Document);
+    enc_ref.EncodeText (med_text, med_ref, EncodeRole::Document);
+    REQUIRE (enc_dyn.CurrentContextTokens () == 1024);
+    REQUIRE (DotProduct (med_dyn, med_ref) >= 0.9999f);
+
+    // Longer text (>1024 tokens, <2048 tokens) auto-expands to 2048 and
+    // matches reference >= 0.9999.
+    std::string long_text_2k;
+    for (int i = 0; i < 250; ++i)
+      {
+        long_text_2k += "aurora borealis geomagnetic storm solar wind ";
+      }
+    std::vector<float> long2k_dyn, long2k_ref;
+    enc_dyn.EncodeText (long_text_2k, long2k_dyn, EncodeRole::Document);
+    enc_ref.EncodeText (long_text_2k, long2k_ref, EncodeRole::Document);
+    REQUIRE (enc_dyn.CurrentContextTokens () == 2048);
+    REQUIRE (DotProduct (long2k_dyn, long2k_ref) >= 0.9999f);
+
+    // Image and audio parity at 512d default (image_max_tokens=70).
+    std::vector<float> img_dyn, img_ref, aud_dyn, aud_ref;
+    enc_dyn.EncodeImage (rgb.data (), 64, 64, 3, img_dyn, EncodeRole::Document);
+    enc_ref.EncodeImage (rgb.data (), 64, 64, 3, img_ref, EncodeRole::Document);
+    REQUIRE (DotProduct (img_dyn, img_ref) >= 0.9999f);
+
+    enc_dyn.EncodeAudio (pcm.data (), pcm.size (), aud_dyn,
+                         EncodeRole::Document);
+    enc_ref.EncodeAudio (pcm.data (), pcm.size (), aud_ref,
+                         EncodeRole::Document);
+    REQUIRE (DotProduct (aud_dyn, aud_ref) >= 0.9999f);
+  }
+
+  // End-to-end Cortext default 512d ingest + ephemeral retrieval + blob LRU cache.
+  {
+    cortext::testing::ScopedEnvVar enc_var ("CORTEXT_ENCODER", "gemma2");
+    cortext::testing::ScopedEnvVar mod_var ("CORTEXT_GEMMA2_MODEL_PATH",
+                                            model_path.string ());
+    cortext::testing::ScopedEnvVar dim_var ("CORTEXT_EMBEDDING_DIM");
+
+    auto store = std::shared_ptr<Store> (SQLiteStore::Create (":memory:"));
+    Cortext::Config ctx_cfg;
+    ctx_cfg.signal_filter_text_enabled = false;
+    ctx_cfg.signal_filter_image_enabled = false;
+    ctx_cfg.signal_filter_audio_enabled = false;
+
+    auto engine = Cortext::Create (ctx_cfg, store);
+    auto c1 = engine->ProcessText (
+        "The northern lights are caused by solar wind hitting the magnetosphere.",
+        "src/test", Retention::Durable);
+    REQUIRE (c1.embedding.size () == 512);
+
+    auto q1 = engine->ProcessText ("What causes the northern lights?",
+                                   "src/test", Retention::Ephemeral);
+    REQUIRE (q1.embedding.size () == 512);
+    REQUIRE_FALSE (q1.retrieved_memory.empty ());
+
+    // Repeat query serves cached blobs with zero misses.
+    auto q2 = engine->ProcessText ("What causes the northern lights?",
+                                   "src/test", Retention::Ephemeral);
+    REQUIRE (q2.output.operation_ms.at ("Cortext.blob_cache_hits") > 0.0);
+    REQUIRE (q2.output.operation_ms.at ("Cortext.blob_cache_misses") == 0.0);
+
+    // Reset clears the blob LRU cache cleanly.
+    engine->Reset ();
+    auto q3 = engine->ProcessText ("What causes the northern lights?",
+                                   "src/test", Retention::Ephemeral);
+    REQUIRE (q3.output.operation_ms.at ("Cortext.blob_cache_misses") > 0.0);
+
+    const auto pin_rows = store->Execute (
+        "SELECT fingerprint FROM cortext_embedding_model_pin WHERE id = 1", {});
+    REQUIRE (pin_rows.size () == 1);
+    const auto pin
+        = std::any_cast<std::string> (pin_rows[0].at ("fingerprint"));
+    REQUIRE (pin.find (":dim512") != std::string::npos);
+  }
+
+  // End-to-end Cortext explicit 768d override ingest + ephemeral retrieval.
   {
     cortext::testing::ScopedEnvVar enc_var ("CORTEXT_ENCODER", "gemma2");
     cortext::testing::ScopedEnvVar mod_var ("CORTEXT_GEMMA2_MODEL_PATH",
