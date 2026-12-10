@@ -2,14 +2,13 @@
 #include "cortext/internal/text_payload.hpp"
 
 #include "constructive_recall_internal.hpp"
-#include "cross_modal_index_internal.hpp"
 #include "historical_surface_search_cache_internal.hpp"
 #include "family_embedding_features_internal.hpp"
-#include "../store/memory_text_index_internal.hpp"
 #include "retrieval_trace_state.hpp"
 #include "member_vector_index_internal.hpp"
 #include "standing_memory_internal.hpp"
 #include "temporal_seed_internal.hpp"
+#include "zca_whitening_internal.hpp"
 #include "cortext/core/knobs.hpp"
 #include "cortext/core/utils.hpp"
 #include "cortext/processor/operation_context.hpp"
@@ -18,7 +17,6 @@
 #include "cortext/telemetry/telemetry.hpp"
 #include "../contiguity_internal.hpp"
 #include "../experimental_env.hpp"
-#include "../models/aist_late_interaction.hpp"
 
 #include <algorithm>
 #include <array>
@@ -136,6 +134,144 @@ Cosine (const Eigen::VectorXf &a, const Eigen::VectorXf &b)
       return 0.0;
     }
   return static_cast<double> (a.dot (b)) / denom;
+}
+
+struct Rank1AnisotropyProjection
+{
+  Eigen::VectorXf mu_hat;
+  Eigen::VectorXf q_proj;
+  double beta = 0.0;
+  double q_proj_dot_mu = 0.0;
+  double beta_quad = 0.0; // beta * (2 - beta)
+};
+
+template <typename Derived>
+double
+CosineCentered (const Rank1AnisotropyProjection &proj,
+                const Eigen::MatrixBase<Derived> &target)
+{
+  if (proj.q_proj.size () == 0 || target.size () != proj.q_proj.size ())
+    {
+      return 0.0;
+    }
+  const double dot_qv = static_cast<double> (proj.q_proj.dot (target));
+  const double dot_muv = static_cast<double> (proj.mu_hat.dot (target));
+  const double norm_sq = static_cast<double> (target.squaredNorm ());
+  const double num = dot_qv - proj.beta * dot_muv * proj.q_proj_dot_mu;
+  const double denom_sq = norm_sq - proj.beta_quad * dot_muv * dot_muv;
+  if (!std::isfinite (denom_sq) || !(denom_sq > 1e-12) || !std::isfinite (num))
+    {
+      return 0.0;
+    }
+  const double score = num / std::sqrt (denom_sq);
+  return std::isfinite (score) ? score : 0.0;
+}
+
+bool
+TryBuildRank1Projection (const ProcessorContext &p_ctx,
+                         const Eigen::VectorXf &query, double beta,
+                         Rank1AnisotropyProjection &out)
+{
+  if (beta <= 0.0 || query.size () <= 0)
+    {
+      return false;
+    }
+  const double clamped_beta = std::clamp (beta, 0.0, 1.0);
+  if (!historical_surface_search_cache_internal::TryUnitMean (
+          p_ctx, static_cast<int> (query.size ()), out.mu_hat))
+    {
+      return false;
+    }
+  const float q_dot_mu = out.mu_hat.dot (query);
+  Eigen::VectorXf q_prime
+      = query - static_cast<float> (clamped_beta) * q_dot_mu * out.mu_hat;
+  const float q_prime_norm = q_prime.norm ();
+  if (!std::isfinite (q_prime_norm) || q_prime_norm <= 1e-6f)
+    {
+      return false;
+    }
+  out.q_proj = q_prime / q_prime_norm;
+  out.beta = clamped_beta;
+  out.q_proj_dot_mu = static_cast<double> (out.q_proj.dot (out.mu_hat));
+  out.beta_quad = clamped_beta * (2.0 - clamped_beta);
+  return true;
+}
+
+inline float
+CosineDistanceToUnitQuery (const Eigen::VectorXf &unit_query,
+                           const internal::SharedEmbedding &target)
+{
+  const float n = target.Norm ();
+  if (!std::isfinite (n) || n <= 1e-9f)
+    {
+      return 2.0f;
+    }
+  return 1.0f - (unit_query.dot (target.View ()) / n);
+}
+
+template <typename EmbeddingAccessor, typename TieBreakLess>
+std::unordered_map<std::size_t, double>
+ApplyZcaStage2Rescore (
+    std::vector<historical_surface_search_cache_internal::RankedEntry> &ranked,
+    const zca_whitening_internal::QueryProjection &zca,
+    std::size_t stage1_top_k, int embedding_dim,
+    EmbeddingAccessor &&embedding_of, TieBreakLess &&tie_break_less,
+    double *zca_rescore_ms)
+{
+  std::unordered_map<std::size_t, double> zca_scores;
+  if (ranked.empty () || !zca.state || !zca.state->valid || embedding_dim <= 0)
+    {
+      return zca_scores;
+    }
+
+  const auto by_stage1 = [&tie_break_less] (
+      const historical_surface_search_cache_internal::RankedEntry &a,
+      const historical_surface_search_cache_internal::RankedEntry &b) {
+    if (a.distance != b.distance)
+      {
+        return a.distance < b.distance;
+      }
+    return tie_break_less (a.index, b.index);
+  };
+
+  const std::size_t k_s1 = std::min (ranked.size (), stage1_top_k);
+  if (k_s1 < ranked.size ())
+    {
+      std::nth_element (ranked.begin (),
+                        ranked.begin () + static_cast<std::ptrdiff_t> (k_s1),
+                        ranked.end (), by_stage1);
+    }
+
+  const auto rescore_started = std::chrono::steady_clock::now ();
+  Eigen::MatrixXf cols (embedding_dim, static_cast<Eigen::Index> (k_s1));
+  for (std::size_t j = 0; j < k_s1; ++j)
+    {
+      cols.col (static_cast<Eigen::Index> (j))
+          = embedding_of (ranked[j].index);
+    }
+  std::vector<double> scores;
+  zca_whitening_internal::ScoreColumns (zca, cols, scores);
+  if (zca_rescore_ms != nullptr)
+    {
+      *zca_rescore_ms += std::chrono::duration<double, std::milli> (
+                             std::chrono::steady_clock::now ()
+                             - rescore_started)
+                             .count ();
+    }
+
+  zca_scores.reserve (k_s1);
+  for (std::size_t j = 0; j < k_s1; ++j)
+    {
+      zca_scores.emplace (ranked[j].index, scores[j]);
+      ranked[j].distance = 1.0f - static_cast<float> (scores[j]);
+    }
+  // Keep any non-rescored tail strictly after all Stage-2 rescored entries
+  // (Stage-2 distance lies in [0, 2]; tail lies in [3, +inf)).
+  for (std::size_t j = k_s1; j < ranked.size (); ++j)
+    {
+      ranked[j].distance = 3.0f + std::max (0.0f, ranked[j].distance);
+    }
+  return zca_scores;
 }
 
 bool
@@ -464,7 +600,12 @@ std::optional<std::vector<std::map<std::string, std::any>>>
 LoadHistoricalSeedRowsFromCache (
     const ProcessorContext &p_ctx, const Eigen::VectorXf &query_embedding,
     long long exclusion_ts, int candidate_limit,
-    double duplicate_threshold, SeedCacheProfile *profile)
+    double duplicate_threshold, SeedCacheProfile *profile,
+    const Rank1AnisotropyProjection *anisotropy = nullptr,
+    double *rank1_proj_ms = nullptr,
+    const zca_whitening_internal::QueryProjection *zca = nullptr,
+    std::size_t zca_stage1_top_k = zca_whitening_internal::kStage1MinCandidates,
+    double *zca_rescore_ms = nullptr)
 {
   const auto state
       = historical_surface_search_cache_internal::Find (p_ctx);
@@ -487,8 +628,23 @@ LoadHistoricalSeedRowsFromCache (
       distance_scratch.resize (embedding_count);
       for (std::size_t index = 0; index < embedding_count; ++index)
         distance_scratch[index]
-            = historical_surface_search_cache_internal::RowSquaredDistance (
-                state->entries[index].embedding, query_embedding);
+            = zca != nullptr
+                  ? CosineDistanceToUnitQuery (
+                        zca->q_ann, state->entries[index].embedding)
+                  : anisotropy != nullptr
+                        ? (1.0f
+                           - static_cast<float> (CosineCentered (
+                               *anisotropy,
+                               state->entries[index].embedding.View ())))
+                        : historical_surface_search_cache_internal::
+                              RowSquaredDistance (
+                                  state->entries[index].embedding,
+                                  query_embedding);
+      if (zca == nullptr && anisotropy != nullptr && rank1_proj_ms != nullptr)
+        *rank1_proj_ms += std::chrono::duration<double, std::milli> (
+                              std::chrono::steady_clock::now ()
+                              - distance_started)
+                              .count ();
       profile->distance_rows += embedding_count;
       AddSeedCachePhaseTime (profile, &SeedCacheProfile::distance_ms,
                              distance_started);
@@ -546,14 +702,44 @@ LoadHistoricalSeedRowsFromCache (
       const auto distance_started = std::chrono::steady_clock::now ();
       for (auto &candidate : ranked)
         {
-          candidate.distance = historical_surface_search_cache_internal::
-              RowBlockSquaredDistance (state->entries[candidate.index].embedding,
-                                       query_embedding);
+          candidate.distance
+              = zca != nullptr
+                    ? CosineDistanceToUnitQuery (
+                          zca->q_ann, state->entries[candidate.index].embedding)
+                    : anisotropy != nullptr
+                          ? (1.0f
+                             - static_cast<float> (CosineCentered (
+                                 *anisotropy,
+                                 state->entries[candidate.index]
+                                     .embedding.View ())))
+                          : historical_surface_search_cache_internal::
+                                RowBlockSquaredDistance (
+                                    state->entries[candidate.index].embedding,
+                                    query_embedding);
         }
+      if (zca == nullptr && anisotropy != nullptr && rank1_proj_ms != nullptr)
+        *rank1_proj_ms += std::chrono::duration<double, std::milli> (
+                              std::chrono::steady_clock::now ()
+                              - distance_started)
+                              .count ();
       if (profile)
         profile->distance_rows += ranked.size ();
       AddSeedCachePhaseTime (profile, &SeedCacheProfile::distance_ms,
                              distance_started);
+    }
+  std::unordered_map<std::size_t, double> zca_scores;
+  if (zca != nullptr)
+    {
+      zca_scores = ApplyZcaStage2Rescore (
+          ranked, *zca, zca_stage1_top_k, embedding_dim,
+          [&state] (std::size_t idx) {
+            return state->entries[idx].embedding.View ();
+          },
+          [&state] (std::size_t a, std::size_t b) {
+            return state->entries[a].embedding_id
+                   < state->entries[b].embedding_id;
+          },
+          zca_rescore_ms);
     }
   auto by_distance = [&state] (
                          const historical_surface_search_cache_internal::RankedEntry &a,
@@ -600,11 +786,18 @@ LoadHistoricalSeedRowsFromCache (
         {
           continue;
         }
-      rows.push_back (
-          { { "memory_id", eligible_reference->memory_id },
-            { "embedding_id", entry.embedding_id },
-            { "start_ts", eligible_reference->start_ts },
-            { "embedding", ToFloatVector (entry.embedding) } });
+      std::map<std::string, std::any> row {
+        { "memory_id", eligible_reference->memory_id },
+        { "embedding_id", entry.embedding_id },
+        { "start_ts", eligible_reference->start_ts },
+        { "embedding", ToFloatVector (entry.embedding) }
+      };
+      if (const auto zca_it = zca_scores.find (candidate.index);
+          zca_it != zca_scores.end ())
+        {
+          row.emplace ("zca_score", zca_it->second);
+        }
+      rows.push_back (std::move (row));
     }
   AddSeedCachePhaseTime (profile, &SeedCacheProfile::rows_ms, rows_started);
   return rows;
@@ -618,7 +811,12 @@ LoadCurrentSeedRowsFromCacheRoute (
     double duplicate_threshold, SeedCacheProfile *profile,
     bool sparse_route_enabled,
     bool sqlite_sparse_route_enabled,
-    std::size_t sparse_route_capacity)
+    std::size_t sparse_route_capacity,
+    const Rank1AnisotropyProjection *anisotropy = nullptr,
+    double *rank1_proj_ms = nullptr,
+    const zca_whitening_internal::QueryProjection *zca = nullptr,
+    std::size_t zca_stage1_top_k = zca_whitening_internal::kStage1MinCandidates,
+    double *zca_rescore_ms = nullptr)
 {
   const auto state
       = historical_surface_search_cache_internal::Find (p_ctx);
@@ -668,12 +866,15 @@ LoadCurrentSeedRowsFromCacheRoute (
                   = sqlite_route->ActivationSearchNodeBudget ();
             }
         }
+      const std::size_t route_k
+          = zca != nullptr
+                ? std::max (sparse_route_capacity, zca_stage1_top_k)
+                : sparse_route_capacity;
       const auto memory_ids = sqlite_route
                                   ? sqlite_route->SearchActivated (
                                       query_embedding)
                               : route
-                                  ? route->Search (query_embedding,
-                                                   sparse_route_capacity)
+                                  ? route->Search (query_embedding, route_k)
                                   : std::nullopt;
       if (!memory_ids)
         {
@@ -712,13 +913,32 @@ LoadCurrentSeedRowsFromCacheRoute (
 
   const auto distance_started = std::chrono::steady_clock::now ();
   auto &distance_scratch = state->distance_scratch;
-  if (!use_sparse_route)
+  if (!use_sparse_route && zca == nullptr)
     {
       distance_scratch.resize (entry_count);
-      for (std::size_t index = 0; index < entry_count; ++index)
-        distance_scratch[index]
-            = (state->current_entries[index].embedding.View () - query_embedding)
-                  .squaredNorm ();
+      if (anisotropy != nullptr)
+        {
+          const auto rescore_started = std::chrono::steady_clock::now ();
+          for (std::size_t index = 0; index < entry_count; ++index)
+            distance_scratch[index]
+                = 1.0f
+                  - static_cast<float> (CosineCentered (
+                      *anisotropy,
+                      state->current_entries[index].embedding.View ()));
+          if (rank1_proj_ms != nullptr)
+            *rank1_proj_ms += std::chrono::duration<double, std::milli> (
+                                  std::chrono::steady_clock::now ()
+                                  - rescore_started)
+                                  .count ();
+        }
+      else
+        {
+          for (std::size_t index = 0; index < entry_count; ++index)
+            distance_scratch[index]
+                = (state->current_entries[index].embedding.View ()
+                   - query_embedding)
+                      .squaredNorm ();
+        }
     }
   if (profile)
     profile->distance_rows
@@ -732,6 +952,7 @@ LoadCurrentSeedRowsFromCacheRoute (
                                    : entry_count);
   const std::size_t eligibility_count
       = use_sparse_route ? candidate_indices.size () : entry_count;
+  const auto sparse_rescore_started = std::chrono::steady_clock::now ();
   for (std::size_t candidate_index = 0;
        candidate_index < eligibility_count; ++candidate_index)
     {
@@ -751,11 +972,25 @@ LoadCurrentSeedRowsFromCacheRoute (
       if (surface.kind != "LONG_TERM" || !surface.vector_seed_eligible
           || surface.start_ts >= exclusion_ts)
         continue;
-      ranked.push_back (
-          { index, use_sparse_route
-                       ? (entry.embedding.View () - query_embedding).squaredNorm ()
-                       : distance_scratch[index] });
+      const float distance
+          = zca != nullptr
+                ? CosineDistanceToUnitQuery (zca->q_ann, entry.embedding)
+                : use_sparse_route
+                      ? (anisotropy != nullptr
+                             ? (1.0f
+                                - static_cast<float> (CosineCentered (
+                                    *anisotropy, entry.embedding.View ())))
+                             : (entry.embedding.View () - query_embedding)
+                                   .squaredNorm ())
+                      : distance_scratch[index];
+      ranked.push_back ({ index, distance });
     }
+  if (use_sparse_route && zca == nullptr && anisotropy != nullptr
+      && rank1_proj_ms != nullptr)
+    *rank1_proj_ms += std::chrono::duration<double, std::milli> (
+                          std::chrono::steady_clock::now ()
+                          - sparse_rescore_started)
+                          .count ();
   if (profile)
     {
       profile->eligibility_rows += eligibility_count;
@@ -769,6 +1004,20 @@ LoadCurrentSeedRowsFromCacheRoute (
   if (use_sparse_route
       && ranked.size () < static_cast<std::size_t> (candidate_limit))
     return std::nullopt;
+  std::unordered_map<std::size_t, double> zca_scores;
+  if (zca != nullptr)
+    {
+      zca_scores = ApplyZcaStage2Rescore (
+          ranked, *zca, zca_stage1_top_k, embedding_dim,
+          [&state] (std::size_t idx) {
+            return state->current_entries[idx].embedding.View ();
+          },
+          [&state] (std::size_t a, std::size_t b) {
+            return state->current_entries[a].memory_id
+                   < state->current_entries[b].memory_id;
+          },
+          zca_rescore_ms);
+    }
   auto by_distance = [&state] (
                          const historical_surface_search_cache_internal::RankedEntry &a,
                          const historical_surface_search_cache_internal::RankedEntry &b) {
@@ -815,11 +1064,18 @@ LoadCurrentSeedRowsFromCacheRoute (
           return std::nullopt;
         }
       const auto &surface = p_ctx.retrieval_surface_cache[surface_it->second];
-      rows.push_back (
-          { { "memory_id", entry.memory_id },
-            { "embedding_id", entry.embedding_id },
-            { "start_ts", surface.start_ts },
-            { "embedding", ToFloatVector (entry.embedding) } });
+      std::map<std::string, std::any> row {
+        { "memory_id", entry.memory_id },
+        { "embedding_id", entry.embedding_id },
+        { "start_ts", surface.start_ts },
+        { "embedding", ToFloatVector (entry.embedding) }
+      };
+      if (const auto zca_it = zca_scores.find (candidate.index);
+          zca_it != zca_scores.end ())
+        {
+          row.emplace ("zca_score", zca_it->second);
+        }
+      rows.push_back (std::move (row));
     }
   AddSeedCachePhaseTime (profile, &SeedCacheProfile::rows_ms, rows_started);
   return rows;
@@ -841,13 +1097,19 @@ LoadCurrentSeedRowsFromCache (
     double duplicate_threshold, SeedCacheProfile *profile,
     bool sparse_route_enabled,
     bool sqlite_sparse_route_enabled,
-    std::size_t sparse_route_capacity)
+    std::size_t sparse_route_capacity,
+    const Rank1AnisotropyProjection *anisotropy = nullptr,
+    double *rank1_proj_ms = nullptr,
+    const zca_whitening_internal::QueryProjection *zca = nullptr,
+    std::size_t zca_stage1_top_k = zca_whitening_internal::kStage1MinCandidates,
+    double *zca_rescore_ms = nullptr)
 {
   auto rows = LoadCurrentSeedRowsFromCacheRoute (
       store, p_ctx, query_embedding, exclusion_ts, candidate_limit,
       duplicate_threshold, profile,
       sparse_route_enabled, sqlite_sparse_route_enabled,
-      sparse_route_capacity);
+      sparse_route_capacity, anisotropy, rank1_proj_ms, zca, zca_stage1_top_k,
+      zca_rescore_ms);
   if (rows || !sparse_route_enabled)
     return rows;
   if (profile)
@@ -855,14 +1117,20 @@ LoadCurrentSeedRowsFromCache (
   return LoadCurrentSeedRowsFromCacheRoute (
       store, p_ctx, query_embedding, exclusion_ts, candidate_limit,
       duplicate_threshold, profile, false, false,
-      sparse_route_capacity);
+      sparse_route_capacity, anisotropy, rank1_proj_ms, zca, zca_stage1_top_k,
+      zca_rescore_ms);
 }
 
 std::optional<std::vector<std::map<std::string, std::any>>>
 LoadCurrentSeedRowsFromProcessorSurface (
     const ProcessorContext &p_ctx, const Eigen::VectorXf &query_embedding,
     long long exclusion_ts, int candidate_limit,
-    double duplicate_threshold)
+    double duplicate_threshold,
+    const Rank1AnisotropyProjection *anisotropy = nullptr,
+    double *rank1_proj_ms = nullptr,
+    const zca_whitening_internal::QueryProjection *zca = nullptr,
+    std::size_t zca_stage1_top_k = zca_whitening_internal::kStage1MinCandidates,
+    double *zca_rescore_ms = nullptr)
 {
   const int embedding_dim = static_cast<int> (query_embedding.size ());
   if (embedding_dim <= 0 || candidate_limit <= 0)
@@ -872,6 +1140,7 @@ LoadCurrentSeedRowsFromProcessorSurface (
 
   std::vector<historical_surface_search_cache_internal::RankedEntry> ranked;
   ranked.reserve (p_ctx.retrieval_surface_cache.size ());
+  const auto rescore_started = std::chrono::steady_clock::now ();
   for (std::size_t index = 0; index < p_ctx.retrieval_surface_cache.size ();
       ++index)
     {
@@ -886,8 +1155,38 @@ LoadCurrentSeedRowsFromProcessorSurface (
         {
           return std::nullopt;
         }
-      ranked.push_back (
-          { index, (surface.embedding.View () - query_embedding).squaredNorm () });
+      const float distance
+          = zca != nullptr
+                ? (surface.embedding_norm > 1e-9f
+                       ? (1.0f
+                          - zca->q_ann.dot (surface.embedding.View ())
+                                / surface.embedding_norm)
+                       : 2.0f)
+                : anisotropy != nullptr
+                      ? (1.0f
+                         - static_cast<float> (CosineCentered (
+                             *anisotropy, surface.embedding.View ())))
+                      : (surface.embedding.View () - query_embedding)
+                            .squaredNorm ();
+      ranked.push_back ({ index, distance });
+    }
+  if (zca == nullptr && anisotropy != nullptr && rank1_proj_ms != nullptr)
+    *rank1_proj_ms += std::chrono::duration<double, std::milli> (
+                          std::chrono::steady_clock::now () - rescore_started)
+                          .count ();
+  std::unordered_map<std::size_t, double> zca_scores;
+  if (zca != nullptr)
+    {
+      zca_scores = ApplyZcaStage2Rescore (
+          ranked, *zca, zca_stage1_top_k, embedding_dim,
+          [&p_ctx] (std::size_t idx) {
+            return p_ctx.retrieval_surface_cache[idx].embedding.View ();
+          },
+          [&p_ctx] (std::size_t a, std::size_t b) {
+            return p_ctx.retrieval_surface_cache[a].memory_id
+                   < p_ctx.retrieval_surface_cache[b].memory_id;
+          },
+          zca_rescore_ms);
     }
   std::sort (ranked.begin (), ranked.end (), [&p_ctx] (const auto &a,
                                                         const auto &b) {
@@ -910,11 +1209,18 @@ LoadCurrentSeedRowsFromProcessorSurface (
     {
       const auto &surface
           = p_ctx.retrieval_surface_cache[candidate.index];
-      rows.push_back (
-          { { "memory_id", surface.memory_id },
-            { "embedding_id", surface.embedding_id },
-            { "start_ts", surface.start_ts },
-            { "embedding", ToFloatVector (surface.embedding) } });
+      std::map<std::string, std::any> row {
+        { "memory_id", surface.memory_id },
+        { "embedding_id", surface.embedding_id },
+        { "start_ts", surface.start_ts },
+        { "embedding", ToFloatVector (surface.embedding) }
+      };
+      if (const auto zca_it = zca_scores.find (candidate.index);
+          zca_it != zca_scores.end ())
+        {
+          row.emplace ("zca_score", zca_it->second);
+        }
+      rows.push_back (std::move (row));
     }
   return rows;
 }
@@ -1089,11 +1395,12 @@ RebuildSurfaceSearchCache (Transaction &tx, ProcessorContext &p_ctx,
               p_ctx, current_surface_database_current);
       return true;
     }
-  catch (const std::exception &e)
+  catch (const std::exception &)
     {
       telemetry::LogDebug (
           "cortext.graph_retrieval.cache_rebuild_unavailable",
-          { telemetry::Attribute::String ("error", e.what ()) });
+          { telemetry::Attribute::String ("error_code",
+                                          "cache_rebuild_failed") });
       return false;
     }
 }
@@ -1379,43 +1686,6 @@ SortCandidates (std::vector<Candidate> &ranked)
   });
 }
 
-struct LexicalSeedConfig
-{
-  bool enabled = true;
-  std::size_t limit = 20;
-  store::memory_text_index_internal::SearchParams search;
-  double rrf_k = 60.0;
-  double weight = 1.0;
-};
-
-// Experiment hooks only (CORTEXT_EXPERIMENT_HOOKS builds); release builds use
-// the defaults.
-LexicalSeedConfig
-LoadLexicalSeedConfig ()
-{
-  namespace env = internal::experimental_env;
-  LexicalSeedConfig cfg;
-  cfg.enabled = env::Int ("CORTEXT_LEXICAL_SEEDS").value_or (1) != 0;
-  cfg.limit = static_cast<std::size_t> (
-      std::max (0, env::Int ("CORTEXT_LEXICAL_LIMIT").value_or (20)));
-  cfg.search.max_terms = static_cast<std::size_t> (std::max (
-      1, env::Int ("CORTEXT_LEXICAL_MAX_TERMS")
-             .value_or (static_cast<int> (cfg.search.max_terms))));
-  cfg.search.max_df_ratio
-      = env::Int ("CORTEXT_LEXICAL_MAX_DF_PERMILLE")
-            .value_or (static_cast<int> (cfg.search.max_df_ratio * 1000))
-        / 1000.0;
-  cfg.search.max_df_floor = static_cast<std::size_t> (std::max (
-      0, env::Int ("CORTEXT_LEXICAL_MAX_DF_FLOOR")
-             .value_or (static_cast<int> (cfg.search.max_df_floor))));
-  // Over-fetch: hits at or after the exclusion time are not seeds.
-  cfg.search.limit = cfg.limit * 2 + 4;
-  cfg.rrf_k = env::Int ("CORTEXT_LEXICAL_RRF_K").value_or (60);
-  cfg.weight = env::Int ("CORTEXT_LEXICAL_WEIGHT_PERMILLE").value_or (1000)
-               / 1000.0;
-  return cfg;
-}
-
 // Temporal seed channel for queries with a reference time
 // (temporal_seed_internal.hpp). Experiment hooks only (CORTEXT_EXPERIMENT_HOOKS
 // builds); release builds use the defaults.
@@ -1423,6 +1693,7 @@ struct TemporalSeedConfig
 {
   std::size_t limit = operations::temporal_seed_internal::kLimit;
   double weight = operations::temporal_seed_internal::kWeight;
+  double rrf_k = 60.0;
 };
 
 TemporalSeedConfig
@@ -1435,42 +1706,6 @@ LoadTemporalSeedConfig ()
              .value_or (static_cast<int> (cfg.limit))));
   cfg.weight = env::Int ("CORTEXT_TEMPORAL_WEIGHT_PERMILLE")
                    .value_or (static_cast<int> (cfg.weight * 1000))
-               / 1000.0;
-  return cfg;
-}
-
-// Cross-modal seed channel: a query of one modality against the stored
-// signal vectors of every other modality in the shared space (text query ->
-// image/audio signals, image query -> text/audio signals, ...). Cosines
-// across modalities sit far below those within one (the modality gap: a
-// matching image scores about as high as unrelated text), so each stored
-// modality is ranked in its own list, gated by a per-query z-score over all
-// of that modality's vectors, and fused by reciprocal rank like the lexical
-// channel instead of competing on raw cosine. Same-modality recall stays
-// with dense seeding over memory vectors.
-struct CrossModalSeedConfig
-{
-  bool enabled = true;
-  std::size_t limit = 3;  // per stored modality
-  double min_z = 1.5;
-  double rrf_k = 60.0;
-  double weight = 1.0;
-  std::size_t min_population = 3;
-};
-
-// Experiment hooks only (CORTEXT_EXPERIMENT_HOOKS builds); release builds use
-// the defaults.
-CrossModalSeedConfig
-LoadCrossModalSeedConfig ()
-{
-  namespace env = internal::experimental_env;
-  CrossModalSeedConfig cfg;
-  cfg.enabled = env::Int ("CORTEXT_XMODAL_SEEDS").value_or (1) != 0;
-  cfg.limit = static_cast<std::size_t> (
-      std::max (0, env::Int ("CORTEXT_XMODAL_LIMIT").value_or (3)));
-  cfg.min_z = env::Int ("CORTEXT_XMODAL_MIN_Z_PERMILLE").value_or (1500)
-              / 1000.0;
-  cfg.weight = env::Int ("CORTEXT_XMODAL_WEIGHT_PERMILLE").value_or (1000)
                / 1000.0;
   return cfg;
 }
@@ -1506,21 +1741,41 @@ std::vector<std::pair<long long, double> >
 SearchMemberVectors (ProcessorContext &p_ctx, Transaction &tx,
                      const Eigen::VectorXf &query, int embedding_dim,
                      std::size_t limit, std::size_t *index_size,
-                     std::size_t *refresh_rows, double *warm_wait_ms)
+                     std::size_t *refresh_rows, double *warm_wait_ms,
+                     const Rank1AnisotropyProjection *anisotropy = nullptr,
+                     const zca_whitening_internal::QueryProjection *zca = nullptr,
+                     double *zca_rescore_ms = nullptr,
+                     bool already_refreshed = false)
 {
   namespace members = member_vector_index_internal;
   if (!p_ctx.member_vector_index)
     p_ctx.member_vector_index
         = std::make_shared<internal::MemberVectorIndex> ();
   auto &index = *p_ctx.member_vector_index;
-  const std::size_t read
-      = members::Refresh (index, tx, embedding_dim, warm_wait_ms);
-  if (refresh_rows)
-    *refresh_rows = read;
-  if (index_size)
-    *index_size = index.signal_ids.size ();
+  if (!already_refreshed)
+    {
+      const std::size_t read
+          = members::Refresh (index, tx, embedding_dim, warm_wait_ms);
+      if (refresh_rows)
+        *refresh_rows = read;
+      if (index_size)
+        *index_size = index.signal_ids.size ();
+    }
   // Over-fetch: several best members can share one memory.
-  const auto hits = members::Search (index, query, limit * 4);
+  // Under ZCA, bound Stage-1 member fetch to max(64, limit * 3) (64 at default
+  // limit=20) so Stage-2 GEMM rescoring stays strictly bounded O(1).
+  const auto hits
+      = zca != nullptr
+            ? members::SearchZca (
+                  index, *zca,
+                  std::max<std::size_t> (
+                      limit * 3, zca_whitening_internal::kStage1MinCandidates),
+                  zca_rescore_ms)
+            : anisotropy != nullptr
+                  ? members::SearchCentered (
+                        index, anisotropy->q_proj, anisotropy->mu_hat,
+                        static_cast<float> (anisotropy->beta), limit * 4)
+                  : members::Search (index, query, limit * 4);
   if (hits.empty ())
     return {};
   std::string ids;
@@ -1552,74 +1807,6 @@ SearchMemberVectors (ProcessorContext &p_ctx, Transaction &tx,
         out.emplace_back (it->second, static_cast<double> (score));
       if (out.size () >= limit)
         break;
-    }
-  return out;
-}
-
-struct CrossModalHit
-{
-  long long memory_id = 0;
-  double z = 0.0;
-};
-
-// Per stored modality other than the query's: memories whose signals match
-// the query, best first (per memory, its best signal's z-score among all
-// vectors of that modality, kept when >= min_z).
-std::map<std::string, std::vector<CrossModalHit>>
-SearchCrossModalVectors (const ProcessorContext &p_ctx, Transaction &tx,
-                         const Eigen::VectorXf &query,
-                         const std::string &query_modality,
-                         const CrossModalSeedConfig &cfg)
-{
-  // The engine's signal modalities; each other one is scored from its
-  // resident population (cross_modal_index_internal.hpp), so a query never
-  // scans its own modality's vectors and reads from SQLite only the rows
-  // stored since the previous query.
-  static const char *const kModalities[] = { "text", "image", "audio" };
-  std::map<std::string, std::vector<std::pair<long long, double>>> scored;
-  for (const char *modality : kModalities)
-    {
-      if (query_modality == modality)
-        continue;
-      std::vector<std::pair<long long, double>> list;
-      cross_modal_index_internal::ScoreModality (p_ctx, tx, modality, query,
-                                                 list);
-      if (!list.empty ())
-        scored[modality] = std::move (list);
-    }
-  std::map<std::string, std::vector<CrossModalHit>> out;
-  for (const auto &[modality, list] : scored)
-    {
-      // A z-score needs a population of that modality.
-      if (list.size () < cfg.min_population)
-        continue;
-      double mean = 0.0;
-      for (const auto &[id, c] : list)
-        mean += c;
-      mean /= static_cast<double> (list.size ());
-      double var = 0.0;
-      for (const auto &[id, c] : list)
-        var += (c - mean) * (c - mean);
-      const double sd = std::sqrt (var / static_cast<double> (list.size ()));
-      if (sd <= 1e-9)
-        continue;
-      std::unordered_map<long long, double> best;
-      for (const auto &[id, c] : list)
-        {
-          const double z = (c - mean) / sd;
-          if (z < cfg.min_z)
-            continue;
-          auto [it, inserted] = best.emplace (id, z);
-          if (!inserted && z > it->second)
-            it->second = z;
-        }
-      auto &hits = out[modality];
-      for (const auto &[id, z] : best)
-        hits.push_back ({ id, z });
-      std::sort (hits.begin (), hits.end (),
-                 [] (const CrossModalHit &a, const CrossModalHit &b) {
-                   return a.z != b.z ? a.z > b.z : a.memory_id > b.memory_id;
-                 });
     }
   return out;
 }
@@ -1693,12 +1880,12 @@ DeferAttachedNeighbours (const ProcessorContext &p_ctx, Transaction &tx,
   return moved;
 }
 
-// Resolves a lexical hit to a seed-eligible candidate under the same rules as
+// Resolves a memory id to a seed-eligible candidate under the same rules as
 // dense seeding: a LONG_TERM vector surface written before the exclusion time.
 std::optional<Candidate>
-LexicalCandidate (const ProcessorContext &p_ctx, Transaction &tx,
-                  long long memory_id, long long exclusion_ts,
-                  int embedding_dim)
+ResolveSeedCandidate (const ProcessorContext &p_ctx, Transaction &tx,
+                      long long memory_id, long long exclusion_ts,
+                      int embedding_dim)
 {
   Candidate candidate;
   const auto it = p_ctx.retrieval_surface_index.find (memory_id);
@@ -1745,21 +1932,21 @@ LexicalCandidate (const ProcessorContext &p_ctx, Transaction &tx,
 
 // The standing signals (standing_memory_internal.hpp) a query packet joins:
 // the set's members whose memory is a seed-eligible LONG_TERM surface older
-// than the query, ranked within the set by reciprocal-rank fusion of cosine
-// to the query (the signal's stored shared-space vector, else its memory's)
-// and, for text queries, BM25 of the members' stored terms with document
-// frequencies from the set itself (store-wide frequencies would drop the
-// topic words that tell directives apart). Best first, at most
-// kPacketMembers. Cost follows the bounded set: one row scan, one vector
-// lookup per member.
+// than the query, ranked purely in the unified embedding space (ZCA-whitened
+// or Rank-1 centered cosine to the query, falling back to raw cosine). Best
+// first, at most kPacketMembers. Cost follows the bounded set: one row scan,
+// one vector lookup per member.
 std::vector<retrieval_trace::StandingPick>
 SelectStandingSignals (const ProcessorContext &p_ctx, Transaction &tx,
                        const Signal &signal, long long exclusion_ts,
-                       int embedding_dim, double rrf_k)
+                       int embedding_dim,
+                       const Rank1AnisotropyProjection *anisotropy = nullptr,
+                       const zca_whitening_internal::QueryProjection *zca = nullptr,
+                       double *zca_rescore_ms = nullptr)
 {
   namespace standing = standing_memory_internal;
   const auto rows = tx.Execute (
-      "SELECT ss.signal_id AS signal_id, ss.terms AS terms, "
+      "SELECT ss.signal_id AS signal_id, "
       "       s.memory_id AS memory_id, v.embedding AS embedding "
       "FROM standing_signals ss "
       "JOIN signals s ON s.signal_id = ss.signal_id "
@@ -1767,31 +1954,56 @@ SelectStandingSignals (const ProcessorContext &p_ctx, Transaction &tx,
       "WHERE ss.start_ts < ?",
       { exclusion_ts });
   std::vector<std::pair<long long, double> > dense;
-  std::vector<std::pair<long long, std::string> > members;
   std::unordered_map<long long, long long> memory_of;
   dense.reserve (rows.size ());
-  members.reserve (rows.size ());
   Eigen::VectorXf vec;
+  const bool use_zca = zca != nullptr;
+  const bool use_centered = !use_zca && anisotropy != nullptr;
+  std::vector<Eigen::VectorXf> zca_vecs;
+  if (use_zca)
+    zca_vecs.reserve (rows.size ());
   for (const auto &row : rows)
     {
       const long long signal_id = AnyLongLong (row, "signal_id");
       const long long memory_id = AnyLongLong (row, "memory_id");
       const auto candidate
-          = LexicalCandidate (p_ctx, tx, memory_id, exclusion_ts, embedding_dim);
+          = ResolveSeedCandidate (p_ctx, tx, memory_id, exclusion_ts, embedding_dim);
       if (!candidate)
         continue;
       const auto emb = row.find ("embedding");
       const bool own = emb != row.end () && emb->second.has_value ()
                        && AnyToEmbedding (emb->second, embedding_dim, vec);
-      dense.emplace_back (signal_id, Cosine (signal.embedding,
-                                             own ? vec : candidate->embedding));
+      const Eigen::VectorXf &target_vec = own ? vec : candidate->embedding;
+      if (use_zca)
+        {
+          dense.emplace_back (signal_id, 0.0);
+          zca_vecs.push_back (target_vec);
+        }
+      else
+        {
+          const double score
+              = use_centered ? CosineCentered (*anisotropy, target_vec)
+                             : Cosine (signal.embedding, target_vec);
+          dense.emplace_back (signal_id, score);
+        }
       memory_of[signal_id] = memory_id;
-      const auto terms = row.find ("terms");
-      members.emplace_back (
-          signal_id,
-          terms != row.end () && terms->second.type () == typeid (std::string)
-              ? std::any_cast<std::string> (terms->second)
-              : std::string ());
+    }
+  if (use_zca && !zca_vecs.empty ())
+    {
+      const auto rescore_started = std::chrono::steady_clock::now ();
+      Eigen::MatrixXf cols (embedding_dim,
+                            static_cast<Eigen::Index> (zca_vecs.size ()));
+      for (std::size_t j = 0; j < zca_vecs.size (); ++j)
+        cols.col (static_cast<Eigen::Index> (j)) = zca_vecs[j];
+      std::vector<double> scores;
+      zca_whitening_internal::ScoreColumns (*zca, cols, scores);
+      if (zca_rescore_ms != nullptr)
+        *zca_rescore_ms += std::chrono::duration<double, std::milli> (
+                               std::chrono::steady_clock::now ()
+                               - rescore_started)
+                               .count ();
+      for (std::size_t j = 0; j < dense.size (); ++j)
+        dense[j].second = scores[j];
     }
   if (dense.empty ())
     return {};
@@ -1800,30 +2012,8 @@ SelectStandingSignals (const ProcessorContext &p_ctx, Transaction &tx,
       return a.second > b.second;
     return a.first > b.first;
   });
-  std::unordered_map<long long, double> fused;
-  for (std::size_t rank = 0; rank < dense.size (); ++rank)
-    fused[dense[rank].first] = 1.0 / (rrf_k + static_cast<double> (rank + 1));
-  if (::cortext::internal::IsTextPayload (signal.modality, signal.mimetype) && signal.payload
-      && !signal.payload->empty ())
-    {
-      const auto lexical = standing::RankByTerms (
-          std::string_view (
-              reinterpret_cast<const char *> (signal.payload->data ()),
-              signal.payload->size ()),
-          members);
-      for (std::size_t rank = 0; rank < lexical.size (); ++rank)
-        fused[lexical[rank].first]
-            += 1.0 / (rrf_k + static_cast<double> (rank + 1));
-    }
-  std::vector<std::pair<long long, double> > ranked (fused.begin (),
-                                                     fused.end ());
-  std::sort (ranked.begin (), ranked.end (), [] (const auto &a, const auto &b) {
-    if (a.second != b.second)
-      return a.second > b.second;
-    return a.first > b.first;
-  });
   std::vector<retrieval_trace::StandingPick> picked;
-  for (const auto &[signal_id, score] : ranked)
+  for (const auto &[signal_id, score] : dense)
     {
       (void)score;
       if (picked.size () >= standing::kPacketMembers)
@@ -1831,104 +2021,6 @@ SelectStandingSignals (const ProcessorContext &p_ctx, Transaction &tx,
       picked.push_back ({ memory_of[signal_id], signal_id });
     }
   return picked;
-}
-
-// Learned late-interaction rerank of the head of a query's candidate pool
-// (models/aist_late_interaction.hpp). Members load in serial order with their
-// stored retrieval vector and late-interaction codes. A memory none of whose
-// members has codes (a tower without a trained position map, or a signal
-// stored before codes existed) keeps its slot: one global vector cannot
-// compete with code sets, so moving it would bias against that modality. The
-// memories with codes are reordered among the remaining slots. Returns how many
-// of the head candidates changed position.
-std::size_t
-RerankLateInteraction (const internal::LateInteractionModel &model,
-                       const Signal &signal, Transaction &tx,
-                       std::vector<Candidate> &ranked_all)
-{
-  const std::size_t depth = std::min<std::size_t> (
-      ranked_all.size (), static_cast<std::size_t> (std::max (0, model.Depth ())));
-  if (depth < 2)
-    return 0;
-  std::unordered_map<long long, std::size_t> slot;
-  slot.reserve (depth);
-  std::string placeholders;
-  std::vector<std::any> params;
-  params.reserve (depth);
-  for (std::size_t i = 0; i < depth; ++i)
-    {
-      slot.emplace (ranked_all[i].memory_id, i);
-      placeholders += (i == 0 ? "?" : ",?");
-      params.emplace_back (ranked_all[i].memory_id);
-    }
-  const auto rows = tx.Execute (
-      "SELECT s.memory_id AS memory_id, v.embedding AS embedding, "
-      "       c.codes AS li_codes "
-      "FROM signals s "
-      "LEFT JOIN memory_signal_vectors v ON v.blob_id = s.blob_id "
-      "LEFT JOIN memory_signal_li_codes c ON c.blob_id = s.blob_id "
-      "WHERE s.memory_id IN (" + placeholders + ") "
-      "ORDER BY s.memory_id, s.serial_position, s.signal_id",
-      params);
-  std::vector<std::vector<internal::LateInteractionModel::Member> > members (
-      depth);
-  const auto cap = static_cast<std::size_t> (std::max (1, model.MaxMembers ()));
-  for (const auto &row : rows)
-    {
-      const auto it = slot.find (AnyLongLong (row, "memory_id"));
-      if (it == slot.end () || members[it->second].size () >= cap)
-        continue;
-      internal::LateInteractionModel::Member member;
-      const auto emb = row.find ("embedding");
-      if (emb != row.end () && emb->second.has_value ())
-        (void)AnyToEmbedding (emb->second, static_cast<int> (
-                                               signal.embedding.size ()),
-                              member.global);
-      const auto codes = row.find ("li_codes");
-      if (codes != row.end () && codes->second.type () == typeid (std::vector<char>))
-        {
-          const auto &blob = std::any_cast<const std::vector<char> &> (codes->second);
-          (void)internal::LateInteractionModel::Deserialize (
-              reinterpret_cast<const unsigned char *> (blob.data ()), blob.size (),
-              member.codes);
-        }
-      if (member.global.size () == 0 && member.codes.count == 0)
-        continue;
-      members[it->second].push_back (std::move (member));
-    }
-  const std::vector<float> scores
-      = model.Score (signal.late_interaction, signal.embedding, members);
-  std::vector<std::size_t> movable;
-  movable.reserve (depth);
-  for (std::size_t i = 0; i < depth; ++i)
-    {
-      const bool coded = std::any_of (
-          members[i].begin (), members[i].end (),
-          [] (const internal::LateInteractionModel::Member &m) {
-            return m.codes.count > 0;
-          });
-      if (coded)
-        movable.push_back (i);
-    }
-  std::vector<std::size_t> reordered = movable;
-  std::stable_sort (reordered.begin (), reordered.end (),
-                    [&scores] (std::size_t a, std::size_t b) {
-                      return scores[a] > scores[b];
-                    });
-  std::vector<std::size_t> order (depth);
-  std::iota (order.begin (), order.end (), std::size_t{ 0 });
-  for (std::size_t k = 0; k < movable.size (); ++k)
-    order[movable[k]] = reordered[k];
-  std::vector<Candidate> head;
-  head.reserve (depth);
-  std::size_t moved = 0;
-  for (std::size_t i = 0; i < depth; ++i)
-    {
-      moved += order[i] != i ? 1 : 0;
-      head.push_back (std::move (ranked_all[order[i]]));
-    }
-  std::move (head.begin (), head.end (), ranked_all.begin ());
-  return moved;
 }
 } // namespace
 
@@ -1941,6 +2033,8 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
   retrieval_trace::ClearLastSelectedEmbeddingOrder ();
   retrieval_trace::ClearLastRankedCandidates ();
   retrieval_trace::ClearLastStandingPicks ();
+  retrieval_trace::ClearLastAnisotropyProjection ();
+  context.SetQueryAnisotropyProjection ({});
   retrieval_trace::ClearLastSeedCandidates ();
   retrieval_trace::ClearLastExactSeedCandidates ();
   retrieval_trace::ClearLastRejectedCandidates ();
@@ -2041,6 +2135,121 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
   };
   auto &p_ctx = context.GetProcessorContext ();
 
+  // Pre-refresh resident member vectors on ephemeral queries before building
+  // the ZCA whitening operator so the very first query builds W on the unified
+  // `all` sample set (LONG_TERM memories + resident member vectors) in one pass.
+  static const MemberSeedConfig member_cfg = LoadMemberSeedConfig ();
+  std::size_t member_index_size = 0;
+  std::size_t member_refresh_rows = 0;
+  double member_warm_wait_ms = 0.0;
+  bool member_index_refreshed = false;
+  if (member_cfg.enabled && member_cfg.limit > 0
+      && signal.retention == Retention::Ephemeral && embedding_dim > 0)
+    {
+      try
+        {
+          if (!p_ctx.member_vector_index)
+            p_ctx.member_vector_index
+                = std::make_shared<internal::MemberVectorIndex> ();
+          member_refresh_rows = member_vector_index_internal::Refresh (
+              *p_ctx.member_vector_index, tx, embedding_dim,
+              &member_warm_wait_ms);
+          member_index_size = p_ctx.member_vector_index->signal_ids.size ();
+          member_index_refreshed = true;
+        }
+      catch (const std::exception &)
+        {
+          telemetry::LogWarn (
+              "cortext.graph_retrieval.member_unavailable",
+              { telemetry::Attribute::String ("error_code",
+                                              "member_index_failed") });
+        }
+    }
+
+  // Rank-1 unified store-wide anisotropy projection (P = I - beta * mu_hat * mu_hat^T)
+  // and optional closed-form regularized ZCA whitening on top of Rank-1 for
+  // ephemeral queries only. Keeps signal.embedding completely untouched so
+  // MniGate / InterruptGate / Context::embedding stay in canonical encoder space.
+  double rank1_proj_ms = 0.0;
+  double zca_build_ms = 0.0;
+  double zca_rescore_ms = 0.0;
+  Rank1AnisotropyProjection anisotropy_proj;
+  bool anisotropy_active = false;
+  zca_whitening_internal::QueryProjection zca_query;
+  bool zca_active = false;
+  if (signal.retention == Retention::Ephemeral && embedding_dim > 0)
+    {
+      const auto &geom = context.GetConfig ().retrieval_geometry;
+      const double configured_beta
+          = std::isfinite (geom.anisotropy_beta)
+                ? std::clamp (geom.anisotropy_beta, 0.0, 1.0)
+                : 0.0;
+      if (configured_beta > 0.0)
+        {
+          const auto proj_started = std::chrono::steady_clock::now ();
+          anisotropy_active = TryBuildRank1Projection (
+              p_ctx, signal.embedding, configured_beta, anisotropy_proj);
+          rank1_proj_ms += std::chrono::duration<double, std::milli> (
+                               std::chrono::steady_clock::now () - proj_started)
+                               .count ();
+          if (anisotropy_active)
+            {
+              if (geom.zca_enabled)
+                {
+                  zca_whitening_internal::Params zca_params;
+                  zca_params.eps0 = geom.zca_eps;
+                  zca_params.adapt_c = geom.zca_adapt_c;
+                  zca_params.power = geom.zca_power;
+                  const auto zca_state
+                      = zca_whitening_internal::EnsureOperator (
+                          p_ctx, anisotropy_proj.mu_hat, anisotropy_proj.beta,
+                          zca_params, nullptr, &zca_build_ms);
+                  if (zca_state)
+                    {
+                      const auto q_started = std::chrono::steady_clock::now ();
+                      zca_active = zca_whitening_internal::BuildQueryProjection (
+                          zca_state, signal.embedding, zca_query);
+                      zca_rescore_ms
+                          += std::chrono::duration<double, std::milli> (
+                                 std::chrono::steady_clock::now () - q_started)
+                                 .count ();
+                    }
+                }
+              auto mu_vec = ToFloatVector (anisotropy_proj.mu_hat);
+              const float beta_f = static_cast<float> (anisotropy_proj.beta);
+              auto active_zca = zca_active ? zca_query.state : nullptr;
+              context.SetQueryAnisotropyProjection (
+                  { mu_vec, beta_f, active_zca });
+              retrieval_trace::SetLastAnisotropyProjection (
+                  std::move (mu_vec), beta_f, std::move (active_zca));
+              telemetry::AddCounter (
+                  "cortext.retrieval.anisotropy_proj_queries_total", 1);
+              if (zca_active)
+                {
+                  telemetry::AddCounter ("cortext.retrieval.zca_queries_total",
+                                         1);
+                }
+            }
+        }
+    }
+  const Rank1AnisotropyProjection *anisotropy_ptr
+      = anisotropy_active ? &anisotropy_proj : nullptr;
+  const zca_whitening_internal::QueryProjection *zca_ptr
+      = zca_active ? &zca_query : nullptr;
+  const std::size_t zca_stage1_top_k = std::max<std::size_t> (
+      zca_whitening_internal::kStage1MinCandidates,
+      static_cast<std::size_t> (seed_limit));
+  const Eigen::VectorXf &retrieval_query_embedding
+      = zca_active          ? zca_query.q_ann
+        : anisotropy_active ? anisotropy_proj.q_proj
+                            : signal.embedding;
+  const auto score_cosine = [&] (const Eigen::VectorXf &target) {
+    return zca_active          ? zca_whitening_internal::ScoreSingle (zca_query,
+                                                                      target)
+           : anisotropy_active ? CosineCentered (anisotropy_proj, target)
+                               : Cosine (signal.embedding, target);
+  };
+
   std::vector<std::map<std::string, std::any>> rows;
   std::unordered_set<long long> seen_seed_memory_ids;
   bool sql_fallback_rows_current = false;
@@ -2062,12 +2271,13 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
   if (cache_surface_usable (surface_search_state))
     {
       auto current_knn_rows = LoadCurrentSeedRowsFromCache (
-          context.GetStore (), p_ctx, signal.embedding,
+          context.GetStore (), p_ctx, retrieval_query_embedding,
           static_cast<long long> (exclusion_ts),
           seed_search_limit, duplicate_threshold,
           seed_cache_profile_ptr, any_sparse_route_enabled,
           sqlite_sparse_route_enabled,
-          sparse_route_capacity);
+          sparse_route_capacity, anisotropy_ptr, &rank1_proj_ms, zca_ptr,
+          zca_stage1_top_k, &zca_rescore_ms);
       std::optional<std::vector<std::map<std::string, std::any>>>
           historical_knn_rows;
       if (any_sparse_route_enabled
@@ -2076,9 +2286,11 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
             = std::vector<std::map<std::string, std::any>>{};
       else
         historical_knn_rows = LoadHistoricalSeedRowsFromCache (
-            p_ctx, signal.embedding, static_cast<long long> (exclusion_ts),
+            p_ctx, retrieval_query_embedding,
+            static_cast<long long> (exclusion_ts),
             seed_search_limit, duplicate_threshold,
-            seed_cache_profile_ptr);
+            seed_cache_profile_ptr, anisotropy_ptr, &rank1_proj_ms, zca_ptr,
+            zca_stage1_top_k, &zca_rescore_ms);
       if (current_knn_rows && historical_knn_rows)
         {
           cache_search_available = true;
@@ -2173,11 +2385,12 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
           surface_search_state
               = historical_surface_search_cache_internal::Find (p_ctx);
           if (auto current_knn_rows = LoadCurrentSeedRowsFromCache (
-                  context.GetStore (), p_ctx, signal.embedding,
+                  context.GetStore (), p_ctx, retrieval_query_embedding,
                   static_cast<long long> (exclusion_ts), seed_search_limit,
                   duplicate_threshold, nullptr,
                   any_sparse_route_enabled, sqlite_sparse_route_enabled,
-                  sparse_route_capacity))
+                  sparse_route_capacity, anisotropy_ptr, &rank1_proj_ms,
+                  zca_ptr, zca_stage1_top_k, &zca_rescore_ms))
             {
               cache_search_available = true;
               AppendUniqueRows (rows, std::move (*current_knn_rows),
@@ -2186,9 +2399,10 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
         }
       else if (auto processor_rows
                = LoadCurrentSeedRowsFromProcessorSurface (
-                   p_ctx, signal.embedding,
+                   p_ctx, retrieval_query_embedding,
                    static_cast<long long> (exclusion_ts), seed_search_limit,
-                   duplicate_threshold))
+                   duplicate_threshold, anisotropy_ptr, &rank1_proj_ms, zca_ptr,
+                   zca_stage1_top_k, &zca_rescore_ms))
         {
           cache_search_available = true;
           AppendUniqueRows (rows, std::move (*processor_rows),
@@ -2250,9 +2464,14 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
       start_profile_timing ();
       try
         {
+          const int sql_seed_limit
+              = zca_active
+                    ? std::max (seed_limit, static_cast<int> (zca_stage1_top_k))
+                    : seed_limit;
           auto fallback_rows = LoadEligibleSeedRowsFromSqlFallback (
-              tx, signal.embedding, static_cast<long long> (exclusion_ts),
-              seed_limit, fallback_materialization_limit,
+              tx, retrieval_query_embedding,
+              static_cast<long long> (exclusion_ts),
+              sql_seed_limit, fallback_materialization_limit,
               duplicate_threshold,
               constructive_recall_enabled,
               surface_search_state && surface_search_state
@@ -2261,11 +2480,11 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
                             seen_seed_memory_ids);
           sql_fallback_rows_current = constructive_recall_enabled;
         }
-      catch (const std::exception &e)
+      catch (const std::exception &)
         {
           telemetry::LogDebug (
               "cortext.graph_retrieval.eligible_knn_unavailable",
-              { telemetry::Attribute::String ("error", e.what ()) });
+              { telemetry::Attribute::String ("error_code", "query_failed") });
         }
       profile_timing ("GraphRetrieve.seed_knn_sql", section_start);
     }
@@ -2285,10 +2504,11 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
           ScopedFamilyExactComparisonCounter exact_control_family_scope (
               &exact_control_family_budget);
           exact_control_rows = LoadCurrentSeedRowsFromCache (
-              context.GetStore (), p_ctx, signal.embedding,
+              context.GetStore (), p_ctx, retrieval_query_embedding,
               static_cast<long long> (exclusion_ts), seed_search_limit,
               duplicate_threshold, nullptr, false,
-              false, sparse_route_capacity);
+              false, sparse_route_capacity, anisotropy_ptr, nullptr, zca_ptr,
+              zca_stage1_top_k, nullptr);
         }
     }
   else if (capture_sparse_exact_control && !rows.empty ())
@@ -2306,6 +2526,8 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
                                 bool rows_are_current) {
     std::vector<Candidate> result;
     result.reserve (seed_rows.size ());
+    std::vector<std::size_t> need_zca_indices;
+    std::size_t pre_scored_zca = 0;
     for (const auto &row : seed_rows)
       {
         Candidate candidate;
@@ -2318,18 +2540,67 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
             || !AnyToEmbedding (it_embedding->second, embedding_dim,
                                 candidate.embedding))
           continue;
+        bool embedding_replaced = false;
         if (constructive_recall_enabled)
           {
+            const long long prev_emb_id = candidate.embedding_id;
             if (!rows_are_current
                 && !RefreshCandidateFromProcessorSurface (
                     p_ctx, candidate, embedding_dim))
               (void)RefreshCandidateToCurrentSurface (
                   tx, candidate, embedding_dim);
+            embedding_replaced = (candidate.embedding_id != prev_emb_id);
           }
-        candidate.seed_score = core::Map01 (
-            Cosine (signal.embedding, candidate.embedding));
-        candidate.score = core::Clamp (candidate.seed_score, 0.0, 1.0);
+        if (zca_active)
+          {
+            const auto zca_it = row.find ("zca_score");
+            if (!embedding_replaced && zca_it != row.end ()
+                && zca_it->second.type () == typeid (double))
+              {
+                const double s = std::any_cast<double> (zca_it->second);
+                candidate.seed_score = core::Map01 (s);
+                candidate.score = core::Clamp (candidate.seed_score, 0.0, 1.0);
+                ++pre_scored_zca;
+              }
+            else if (pre_scored_zca >= static_cast<std::size_t> (seed_limit))
+              {
+                // Stage-2 already scored >= seed_limit distinct Stage-1 leaders;
+                // skip tail rows to keep Stage-2 GEMM strictly O(1).
+                continue;
+              }
+            else
+              {
+                need_zca_indices.push_back (result.size ());
+              }
+          }
+        else
+          {
+            candidate.seed_score
+                = core::Map01 (score_cosine (candidate.embedding));
+            candidate.score = core::Clamp (candidate.seed_score, 0.0, 1.0);
+          }
         result.push_back (std::move (candidate));
+      }
+    if (zca_active && !need_zca_indices.empty ())
+      {
+        const auto rescore_started = std::chrono::steady_clock::now ();
+        Eigen::MatrixXf cols (
+            embedding_dim, static_cast<Eigen::Index> (need_zca_indices.size ()));
+        for (std::size_t j = 0; j < need_zca_indices.size (); ++j)
+          cols.col (static_cast<Eigen::Index> (j))
+              = result[need_zca_indices[j]].embedding;
+        std::vector<double> scores;
+        zca_whitening_internal::ScoreColumns (zca_query, cols, scores);
+        zca_rescore_ms += std::chrono::duration<double, std::milli> (
+                              std::chrono::steady_clock::now ()
+                              - rescore_started)
+                              .count ();
+        for (std::size_t j = 0; j < need_zca_indices.size (); ++j)
+          {
+            auto &cand = result[need_zca_indices[j]];
+            cand.seed_score = core::Map01 (scores[j]);
+            cand.score = core::Clamp (cand.seed_score, 0.0, 1.0);
+          }
       }
     if (rows_are_current)
       SortAndLimitCandidates (result, seed_limit);
@@ -2375,10 +2646,6 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
 
   // Member scoring for queries of any modality (see MemberSeedConfig).
   start_profile_timing ();
-  static const MemberSeedConfig member_cfg = LoadMemberSeedConfig ();
-  std::size_t member_index_size = 0;
-  std::size_t member_refresh_rows = 0;
-  double member_warm_wait_ms = 0.0;
   std::size_t member_hits = 0;
   std::size_t member_raised = 0;
   std::size_t member_added = 0;
@@ -2388,17 +2655,20 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
       std::vector<std::pair<long long, double> > hits;
       try
         {
-          hits = SearchMemberVectors (p_ctx, tx, signal.embedding,
+          hits = SearchMemberVectors (p_ctx, tx, retrieval_query_embedding,
                                       embedding_dim, member_cfg.limit,
                                       &member_index_size,
                                       &member_refresh_rows,
-                                      &member_warm_wait_ms);
+                                      &member_warm_wait_ms, anisotropy_ptr,
+                                      zca_ptr, &zca_rescore_ms,
+                                      member_index_refreshed);
         }
-      catch (const std::exception &e)
+      catch (const std::exception &)
         {
           telemetry::LogWarn (
               "cortext.graph_retrieval.member_unavailable",
-              { telemetry::Attribute::String ("error", e.what ()) });
+              { telemetry::Attribute::String ("error_code",
+                                              "member_index_failed") });
         }
       member_hits = hits.size ();
       if (!hits.empty ())
@@ -2406,6 +2676,7 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
           std::unordered_map<long long, std::size_t> seeded_at;
           for (std::size_t i = 0; i < seeded.size (); ++i)
             seeded_at.emplace (seeded[i].memory_id, i);
+          std::vector<std::pair<Candidate, double> > pending_added;
           for (const auto &[memory_id, cosine] : hits)
             {
               const double member_score = core::Map01 (cosine);
@@ -2422,18 +2693,53 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
                     }
                   continue;
                 }
-              auto candidate = LexicalCandidate (
+              auto candidate = ResolveSeedCandidate (
                   p_ctx, tx, memory_id, static_cast<long long> (exclusion_ts),
                   embedding_dim);
               if (!candidate)
                 continue;
-              candidate->seed_score = std::max (
-                  member_score, core::Map01 (Cosine (signal.embedding,
-                                                     candidate->embedding)));
-              candidate->score = core::Clamp (candidate->seed_score, 0.0, 1.0);
-              seeded_at.emplace (memory_id, seeded.size ());
-              seeded.push_back (std::move (*candidate));
-              ++member_added;
+              if (zca_active)
+                {
+                  pending_added.emplace_back (std::move (*candidate),
+                                              member_score);
+                }
+              else
+                {
+                  candidate->seed_score = std::max (
+                      member_score,
+                      core::Map01 (score_cosine (candidate->embedding)));
+                  candidate->score
+                      = core::Clamp (candidate->seed_score, 0.0, 1.0);
+                  seeded_at.emplace (memory_id, seeded.size ());
+                  seeded.push_back (std::move (*candidate));
+                  ++member_added;
+                }
+            }
+          if (zca_active && !pending_added.empty ())
+            {
+              const auto rescore_started = std::chrono::steady_clock::now ();
+              Eigen::MatrixXf cols (
+                  embedding_dim,
+                  static_cast<Eigen::Index> (pending_added.size ()));
+              for (std::size_t j = 0; j < pending_added.size (); ++j)
+                cols.col (static_cast<Eigen::Index> (j))
+                    = pending_added[j].first.embedding;
+              std::vector<double> scores;
+              zca_whitening_internal::ScoreColumns (zca_query, cols, scores);
+              zca_rescore_ms += std::chrono::duration<double, std::milli> (
+                                    std::chrono::steady_clock::now ()
+                                    - rescore_started)
+                                    .count ();
+              for (std::size_t j = 0; j < pending_added.size (); ++j)
+                {
+                  auto &cand = pending_added[j].first;
+                  cand.seed_score = std::max (pending_added[j].second,
+                                              core::Map01 (scores[j]));
+                  cand.score = core::Clamp (cand.seed_score, 0.0, 1.0);
+                  seeded_at.emplace (cand.memory_id, seeded.size ());
+                  seeded.push_back (std::move (cand));
+                  ++member_added;
+                }
             }
           std::stable_sort (seeded.begin (), seeded.end (),
                             [] (const Candidate &a, const Candidate &b) {
@@ -2462,137 +2768,11 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
       InsertOrBoost (candidates, candidate);
     }
 
-  // Lexical seed channel for queries: FTS5 BM25 over memory text, fused
-  // with the dense seed ranking by reciprocal rank. Dense seeding alone
-  // misses turns that share the query's rare words (names, numbers) but not
-  // its embedding. Ingest-time retrieval stays dense-only: lexical seeds
-  // there cost per-turn time without improving recall (hc_bm25 sweep1).
-  start_profile_timing ();
-  static const LexicalSeedConfig lexical_cfg = LoadLexicalSeedConfig ();
   std::unordered_map<long long, double> fused_scores;
-  std::size_t lexical_hits = 0;
-  std::size_t lexical_added = 0;
-  if (lexical_cfg.enabled && lexical_cfg.limit > 0
-      && signal.retention == Retention::Ephemeral
-      && ::cortext::internal::IsTextPayload (signal.modality, signal.mimetype)
-      && signal.payload && !signal.payload->empty () && embedding_dim > 0)
-    {
-      std::vector<store::memory_text_index_internal::Hit> hits;
-      try
-        {
-          hits = store::memory_text_index_internal::Search (
-              tx,
-              std::string_view (
-                  reinterpret_cast<const char *> (signal.payload->data ()),
-                  signal.payload->size ()),
-              p_ctx.retrieval_surface_cache.size (), lexical_cfg.search);
-        }
-      catch (const std::exception &e)
-        {
-          telemetry::LogWarn (
-              "cortext.graph_retrieval.lexical_unavailable",
-              { telemetry::Attribute::String ("error", e.what ()) });
-        }
-      lexical_hits = hits.size ();
-      if (!hits.empty ())
-        for (std::size_t rank = 0; rank < seeded.size (); ++rank)
-          fused_scores[seeded[rank].memory_id]
-              += 1.0 / (lexical_cfg.rrf_k + static_cast<double> (rank + 1));
-      std::size_t lexical_rank = 0;
-      for (const auto &hit : hits)
-        {
-          if (lexical_rank >= lexical_cfg.limit)
-            break;
-          auto candidate = LexicalCandidate (
-              p_ctx, tx, hit.memory_id,
-              static_cast<long long> (exclusion_ts), embedding_dim);
-          if (!candidate)
-            continue;
-          ++lexical_rank;
-          fused_scores[hit.memory_id]
-              += lexical_cfg.weight
-                 / (lexical_cfg.rrf_k + static_cast<double> (lexical_rank));
-          if (candidates.count (hit.memory_id) != 0)
-            continue;
-          candidate->seed_score = core::Map01 (
-              Cosine (signal.embedding, candidate->embedding));
-          candidate->score = core::Clamp (candidate->seed_score, 0.0, 1.0);
-          InsertOrBoost (candidates, std::move (*candidate));
-          ++lexical_added;
-        }
-    }
-  profile_timing ("GraphRetrieve.lexical_seeds", section_start);
-  context.AddOperationTiming ("GraphRetrieve.lexical_hits",
-                              static_cast<double> (lexical_hits));
-  context.AddOperationTiming ("GraphRetrieve.lexical_added",
-                              static_cast<double> (lexical_added));
-
-  // Cross-modal channel for queries of any modality (see
-  // CrossModalSeedConfig): one gap-corrected list per other stored modality,
-  // fused by reciprocal rank.
-  start_profile_timing ();
-  static const CrossModalSeedConfig xmodal_cfg = LoadCrossModalSeedConfig ();
-  std::size_t xmodal_hits = 0;
-  std::size_t xmodal_added = 0;
-  if (xmodal_cfg.enabled && xmodal_cfg.limit > 0
-      && signal.retention == Retention::Ephemeral && embedding_dim > 0
-      && !signal.modality.empty ())
-    {
-      std::map<std::string, std::vector<CrossModalHit>> lists;
-      try
-        {
-          lists = SearchCrossModalVectors (p_ctx, tx, signal.embedding,
-                                           signal.modality, xmodal_cfg);
-        }
-      catch (const std::exception &e)
-        {
-          telemetry::LogWarn (
-              "cortext.graph_retrieval.cross_modal_unavailable",
-              { telemetry::Attribute::String ("error", e.what ()) });
-        }
-      for (const auto &[modality, hits] : lists)
-        {
-          (void)modality;
-          xmodal_hits += hits.size ();
-          if (!hits.empty () && fused_scores.empty ())
-            for (std::size_t rank = 0; rank < seeded.size (); ++rank)
-              fused_scores[seeded[rank].memory_id]
-                  += 1.0 / (xmodal_cfg.rrf_k + static_cast<double> (rank + 1));
-          std::size_t list_rank = 0;
-          for (const auto &hit : hits)
-            {
-              if (list_rank >= xmodal_cfg.limit)
-                break;
-              auto candidate = LexicalCandidate (
-                  p_ctx, tx, hit.memory_id,
-                  static_cast<long long> (exclusion_ts), embedding_dim);
-              if (!candidate)
-                continue;
-              ++list_rank;
-              fused_scores[hit.memory_id]
-                  += xmodal_cfg.weight
-                     / (xmodal_cfg.rrf_k + static_cast<double> (list_rank));
-              if (candidates.count (hit.memory_id) != 0)
-                continue;
-              candidate->seed_score = core::Map01 (
-                  Cosine (signal.embedding, candidate->embedding));
-              candidate->score = core::Clamp (candidate->seed_score, 0.0, 1.0);
-              InsertOrBoost (candidates, std::move (*candidate));
-              ++xmodal_added;
-            }
-        }
-    }
-  profile_timing ("GraphRetrieve.cross_modal_seeds", section_start);
-  context.AddOperationTiming ("GraphRetrieve.cross_modal_hits",
-                              static_cast<double> (xmodal_hits));
-  context.AddOperationTiming ("GraphRetrieve.cross_modal_added",
-                              static_cast<double> (xmodal_added));
 
   // Temporal channel for queries with a reference time: the long-term
-  // memories nearest it in time (either direction), fused by reciprocal rank
-  // like the keyword channel. It only adds candidates and rank mass; the
-  // dense and keyword lists keep theirs. Time is stored signal metadata, so
-  // every query modality uses it alike.
+  // memories nearest it in time (either direction), fused by reciprocal rank.
+  // Time is stored signal metadata, so every query modality uses it alike.
   if (reference_query && embedding_dim > 0)
     {
       start_profile_timing ();
@@ -2608,11 +2788,12 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
                   tx, reference_ts, static_cast<long long> (exclusion_ts),
                   temporal_cfg.limit * 2 + 4);
             }
-          catch (const std::exception &e)
+          catch (const std::exception &)
             {
               telemetry::LogWarn (
                   "cortext.graph_retrieval.temporal_unavailable",
-                  { telemetry::Attribute::String ("error", e.what ()) });
+                  { telemetry::Attribute::String ("error_code",
+                                                  "query_failed") });
             }
         }
       std::size_t temporal_added = 0;
@@ -2620,12 +2801,12 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
       if (!hits.empty () && fused_scores.empty ())
         for (std::size_t rank = 0; rank < seeded.size (); ++rank)
           fused_scores[seeded[rank].memory_id]
-              += 1.0 / (lexical_cfg.rrf_k + static_cast<double> (rank + 1));
+              += 1.0 / (temporal_cfg.rrf_k + static_cast<double> (rank + 1));
       for (const auto &hit : hits)
         {
           if (temporal_rank >= temporal_cfg.limit)
             break;
-          auto candidate = LexicalCandidate (
+          auto candidate = ResolveSeedCandidate (
               p_ctx, tx, hit.memory_id, static_cast<long long> (exclusion_ts),
               embedding_dim);
           if (!candidate)
@@ -2633,11 +2814,11 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
           ++temporal_rank;
           fused_scores[hit.memory_id]
               += temporal_cfg.weight
-                 / (lexical_cfg.rrf_k + static_cast<double> (temporal_rank));
+                 / (temporal_cfg.rrf_k + static_cast<double> (temporal_rank));
           if (candidates.count (hit.memory_id) != 0)
             continue;
           candidate->seed_score
-              = core::Map01 (Cosine (signal.embedding, candidate->embedding));
+              = core::Map01 (score_cosine (candidate->embedding));
           candidate->score = core::Clamp (candidate->seed_score, 0.0, 1.0);
           InsertOrBoost (candidates, std::move (*candidate));
           ++temporal_added;
@@ -2690,45 +2871,6 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
   context.AddOperationTiming ("GraphRetrieve.neighbours_deferred",
                               static_cast<double> (neighbours_deferred));
 
-  // Queries only: the learned late-interaction reranker reorders the head of
-  // the pool after neighbour deferral and before the output cut, so the
-  // packet follows its order. It runs after deferral on purpose: deferring
-  // the neighbours of its picks lowered Eval1 packet gold-turn recall from
-  // 0.938 to 0.892; deferral still orders memories it does not move.
-  // A query whose tower has no trained position map (no query vectors, e.g.
-  // audio today) keeps the engine order: the model never learned to rank
-  // from a lone global vector.
-  if (signal.retention == Retention::Ephemeral
-      && context.GetConfig ().late_interaction != nullptr
-      && signal.late_interaction.count > 0)
-    {
-      const auto li_start = std::chrono::steady_clock::now ();
-      telemetry::ScopedSpan li_span ("cortext.retrieval.late_interaction");
-      std::size_t li_moved = 0;
-      try
-        {
-          li_moved = RerankLateInteraction (
-              *context.GetConfig ().late_interaction, signal, tx, ranked_all);
-          li_span.SetAttribute ("cortext.li.moved",
-                                static_cast<std::int64_t> (li_moved));
-          li_span.SetStatusOk ();
-        }
-      catch (const std::exception &e)
-        {
-          telemetry::LogWarn (
-              "cortext.graph_retrieval.late_interaction_unavailable",
-              { telemetry::Attribute::String ("error", e.what ()) });
-        }
-      context.AddOperationTiming ("GraphRetrieve.li_moved",
-                                  static_cast<double> (li_moved));
-      context.AddOperationTiming (
-          "GraphRetrieve.late_interaction_ms",
-          std::chrono::duration<double, std::milli> (
-              std::chrono::steady_clock::now () - li_start)
-              .count ());
-    }
-
-
   // Standing memories join query packets whatever their rank here.
   if (signal.retention == Retention::Ephemeral && embedding_dim > 0)
     {
@@ -2738,13 +2880,13 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
         {
           standing_ids = SelectStandingSignals (
               p_ctx, tx, signal, static_cast<long long> (exclusion_ts),
-              embedding_dim, lexical_cfg.rrf_k);
+              embedding_dim, anisotropy_ptr, zca_ptr, &zca_rescore_ms);
         }
-      catch (const std::exception &e)
+      catch (const std::exception &)
         {
           telemetry::LogWarn (
               "cortext.graph_retrieval.standing_unavailable",
-              { telemetry::Attribute::String ("error", e.what ()) });
+              { telemetry::Attribute::String ("error_code", "query_failed") });
         }
       context.AddOperationTiming ("GraphRetrieve.standing_selected",
                                   static_cast<double> (standing_ids.size ()));
@@ -2857,6 +2999,9 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
       context.AddOperationTiming ("GraphRetrieve.rows_visited_activity",
                                   rows_visited > 0 ? 1.0 : 0.0);
     }
+  context.AddOperationTiming ("GraphRetrieve.rank1_proj_ms", rank1_proj_ms);
+  context.AddOperationTiming ("GraphRetrieve.zca_build_ms", zca_build_ms);
+  context.AddOperationTiming ("GraphRetrieve.zca_rescore_ms", zca_rescore_ms);
   context.AddOperationTiming (
       "GraphRetrieve.total",
       std::chrono::duration<double, std::milli> (
@@ -2867,7 +3012,13 @@ GraphAugmentedRetrieveCandidates::Execute (OperationContext &context,
     telemetry::Attribute::Int64 ("selected_count",
                                  static_cast<int64_t> (ranked.size ())),
     telemetry::Attribute::Int64 ("seed_count",
-                                 static_cast<int64_t> (seeded.size ()))
+                                 static_cast<int64_t> (seeded.size ())),
+    telemetry::Attribute::Bool ("cortext.retrieval.rank1_active",
+                                anisotropy_active),
+    telemetry::Attribute::Bool ("cortext.retrieval.zca_active", zca_active),
+    telemetry::Attribute::String (
+        "cortext.retrieval.zca_mode",
+        zca_active ? "zca" : (anisotropy_active ? "rank1" : "raw"))
   });
 }
 

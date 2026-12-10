@@ -1,4 +1,4 @@
-# Negative Results: Bio-Inspired Lifecycle Mechanisms Under Long-Horizon Ablation {#sec-negative}
+# Negative Results: Lifecycle Mechanisms and Retrieval Geometry Alternatives {#sec-negative}
 
 Earlier versions of this paper presented these memory-lifecycle mechanisms
 as the architecture's core:
@@ -246,3 +246,23 @@ remain, and both are live:
 
 The composite score itself is live too (@sec-structural-metrics). It is not
 a write gate.
+
+## Modality-Agnostic Retrieval Geometry Alternatives (December 2026) {#sec-negative-geometry}
+
+During the `v3.0.0` cutover to unified EmbeddingGemma-2 vectors, we tested
+three prominent embedding-space and fast-weight retrieval alternatives against
+store-wide Rank-1 anisotropy projection and closed-form Regularized ZCA
+Whitening (@sec-retrieval). None survived controlled head-to-head ablation.
+
+| Candidate mechanism | Hypothesis | Measured outcome | Disposition |
+|---|---|---|---|
+| Per-modality mean-centering (Liang et al. modality gap removal) | Subtracting per-modality means closes the cross-modal gap | Monotonically degraded cross-modal `t2i` MRR (`-1.56 pp` to `-11.02 pp`) across every tested $\alpha > 0$, whereas unified store-wide Rank-1 + ZCA improved both unimodal and cross-modal retrieval | Rejected; unified store-wide Rank-1 + ZCA retained |
+| Online associative fast weights (`W_delta`, `M_titans`, `H_ortho`) | Online outer-product fast-weight memory improves multi-hop recall | Zero net gain even on LoCoMo Multi-Hop (`-0.2 pp` to `-8.8 pp`), while doubling ANN lookup latency (`1.01 -> 2.17 ms` at 500k vectors) | Rejected |
+| From-scratch Top-K Sparse Autoencoder (`SAE_recon`, `SAE_jepa`, Neural-IDF) | Learned sparse dictionary decorrelates concepts better than linear whitening | Beat Rank-1 alone (`+2.1 pp`), but lost head-to-head to closed-form Regularized ZCA on every major benchmark (`+1.98 pp` vs `+3.31 pp` LoCoMo RR); stacking SAE on top of ZCA yielded `+0.06 pp` (noise) | Rejected; closed-form ZCA retained |
+
+The common lesson mirrors the October lifecycle ablation: closed-form
+second-order geometry ($P = I - \beta \hat{\mu}\hat{\mu}^\top$ followed by
+$W = (C + \varepsilon_{\text{eff}} I)^{-1/2}$ queried via its exact adjoint)
+outperformed both modality-split heuristics and learned online or dictionary
+adapters at a fraction of the latency and complexity, with zero training data
+and zero index rebuilds.

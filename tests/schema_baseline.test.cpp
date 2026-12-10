@@ -282,10 +282,10 @@ RequireSameSchema (const SchemaSnapshot &expected,
 }
 
 std::unique_ptr<SQLiteStore>
-BaselineStore ()
+BaselineStore (int embedding_dim = 256)
 {
   auto store = SQLiteStore::Create (":memory:");
-  cortext::store::ApplyMigrations (*store);
+  cortext::store::ApplyMigrations (*store, embedding_dim);
   return store;
 }
 
@@ -323,12 +323,6 @@ public:
   void Close () override {}
 };
 
-std::size_t
-CountRows (Store &store, const std::string &sql)
-{
-  return store.Execute (sql).size ();
-}
-
 } // namespace
 
 TEST_CASE ("Fresh stores get the baseline, not the legacy chain",
@@ -342,11 +336,22 @@ TEST_CASE ("Fresh stores get the baseline, not the legacy chain",
   // The chain would create and drop these; the baseline never has them.
   REQUIRE (store->Execute ("SELECT 1 FROM sqlite_schema WHERE name IN ("
                            "'soft_anchors', 'rif_recovery_clock', "
-                           "'standing_memories', 'meta_learning_coeffs')")
+                           "'standing_memories', 'meta_learning_coeffs', "
+                           "'memory_text_fts', 'memory_signal_li_codes', "
+                           "'cortext_pending_backfills')")
                .empty ());
-  // A fresh store has nothing to backfill.
-  REQUIRE (CountRows (*store, "SELECT name FROM cortext_pending_backfills")
-           == 0);
+
+  // Default fresh ApplyMigrations uses 512d embeddings with chunk_size=128.
+  {
+    auto fresh = BaselineStore (512);
+    const auto ddl_rows = fresh->Execute (
+        "SELECT sql FROM sqlite_schema "
+        "WHERE type = 'table' AND name = 'embeddings'");
+    REQUIRE (ddl_rows.size () == 1);
+    const auto ddl = Text (ddl_rows[0], "sql");
+    REQUIRE (ddl.find ("float[512]") != std::string::npos);
+    REQUIRE (ddl.find ("chunk_size=128") != std::string::npos);
+  }
 
   // The empty-store pass runs the baseline statements and no legacy
   // create-then-drop DDL.
@@ -390,7 +395,7 @@ TEST_CASE ("Baseline schema equals the legacy chain on file stores",
   std::filesystem::create_directories (dir);
   {
     auto baseline = SQLiteStore::Create ((dir / "baseline.db").string ());
-    cortext::store::ApplyMigrations (*baseline);
+    cortext::store::ApplyMigrations (*baseline, 256);
     auto chain = SQLiteStore::Create ((dir / "chain.db").string ());
     cortext::store::DebugApplyLegacyMigrationChainThroughForTest (
         *chain, kAllMigrations);
@@ -425,7 +430,7 @@ TEST_CASE ("Schema comparison catches a changed table, column, index or "
   SECTION ("missing table")
   {
     auto store = BaselineStore ();
-    store->Execute ("DROP TABLE cortext_pending_backfills");
+    store->Execute ("DROP TABLE memory_signal_vectors");
     const auto changed = Snapshot (*store);
     REQUIRE (changed.objects != reference.objects);
     REQUIRE (changed.columns != reference.columns);
@@ -436,8 +441,7 @@ TEST_CASE ("Schema comparison catches a changed table, column, index or "
     store->Execute ("DROP TABLE standing_signals");
     store->Execute ("CREATE TABLE standing_signals ("
                     "  signal_id INTEGER PRIMARY KEY,"
-                    "  start_ts INTEGER NOT NULL,"
-                    "  terms TEXT NOT NULL DEFAULT 'x')");
+                    "  start_ts INTEGER NOT NULL DEFAULT 7)");
     const auto changed = Snapshot (*store);
     REQUIRE (changed.objects != reference.objects);
     REQUIRE (changed.columns != reference.columns);
@@ -445,8 +449,8 @@ TEST_CASE ("Schema comparison catches a changed table, column, index or "
   SECTION ("seed row")
   {
     auto store = BaselineStore ();
-    store->Execute ("INSERT INTO cortext_pending_backfills(name) "
-                    "VALUES ('memory_text_fts')");
+    store->Execute ("INSERT INTO standing_signals(signal_id, start_ts) "
+                    "VALUES (1, 1000)");
     REQUIRE (Snapshot (*store).rows != reference.rows);
   }
   SECTION ("version pragma")
@@ -483,7 +487,7 @@ TEST_CASE ("Historical stores upgrade to the baseline schema",
           = cortext::store::DebugGetAppliedMigrationIdsForTest (*store);
       REQUIRE (*before.rbegin () == version);
 
-      cortext::store::ApplyMigrations (*store);
+      cortext::store::ApplyMigrations (*store, 256);
 
       const auto after
           = cortext::store::DebugGetAppliedMigrationIdsForTest (*store);
@@ -492,37 +496,12 @@ TEST_CASE ("Historical stores upgrade to the baseline schema",
     }
 }
 
-TEST_CASE ("Upgraded stores holding memories queue their backfills",
-           "[schema][migration][baseline][upgrade][backfill]")
-{
-  auto store = ChainStore (48);
-  std::vector<float> embedding (256, 0.0f);
-  embedding[0] = 1.0f;
-  store->Execute ("INSERT INTO embeddings (embedding_id, embedding, "
-                  "created_at) VALUES (1, ?, 1000)",
-                  { embedding });
-  store->Execute ("INSERT INTO memories (memory_id, embedding_id, source_id, "
-                  "kind, start_ts, created_at) "
-                  "VALUES (1, 1, 'opaque/source', 'LONG_TERM', 1000, 1000)");
-
-  cortext::store::ApplyMigrations (*store);
-
-  std::set<std::string> pending;
-  for (const auto &row :
-       store->Execute ("SELECT name FROM cortext_pending_backfills"))
-    pending.insert (Text (row, "name"));
-  REQUIRE (pending
-           == std::set<std::string>{ "memory_text_fts", "standing_signals" });
-  RequireSameSchema (Snapshot (*BaselineStore (), false),
-                     Snapshot (*store, false));
-}
-
 TEST_CASE ("Applying migrations twice changes nothing",
            "[schema][migration][baseline]")
 {
   auto store = BaselineStore ();
   const auto first = Snapshot (*store);
-  cortext::store::ApplyMigrations (*store);
+  cortext::store::ApplyMigrations (*store, 256);
   RequireSameSchema (first, Snapshot (*store));
 }
 

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(cortext VERSION 2.0.0 LANGUAGES C CXX)
+project(cortext VERSION 3.0.0 LANGUAGES C CXX)
 
 set(CORTEXT_TARGET_IOS OFF)
 if(IOS OR CMAKE_SYSTEM_NAME STREQUAL "iOS" OR CMAKE_OSX_SYSROOT MATCHES "iphone")
@@ -41,57 +41,17 @@ option(CORTEXT_ENABLE_AUDIO "Build Cortext audio ingestion and embedding support
 option(CORTEXT_ENABLE_IMAGE "Build Cortext image ingestion and embedding support" ON)
 option(CORTEXT_ALLOW_UNSUPPORTED_TEXT_ONLY_BUILD
        "Allow unsupported builds with Cortext audio or image support disabled" OFF)
-option(CORTEXT_FETCH_GGML
-       "Fetch and build bundled ggml when CORTEXT_GGML_SOURCE_DIR is unset" ON)
-option(CORTEXT_USE_SYSTEM_GGML
-       "Use preinstalled ggml headers/libraries instead of bundled ggml" OFF)
-option(CORTEXT_ALLOW_CLANGCL_ARM
-       "Allow clang-cl for ARM ggml (requires explicit opt-in)" OFF)
-# Default ON: link Git AIST shards into libcortext; assemble full GGUF at load.
-# Opt out with -DCORTEXT_EMBED_AIST_MODEL=OFF (thin native + external model path).
-# MSVC cannot .incbin shards — configure fails unless you opt out.
-set(_cortext_embed_aist_default ON)
-if(MSVC OR EMSCRIPTEN OR BUILD_WASM)
-  # WASM uses CORTEXT_WASM_PRELOAD_MODEL_ASSETS_DIR; MSVC needs Clang or OFF.
-  set(_cortext_embed_aist_default OFF)
-endif()
-option(CORTEXT_EMBED_AIST_MODEL
-       "Link AIST model shards into libcortext (default ON; set OFF to opt out)"
-       ${_cortext_embed_aist_default})
-# Network fetch is a build-time bootstrap when shards/embed are unavailable.
-# MSVC cannot .incbin, so default fetch ON there so a stock MSVC configure can
-# still obtain a full GGUF for runtime discovery.
-set(_cortext_fetch_aist_default OFF)
-if(MSVC)
-  set(_cortext_fetch_aist_default ON)
-endif()
-option(CORTEXT_FETCH_AIST_MODEL
-       "Download the AIST GGUF model during the build when local assets are missing"
-       ${_cortext_fetch_aist_default})
+set(CORTEXT_LLAMA_CPP_PREFIX "" CACHE PATH
+    "Optional prefix for prebuilt llama.cpp >= v1.1.0 (libllama + libmtmd + ggml); uses pinned FetchContent v1.1.0 when unset")
+option(CORTEXT_USE_SYSTEM_LLAMA_CPP
+       "Opt-in probe of standard system prefixes for prebuilt llama.cpp >= v1.1.0 when CORTEXT_LLAMA_CPP_PREFIX is unset" OFF)
 option(CORTEXT_DISABLE_OPENTELEMETRY "Disable OpenTelemetry integration" OFF)
 option(CORTEXT_OPENTELEMETRY_EXPORTERS
        "Build optional OpenTelemetry exporter dependencies" OFF)
 option(CORTEXT_EXPERIMENT_HOOKS
        "Enable experimental environment-variable ablation hooks" OFF)
-set(CORTEXT_GGML_SOURCE_DIR "" CACHE PATH
-    "Optional local ggml checkout")
-set(CORTEXT_GGML_GIT_REPOSITORY "https://github.com/ggml-org/ggml.git"
-    CACHE STRING "Repository used when CORTEXT_FETCH_GGML=ON")
-set(CORTEXT_GGML_GIT_TAG "v0.9.5"
-    CACHE STRING "Commit/tag used when CORTEXT_FETCH_GGML=ON")
-set(CORTEXT_GGML_OPENMP_DEFAULT ON)
-if(BUILD_SHARED_LIBS)
-  set(CORTEXT_GGML_OPENMP_DEFAULT OFF)
-endif()
-option(CORTEXT_GGML_OPENMP
-       "Enable OpenMP in the bundled ggml backend" ${CORTEXT_GGML_OPENMP_DEFAULT})
 set(CORTEXT_WASM_PRELOAD_MODEL_ASSETS_DIR "" CACHE PATH
     "Optional model asset root to embed into the browser WASM bundle at /models")
-set(CORTEXT_MODEL_ASSETS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/models" CACHE PATH
-    "Directory where Cortext build-time model assets are stored")
-set(CORTEXT_AIST_MODEL_QUANT "q8_0" CACHE STRING
-    "AIST GGUF quantization to download by default: q8_0, q5_1, or all")
-set_property(CACHE CORTEXT_AIST_MODEL_QUANT PROPERTY STRINGS q8_0 q5_1 all)
 
 if(DEFINED CORTEXT_DISABLE_AUDIO AND CORTEXT_DISABLE_AUDIO)
   set(CORTEXT_ENABLE_AUDIO OFF CACHE BOOL
@@ -147,62 +107,6 @@ if(EMSCRIPTEN)
 endif()
 
 include(FetchContent)
-
-if(NOT CORTEXT_AIST_MODEL_QUANT MATCHES "^(q8_0|q5_1|all)$")
-  message(FATAL_ERROR
-    "CORTEXT_AIST_MODEL_QUANT must be one of: q8_0, q5_1, all")
-endif()
-
-set(CORTEXT_EMBEDDED_AIST_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated/aist_embed")
-if(CORTEXT_EMBED_AIST_MODEL)
-  if(MSVC AND NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
-    message(FATAL_ERROR
-      "CORTEXT_EMBED_AIST_MODEL is not supported with MSVC (.incbin). "
-      "Use Clang/GCC, or set -DCORTEXT_EMBED_AIST_MODEL=OFF and provide "
-      "CORTEXT_AIST_MODEL_PATH / models/ at runtime.")
-  endif()
-  find_package(Python3 COMPONENTS Interpreter REQUIRED)
-  enable_language(ASM)
-  set(_cortext_embed_stamp "${CORTEXT_EMBEDDED_AIST_GEN_DIR}/cortext_embed_aist.enabled")
-  set(_cortext_embed_asm "${CORTEXT_EMBEDDED_AIST_GEN_DIR}/aist_embedded_blobs.S")
-  set(_cortext_embed_meta "${CORTEXT_EMBEDDED_AIST_GEN_DIR}/aist_embedded_meta.h")
-  set(_cortext_embed_table "${CORTEXT_EMBEDDED_AIST_GEN_DIR}/aist_embedded_table.inc")
-  # Prefer tracked Git shards (no LFS). Full .gguf is never required in the tree.
-  file(GLOB _cortext_aist_shard_files
-       "${CMAKE_CURRENT_SOURCE_DIR}/models/AIST-87M-GGUF/chunks/AIST-87M_q8_0.gguf.part-*"
-       "${CMAKE_CURRENT_SOURCE_DIR}/models/AIST-87M-GGUF/chunks/AIST-87M-LI.gguf.part-*")
-  add_custom_command(
-    OUTPUT
-      "${_cortext_embed_stamp}"
-      "${_cortext_embed_asm}"
-      "${_cortext_embed_meta}"
-      "${_cortext_embed_table}"
-    COMMAND "${Python3_EXECUTABLE}"
-            "${CMAKE_CURRENT_SOURCE_DIR}/scripts/prepare_embedded_aist.py"
-            --out-dir "${CORTEXT_EMBEDDED_AIST_GEN_DIR}"
-    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-    DEPENDS
-      "${CMAKE_CURRENT_SOURCE_DIR}/scripts/prepare_embedded_aist.py"
-      "${CMAKE_CURRENT_SOURCE_DIR}/scripts/shard_model.py"
-      "${CMAKE_CURRENT_SOURCE_DIR}/models/manifest.json"
-      "${CMAKE_CURRENT_SOURCE_DIR}/models/mdbr-leaf-ir/vocab.txt"
-      ${_cortext_aist_shard_files}
-    COMMENT "Linking Git AIST shards into libcortext (assemble at load)"
-    VERBATIM
-  )
-  add_custom_target(cortext_aist_embedded_assets
-    DEPENDS "${_cortext_embed_stamp}" "${_cortext_embed_asm}" "${_cortext_embed_meta}")
-elseif(CORTEXT_FETCH_AIST_MODEL)
-  find_package(Python3 COMPONENTS Interpreter REQUIRED)
-  add_custom_target(cortext_aist_model ALL
-    COMMAND "${Python3_EXECUTABLE}"
-            "${CMAKE_CURRENT_SOURCE_DIR}/scripts/download_aist_model.py"
-            --output-dir "${CORTEXT_MODEL_ASSETS_DIR}"
-            --quant "${CORTEXT_AIST_MODEL_QUANT}"
-    COMMENT "Ensuring Cortext AIST GGUF model is present on disk"
-    VERBATIM
-  )
-endif()
 
 # Temporarily disable third-party tests while configuring dependencies.
 set(_cortext_saved_dependency_build_testing "${BUILD_TESTING}")
@@ -306,7 +210,6 @@ add_library(cortext
     src/store/object_store.cpp
     src/store/schema.cpp
     src/store/schema_legacy_migrations.cpp
-    src/store/memory_text_index_internal.cpp
     src/internal/cancellation.cpp
     src/processor/operation_context.cpp
     src/signal_processor.cpp
@@ -317,7 +220,7 @@ add_library(cortext
     src/capi.cpp
     src/telemetry/telemetry.cpp
     src/data/centroids.cpp
-    src/data/embedded_centroid_vectors.cpp
+    src/data/gemma2_centroid_vectors.cpp
     src/operations/centroids.cpp
     src/operations/focus.cpp
     src/operations/recent_context.cpp
@@ -336,12 +239,12 @@ add_library(cortext
     src/operations/embedding_prediction_error.cpp
     src/operations/constructive_recall_internal.cpp
     src/operations/graph_retrieval.cpp
+    src/operations/zca_whitening_internal.cpp
     src/operations/member_vector_index_internal.cpp
-    src/operations/cross_modal_index_internal.cpp
     src/operations/sparse_retrieval_route_internal.cpp
     src/operations/sparse_retrieval_route_sqlite_internal.cpp
     src/operations/retrieval_trace_state.cpp
-    src/operations/standing_memory_internal.cpp
+    src/operations/gemma2_standing_prototypes.cpp
     src/operations/temporal_seed_internal.cpp
     src/operations/neuromodulators.cpp
     # Phase 4: Knowledge Graph Enhancement
@@ -358,250 +261,355 @@ add_library(cortext
     src/operations/capacity_flush.cpp
     # Embedding-model pin (precomputed vectors hard-fail on encoder mismatch)
     src/models/embedding_model_pin.cpp
-    # Baked-in AIST model materialization (payload optional via CORTEXT_EMBED_AIST_MODEL)
-    src/models/aist_embedded_model.cpp
+    # Unified multimodal EmbeddingGemma-2 encoder backed by libllama + libmtmd
+    src/models/embeddinggemma2_encoder.cpp
 )
-
-if(CORTEXT_EMBED_AIST_MODEL)
-  target_sources(cortext PRIVATE "${_cortext_embed_asm}")
-  target_include_directories(cortext PRIVATE "${CORTEXT_EMBEDDED_AIST_GEN_DIR}")
-  target_compile_definitions(cortext PRIVATE CORTEXT_HAS_EMBEDDED_AIST_MODEL=1)
-  add_dependencies(cortext cortext_aist_embedded_assets)
-  set_source_files_properties("${_cortext_embed_asm}" PROPERTIES
-    LANGUAGE ASM
-    COMPILE_FLAGS "-x assembler-with-cpp")
-  message(STATUS "Cortext: AIST shards linked into libcortext (assemble at load; default ON)")
-else()
-  target_compile_definitions(cortext PRIVATE CORTEXT_HAS_EMBEDDED_AIST_MODEL=0)
-  message(STATUS "Cortext: AIST embed opted out (CORTEXT_EMBED_AIST_MODEL=OFF)")
-endif()
-
-if(TARGET cortext_aist_model)
-  add_dependencies(cortext cortext_aist_model)
-endif()
 
 if(WIN32)
   target_link_libraries(cortext PRIVATE shell32)
 endif()
 
-function(cortext_resolve_ggml_source_dir input_dir output_dir)
-  if(EXISTS "${input_dir}/include/ggml.h"
-     AND EXISTS "${input_dir}/include/ggml-backend.h"
-     AND EXISTS "${input_dir}/CMakeLists.txt")
-    set(${output_dir} "${input_dir}" PARENT_SCOPE)
-    return()
+function(_cortext_llama_header_is_v110 header_path out_var)
+  if(EXISTS "${header_path}")
+    file(READ "${header_path}" _hdr_text)
+    string(FIND "${_hdr_text}" "llama_batch_ext" _pos)
+    if(NOT _pos EQUAL -1)
+      set(${out_var} TRUE PARENT_SCOPE)
+      return()
+    endif()
   endif()
-  message(FATAL_ERROR
-    "CORTEXT_GGML_SOURCE_DIR must point to a ggml source directory: "
-    "${input_dir}")
+  set(${out_var} FALSE PARENT_SCOPE)
 endfunction()
 
-# ggml v0.9.5 rejects MSVC in its ARM guard. Some clang-cl runners report
-# MSVC to CMake, so an explicit opt-in patches only the fetched, pinned source
-# before its subdirectory is added. Keep this exact guard match so a changed
-# ggml tag fails loudly instead of being rewritten by an arbitrary replacement.
-function(cortext_patch_fetched_ggml_arm_guard ggml_source_dir)
-  if(NOT CORTEXT_ALLOW_CLANGCL_ARM)
+function(_cortext_probe_llama_prefix prefix allow_split_ggml
+         out_ok out_reason out_llama_inc out_llama_lib out_mtmd_inc out_mtmd_lib
+         out_ggml_inc out_ggml_lib out_ggml_base_lib)
+  set(${out_ok} FALSE PARENT_SCOPE)
+  set(${out_reason} "" PARENT_SCOPE)
+  set(${out_llama_inc} "" PARENT_SCOPE)
+  set(${out_llama_lib} "" PARENT_SCOPE)
+  set(${out_mtmd_inc} "" PARENT_SCOPE)
+  set(${out_mtmd_lib} "" PARENT_SCOPE)
+  set(${out_ggml_inc} "" PARENT_SCOPE)
+  set(${out_ggml_lib} "" PARENT_SCOPE)
+  set(${out_ggml_base_lib} "" PARENT_SCOPE)
+
+  if(NOT EXISTS "${prefix}")
+    set(${out_reason} "prefix directory does not exist" PARENT_SCOPE)
     return()
   endif()
 
-  set(_cortext_ggml_arm_cmake
-      "${ggml_source_dir}/src/ggml-cpu/CMakeLists.txt")
-  if(NOT EXISTS "${_cortext_ggml_arm_cmake}")
-    message(FATAL_ERROR
-      "Expected ggml ARM CMake file is missing: ${_cortext_ggml_arm_cmake}")
-  endif()
-
-  set(_cortext_ggml_arm_guard_old
-      [=[if (MSVC AND NOT CMAKE_C_COMPILER_ID STREQUAL "Clang")]=])
-  set(_cortext_ggml_arm_guard_new
-      [=[if (MSVC AND NOT CMAKE_C_COMPILER_ID STREQUAL "Clang" AND NOT CORTEXT_ALLOW_CLANGCL_ARM)]=])
-  file(READ "${_cortext_ggml_arm_cmake}" _cortext_ggml_arm_contents)
-  string(FIND "${_cortext_ggml_arm_contents}"
-         "${_cortext_ggml_arm_guard_old}" _cortext_guard_first)
-  string(FIND "${_cortext_ggml_arm_contents}"
-         "${_cortext_ggml_arm_guard_new}" _cortext_guard_new_first)
-  if(_cortext_guard_first LESS 0)
-    if(_cortext_guard_new_first LESS 0)
-      message(FATAL_ERROR
-        "Expected ggml v0.9.5 ARM compiler guard text is missing from "
-        "${_cortext_ggml_arm_cmake}; refusing an unscoped patch")
-    endif()
-    string(FIND "${_cortext_ggml_arm_contents}"
-           "${_cortext_ggml_arm_guard_new}" _cortext_guard_new_last REVERSE)
-    if(NOT _cortext_guard_new_first EQUAL _cortext_guard_new_last)
-      message(FATAL_ERROR
-        "Expected exactly one ggml ARM compiler guard in "
-        "${_cortext_ggml_arm_cmake}; refusing an ambiguous patch")
-    endif()
+  set(_llama_h "${prefix}/include/llama.h")
+  if(NOT EXISTS "${_llama_h}")
+    set(${out_reason} "missing ${_llama_h}" PARENT_SCOPE)
     return()
-  elseif(_cortext_guard_new_first GREATER_EQUAL 0)
-    message(FATAL_ERROR
-      "Both original and patched ggml ARM compiler guards are present in "
-      "${_cortext_ggml_arm_cmake}; refusing an ambiguous patch")
   endif()
 
-  string(FIND "${_cortext_ggml_arm_contents}"
-         "${_cortext_ggml_arm_guard_old}" _cortext_guard_last REVERSE)
-  if(NOT _cortext_guard_first EQUAL _cortext_guard_last)
-    message(FATAL_ERROR
-      "Expected exactly one ggml ARM compiler guard in "
-      "${_cortext_ggml_arm_cmake}; refusing an ambiguous patch")
+  _cortext_llama_header_is_v110("${_llama_h}" _is_v110)
+  if(NOT _is_v110)
+    set(${out_reason}
+      "${_llama_h} does not declare llama_batch_ext (llama.cpp >= v1.1.0 is required for EmbeddingGemma-2)"
+      PARENT_SCOPE)
+    return()
   endif()
 
-  string(REPLACE "${_cortext_ggml_arm_guard_old}"
-                 "${_cortext_ggml_arm_guard_new}"
-                 _cortext_ggml_arm_patched "${_cortext_ggml_arm_contents}")
-  file(WRITE "${_cortext_ggml_arm_cmake}" "${_cortext_ggml_arm_patched}")
+  set(_mtmd_h "${prefix}/include/mtmd.h")
+  if(NOT EXISTS "${_mtmd_h}")
+    set(${out_reason} "missing ${_mtmd_h}" PARENT_SCOPE)
+    return()
+  endif()
+
+  set(_ggml_search_prefixes "${prefix}")
+  if(allow_split_ggml)
+    list(APPEND _ggml_search_prefixes
+      /opt/homebrew/opt/ggml
+      /usr/local/opt/ggml
+      /opt/homebrew
+      /usr/local
+      /usr
+    )
+  endif()
+
+  set(_found_ggml_inc "")
+  foreach(_gp IN LISTS _ggml_search_prefixes)
+    if(EXISTS "${_gp}/include/ggml.h" AND EXISTS "${_gp}/include/ggml-backend.h")
+      set(_found_ggml_inc "${_gp}/include")
+      break()
+    endif()
+  endforeach()
+  if(NOT _found_ggml_inc)
+    set(${out_reason} "missing ggml.h / ggml-backend.h under ${prefix}/include" PARENT_SCOPE)
+    return()
+  endif()
+
+  unset(_probe_llama_lib CACHE)
+  find_library(_probe_llama_lib
+    NAMES llama libllama
+    PATHS "${prefix}"
+    PATH_SUFFIXES lib lib64
+    NO_DEFAULT_PATH
+  )
+  set(_res_llama_lib "${_probe_llama_lib}")
+  unset(_probe_llama_lib CACHE)
+  if(NOT _res_llama_lib)
+    set(${out_reason} "missing libllama under ${prefix}/lib" PARENT_SCOPE)
+    return()
+  endif()
+
+  unset(_probe_mtmd_lib CACHE)
+  find_library(_probe_mtmd_lib
+    NAMES mtmd libmtmd
+    PATHS "${prefix}"
+    PATH_SUFFIXES lib lib64
+    NO_DEFAULT_PATH
+  )
+  set(_res_mtmd_lib "${_probe_mtmd_lib}")
+  unset(_probe_mtmd_lib CACHE)
+  if(NOT _res_mtmd_lib)
+    set(${out_reason} "missing libmtmd under ${prefix}/lib" PARENT_SCOPE)
+    return()
+  endif()
+
+  unset(_probe_ggml_lib CACHE)
+  find_library(_probe_ggml_lib
+    NAMES ggml libggml
+    PATHS ${_ggml_search_prefixes}
+    PATH_SUFFIXES lib lib64
+    NO_DEFAULT_PATH
+  )
+  set(_res_ggml_lib "${_probe_ggml_lib}")
+  unset(_probe_ggml_lib CACHE)
+  if(NOT _res_ggml_lib)
+    set(${out_reason} "missing libggml under ${prefix}/lib" PARENT_SCOPE)
+    return()
+  endif()
+
+  unset(_probe_ggml_base_lib CACHE)
+  find_library(_probe_ggml_base_lib
+    NAMES ggml-base libggml-base
+    PATHS ${_ggml_search_prefixes}
+    PATH_SUFFIXES lib lib64
+    NO_DEFAULT_PATH
+  )
+  set(_res_ggml_base_lib "${_probe_ggml_base_lib}")
+  unset(_probe_ggml_base_lib CACHE)
+
+  set(${out_ok} TRUE PARENT_SCOPE)
+  set(${out_llama_inc} "${prefix}/include" PARENT_SCOPE)
+  set(${out_llama_lib} "${_res_llama_lib}" PARENT_SCOPE)
+  set(${out_mtmd_inc} "${prefix}/include" PARENT_SCOPE)
+  set(${out_mtmd_lib} "${_res_mtmd_lib}" PARENT_SCOPE)
+  set(${out_ggml_inc} "${_found_ggml_inc}" PARENT_SCOPE)
+  set(${out_ggml_lib} "${_res_ggml_lib}" PARENT_SCOPE)
+  set(${out_ggml_base_lib} "${_res_ggml_base_lib}" PARENT_SCOPE)
 endfunction()
 
-set(CORTEXT_GGML_AVAILABLE OFF)
+set(CORTEXT_EMBEDDINGGEMMA2_AVAILABLE OFF)
 if(NOT EMSCRIPTEN)
-  set(_cortext_ggml_header_path "")
-  if(CORTEXT_USE_SYSTEM_GGML)
-    set(CORTEXT_GGML_INCLUDE_DIR "${CORTEXT_GGML_INCLUDE_DIR}" CACHE PATH
-        "Path to the directory containing ggml.h and ggml-backend.h")
-    set(CORTEXT_GGML_LIBRARY "${CORTEXT_GGML_LIBRARY}" CACHE FILEPATH
-        "Path to libggml")
-    set(CORTEXT_GGML_BASE_LIBRARY "${CORTEXT_GGML_BASE_LIBRARY}" CACHE FILEPATH
-        "Path to libggml-base")
-    set(CORTEXT_GGML_CPU_LIBRARY "${CORTEXT_GGML_CPU_LIBRARY}" CACHE FILEPATH
-        "Path to libggml-cpu")
-    set(CORTEXT_GGML_BLAS_LIBRARY "${CORTEXT_GGML_BLAS_LIBRARY}" CACHE FILEPATH
-        "Path to libggml-blas")
-    find_path(CORTEXT_GGML_INCLUDE_DIR
-      NAMES ggml.h ggml-backend.h
-      PATHS /opt/homebrew/include /usr/local/include
-    )
-    find_library(CORTEXT_GGML_LIBRARY
-      NAMES ggml libggml
-      PATHS /opt/homebrew/lib /usr/local/lib
-    )
-    find_library(CORTEXT_GGML_BASE_LIBRARY
-      NAMES ggml-base libggml-base
-      PATHS /opt/homebrew/lib /usr/local/lib
-    )
-    find_library(CORTEXT_GGML_CPU_LIBRARY
-      NAMES ggml-cpu libggml-cpu
-      PATHS /opt/homebrew/lib /usr/local/lib
-    )
-    find_library(CORTEXT_GGML_BLAS_LIBRARY
-      NAMES ggml-blas libggml-blas
-      PATHS /opt/homebrew/lib /usr/local/lib
-    )
+  set(_cortext_llama_prebuilt_ok FALSE)
+  set(_cortext_llama_matched_prefix "")
+  set(_cortext_llama_include_dir "")
+  set(_cortext_llama_lib "")
+  set(_cortext_mtmd_include_dir "")
+  set(_cortext_mtmd_lib "")
+  set(_cortext_ggml_include_dir "")
+  set(_cortext_ggml_lib "")
+  set(_cortext_ggml_base_lib "")
 
-    if(NOT CORTEXT_GGML_INCLUDE_DIR
-       OR NOT CORTEXT_GGML_LIBRARY
-       OR NOT CORTEXT_GGML_CPU_LIBRARY)
+  if(CORTEXT_LLAMA_CPP_PREFIX)
+    _cortext_probe_llama_prefix(
+      "${CORTEXT_LLAMA_CPP_PREFIX}" FALSE
+      _cortext_llama_prebuilt_ok _cortext_llama_probe_reason
+      _cortext_llama_include_dir _cortext_llama_lib
+      _cortext_mtmd_include_dir _cortext_mtmd_lib
+      _cortext_ggml_include_dir _cortext_ggml_lib _cortext_ggml_base_lib
+    )
+    if(NOT _cortext_llama_prebuilt_ok)
       message(FATAL_ERROR
-        "CORTEXT_USE_SYSTEM_GGML=ON but system ggml was not found. "
-        "Set CORTEXT_GGML_INCLUDE_DIR/CORTEXT_GGML_LIBRARY/"
-        "CORTEXT_GGML_CPU_LIBRARY, or leave CORTEXT_USE_SYSTEM_GGML=OFF "
-        "to build bundled ggml.")
+        "Cortext v3 requires llama.cpp >= v1.1.0 (with llama_batch_ext, mtmd.h, "
+        "libllama, libmtmd, and ggml), but CORTEXT_LLAMA_CPP_PREFIX='${CORTEXT_LLAMA_CPP_PREFIX}' "
+        "failed validation: ${_cortext_llama_probe_reason}. "
+        "Install llama.cpp >= v1.1.0 at that prefix or unset CORTEXT_LLAMA_CPP_PREFIX "
+        "to fetch and build llama.cpp v1.1.0 automatically via FetchContent.")
     endif()
-
-    set(CORTEXT_GGML_AVAILABLE ON)
-    set(_cortext_ggml_header_path "${CORTEXT_GGML_INCLUDE_DIR}/ggml-backend.h")
-    target_include_directories(cortext PRIVATE "${CORTEXT_GGML_INCLUDE_DIR}")
-    target_link_libraries(cortext PRIVATE
-      ${CORTEXT_GGML_LIBRARY}
-      ${CORTEXT_GGML_CPU_LIBRARY}
+    set(_cortext_llama_matched_prefix "${CORTEXT_LLAMA_CPP_PREFIX}")
+  elseif(CORTEXT_USE_SYSTEM_LLAMA_CPP)
+    set(_cortext_standard_llama_prefixes
+      /opt/homebrew/opt/llama.cpp
+      /usr/local/opt/llama.cpp
+      /opt/homebrew
+      /usr/local
+      /usr
     )
-    if(CORTEXT_GGML_BASE_LIBRARY)
-      target_link_libraries(cortext PRIVATE ${CORTEXT_GGML_BASE_LIBRARY})
-    endif()
-    if(CORTEXT_GGML_BLAS_LIBRARY)
-      target_link_libraries(cortext PRIVATE ${CORTEXT_GGML_BLAS_LIBRARY})
-    endif()
-    if(APPLE AND CORTEXT_GGML_BLAS_LIBRARY)
-      find_library(ACCELERATE_FRAMEWORK Accelerate REQUIRED)
-      target_link_libraries(cortext PRIVATE ${ACCELERATE_FRAMEWORK})
-    endif()
-    message(STATUS "Using system ggml backend from ${CORTEXT_GGML_INCLUDE_DIR}")
-  elseif(CORTEXT_GGML_SOURCE_DIR OR CORTEXT_FETCH_GGML)
-    set(_cortext_saved_build_shared_libs "${BUILD_SHARED_LIBS}")
-    set(BUILD_SHARED_LIBS OFF CACHE BOOL "Build shared libraries" FORCE)
-
-    set(GGML_STATIC ON CACHE BOOL "" FORCE)
-    set(GGML_OPENMP ${CORTEXT_GGML_OPENMP} CACHE BOOL "" FORCE)
-    set(GGML_BACKEND_DL OFF CACHE BOOL "" FORCE)
-    set(GGML_ALL_WARNINGS OFF CACHE BOOL "" FORCE)
-    set(GGML_ALL_WARNINGS_3RD_PARTY OFF CACHE BOOL "" FORCE)
-    set(GGML_FATAL_WARNINGS OFF CACHE BOOL "" FORCE)
-    set(GGML_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-    set(GGML_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-
-    if(CORTEXT_GGML_SOURCE_DIR)
-      cortext_resolve_ggml_source_dir("${CORTEXT_GGML_SOURCE_DIR}"
-                                      _cortext_ggml_source_dir)
-    else()
-      FetchContent_Declare(
-        cortext_ggml_source
-        GIT_REPOSITORY "${CORTEXT_GGML_GIT_REPOSITORY}"
-        GIT_TAG "${CORTEXT_GGML_GIT_TAG}"
+    foreach(_candidate_prefix IN LISTS _cortext_standard_llama_prefixes)
+      _cortext_probe_llama_prefix(
+        "${_candidate_prefix}" TRUE
+        _candidate_ok _candidate_reason
+        _cand_llama_inc _cand_llama_lib
+        _cand_mtmd_inc _cand_mtmd_lib
+        _cand_ggml_inc _cand_ggml_lib _cand_ggml_base_lib
       )
-      FetchContent_GetProperties(cortext_ggml_source)
-      if(NOT cortext_ggml_source_POPULATED)
-        FetchContent_Populate(cortext_ggml_source)
+      if(_candidate_ok)
+        set(_cortext_llama_prebuilt_ok TRUE)
+        set(_cortext_llama_matched_prefix "${_candidate_prefix}")
+        set(_cortext_llama_include_dir "${_cand_llama_inc}")
+        set(_cortext_llama_lib "${_cand_llama_lib}")
+        set(_cortext_mtmd_include_dir "${_cand_mtmd_inc}")
+        set(_cortext_mtmd_lib "${_cand_mtmd_lib}")
+        set(_cortext_ggml_include_dir "${_cand_ggml_inc}")
+        set(_cortext_ggml_lib "${_cand_ggml_lib}")
+        set(_cortext_ggml_base_lib "${_cand_ggml_base_lib}")
+        break()
+      elseif(EXISTS "${_candidate_prefix}/include/llama.h")
+        message(STATUS
+          "Cortext: skipping prebuilt llama.cpp at ${_candidate_prefix} (${_candidate_reason})")
       endif()
-      cortext_resolve_ggml_source_dir("${cortext_ggml_source_SOURCE_DIR}"
-                                      _cortext_ggml_source_dir)
-      cortext_patch_fetched_ggml_arm_guard("${_cortext_ggml_source_dir}")
+    endforeach()
+  endif()
+
+  if(_cortext_llama_prebuilt_ok)
+    get_filename_component(_cortext_llama_lib_dir "${_cortext_llama_lib}" DIRECTORY)
+    set(_cortext_ggml_cmake_paths "${_cortext_llama_matched_prefix}")
+    if(CORTEXT_USE_SYSTEM_LLAMA_CPP AND NOT CORTEXT_LLAMA_CPP_PREFIX)
+      list(APPEND _cortext_ggml_cmake_paths /opt/homebrew/opt/ggml /usr/local/opt/ggml)
     endif()
+    find_package(ggml CONFIG QUIET
+      PATHS ${_cortext_ggml_cmake_paths}
+      PATH_SUFFIXES lib/cmake/ggml lib64/cmake/ggml
+      NO_DEFAULT_PATH
+    )
+    find_package(llama CONFIG QUIET
+      PATHS "${_cortext_llama_matched_prefix}"
+      PATH_SUFFIXES lib/cmake/llama lib64/cmake/llama
+      NO_DEFAULT_PATH
+    )
 
-    add_subdirectory("${_cortext_ggml_source_dir}"
-                     "${CMAKE_BINARY_DIR}/_deps/ggml"
-                     EXCLUDE_FROM_ALL)
-
-    set(BUILD_SHARED_LIBS "${_cortext_saved_build_shared_libs}" CACHE BOOL
-        "Build shared libraries" FORCE)
-
-    if(BUILD_SHARED_LIBS)
-      foreach(_cortext_ggml_target ggml ggml-base ggml-cpu)
-        if(TARGET ${_cortext_ggml_target})
-          set_target_properties(${_cortext_ggml_target}
-            PROPERTIES POSITION_INDEPENDENT_CODE ON)
-        endif()
-      endforeach()
-    endif()
-
-    if(TARGET ggml AND TARGET ggml-cpu)
-      set(CORTEXT_GGML_AVAILABLE ON)
-      set(_cortext_ggml_header_path
-          "${_cortext_ggml_source_dir}/include/ggml-backend.h")
-      target_include_directories(cortext PRIVATE
-        "${_cortext_ggml_source_dir}/include"
-      )
-      target_link_libraries(cortext PRIVATE ggml ggml-cpu)
-      if(TARGET ggml-base)
-        target_link_libraries(cortext PRIVATE ggml-base)
-      endif()
-      message(STATUS "Using bundled ggml backend from ${_cortext_ggml_source_dir}")
+    target_include_directories(cortext SYSTEM PRIVATE
+      "${_cortext_llama_include_dir}"
+      "${_cortext_mtmd_include_dir}"
+      "${_cortext_ggml_include_dir}"
+    )
+    if(TARGET llama)
+      target_link_libraries(cortext PRIVATE llama)
     else()
-      message(FATAL_ERROR
-        "ggml was added but did not define expected ggml/ggml-cpu targets.")
+      target_link_libraries(cortext PRIVATE "${_cortext_llama_lib}")
     endif()
+    target_link_libraries(cortext PRIVATE "${_cortext_mtmd_lib}")
+    if(TARGET ggml::ggml)
+      target_link_libraries(cortext PRIVATE ggml::ggml)
+    else()
+      target_link_libraries(cortext PRIVATE "${_cortext_ggml_lib}")
+    endif()
+    if(TARGET ggml::ggml-base)
+      target_link_libraries(cortext PRIVATE ggml::ggml-base)
+    elseif(_cortext_ggml_base_lib)
+      target_link_libraries(cortext PRIVATE "${_cortext_ggml_base_lib}")
+    endif()
+    if(UNIX AND NOT APPLE AND _cortext_llama_lib_dir)
+      target_link_options(cortext PUBLIC "-Wl,-rpath,${_cortext_llama_lib_dir}")
+    endif()
+    message(STATUS
+      "Cortext: EmbeddingGemma-2 native encoder enabled via prebuilt llama.cpp >= v1.1.0 "
+      "(prefix=${_cortext_llama_matched_prefix}, mtmd=${_cortext_mtmd_lib})")
   else()
     message(STATUS
-      "ggml library not found and CORTEXT_FETCH_GGML=OFF; "
-      "GGUF kernel backend disabled")
-  endif()
+      "Cortext: no prebuilt llama.cpp >= v1.1.0 found; fetching llama.cpp v1.1.0 statically via FetchContent")
 
-  if(CORTEXT_GGML_AVAILABLE)
-    target_compile_definitions(cortext PRIVATE
-      CORTEXT_ENABLE_GGML=1
-      CORTEXT_GGML_BACKEND_HEADER_PATH=\"${_cortext_ggml_header_path}\"
+    # Save variables that llama.cpp mutates or overrides (especially output directories
+    # and BUILD_SHARED_LIBS, which must be forced OFF so libcortext is self-contained).
+    foreach(_saved_var IN ITEMS
+      BUILD_SHARED_LIBS
+      BUILD_TESTING
+      CMAKE_POSITION_INDEPENDENT_CODE
+      CMAKE_RUNTIME_OUTPUT_DIRECTORY
+      CMAKE_LIBRARY_OUTPUT_DIRECTORY
+      CMAKE_ARCHIVE_OUTPUT_DIRECTORY
     )
-  endif()
-endif()
+      if(DEFINED ${_saved_var})
+        set(_cortext_saved_has_${_saved_var} TRUE)
+        set(_cortext_saved_val_${_saved_var} "${${_saved_var}}")
+      else()
+        set(_cortext_saved_has_${_saved_var} FALSE)
+      endif()
+      if(DEFINED CACHE{${_saved_var}})
+        set(_cortext_saved_cache_has_${_saved_var} TRUE)
+        get_property(_cortext_saved_cache_type_${_saved_var} CACHE ${_saved_var} PROPERTY TYPE)
+        get_property(_cortext_saved_cache_help_${_saved_var} CACHE ${_saved_var} PROPERTY HELPSTRING)
+        set(_cortext_saved_cache_val_${_saved_var} "$CACHE{${_saved_var}}")
+      else()
+        set(_cortext_saved_cache_has_${_saved_var} FALSE)
+      endif()
+    endforeach()
 
-if(CORTEXT_ENABLE_AUDIO AND NOT CORTEXT_GGML_AVAILABLE)
-  message(FATAL_ERROR
-    "Cortext audio support requires AIST ggml kernel ops. Keep "
-    "CORTEXT_FETCH_GGML=ON, set CORTEXT_GGML_SOURCE_DIR to a local ggml "
-    "checkout, provide CORTEXT_GGML_* cache entries, or "
-    "opt out explicitly with -DCORTEXT_ENABLE_AUDIO=OFF "
-    "-DCORTEXT_ALLOW_UNSUPPORTED_TEXT_ONLY_BUILD=ON.")
+    set(BUILD_SHARED_LIBS OFF CACHE BOOL "Build static PIC llama.cpp for self-contained cortext" FORCE)
+    set(BUILD_SHARED_LIBS OFF)
+    set(BUILD_TESTING OFF CACHE BOOL "Disable tests while configuring llama.cpp" FORCE)
+    set(BUILD_TESTING OFF)
+    set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+    set(LLAMA_BUILD_COMMON OFF CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_SERVER OFF CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_APP OFF CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_MTMD ON CACHE BOOL "" FORCE)
+    set(LLAMA_OPENSSL OFF CACHE BOOL "" FORCE)
+    set(LLAMA_SUBPROCESS OFF CACHE BOOL "" FORCE)
+    set(MTMD_VIDEO OFF CACHE BOOL "" FORCE)
+    set(GGML_BACKEND_DL OFF CACHE BOOL "" FORCE)
+    set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
+    set(LLAMA_ALL_WARNINGS OFF CACHE BOOL "" FORCE)
+    set(LLAMA_FATAL_WARNINGS OFF CACHE BOOL "" FORCE)
+    set(GGML_ALL_WARNINGS OFF CACHE BOOL "" FORCE)
+    set(GGML_FATAL_WARNINGS OFF CACHE BOOL "" FORCE)
+    if(APPLE)
+      set(GGML_METAL ON CACHE BOOL "" FORCE)
+      set(GGML_METAL_EMBED_LIBRARY ON CACHE BOOL "" FORCE)
+    endif()
+
+    FetchContent_Declare(
+      llama_cpp
+      GIT_REPOSITORY https://github.com/ggml-org/llama.cpp.git
+      # ggml-org/llama.cpp v1.1.0
+      GIT_TAG 171527522610996f5f0acf12334e185156ca8f44
+    )
+    FetchContent_MakeAvailable(llama_cpp)
+
+    foreach(_saved_var IN ITEMS
+      BUILD_SHARED_LIBS
+      BUILD_TESTING
+      CMAKE_POSITION_INDEPENDENT_CODE
+      CMAKE_RUNTIME_OUTPUT_DIRECTORY
+      CMAKE_LIBRARY_OUTPUT_DIRECTORY
+      CMAKE_ARCHIVE_OUTPUT_DIRECTORY
+    )
+      if(_cortext_saved_cache_has_${_saved_var})
+        set(${_saved_var} "${_cortext_saved_cache_val_${_saved_var}}"
+          CACHE ${_cortext_saved_cache_type_${_saved_var}}
+                "${_cortext_saved_cache_help_${_saved_var}}" FORCE)
+      else()
+        unset(${_saved_var} CACHE)
+      endif()
+      if(_cortext_saved_has_${_saved_var})
+        set(${_saved_var} "${_cortext_saved_val_${_saved_var}}")
+      else()
+        unset(${_saved_var})
+      endif()
+    endforeach()
+
+    target_include_directories(cortext SYSTEM PRIVATE
+      "${llama_cpp_SOURCE_DIR}/include"
+      "${llama_cpp_SOURCE_DIR}/tools/mtmd"
+      "${llama_cpp_SOURCE_DIR}/ggml/include"
+    )
+    target_link_libraries(cortext PRIVATE llama mtmd ggml ggml-base)
+    message(STATUS
+      "Cortext: EmbeddingGemma-2 native encoder enabled via FetchContent llama.cpp v1.1.0 (static PIC)")
+  endif()
+
+  set(CORTEXT_EMBEDDINGGEMMA2_AVAILABLE ON)
+  target_compile_definitions(cortext PUBLIC CORTEXT_ENABLE_EMBEDDINGGEMMA2=1)
 endif()
 
 if(APPLE)
@@ -610,11 +618,6 @@ if(APPLE)
     target_link_libraries(cortext PUBLIC ${CORTEXT_ACCELERATE_FRAMEWORK})
   endif()
 endif()
-
-# The AIST GGUF encoder is Cortext's required embedding model; its native
-# runtime always builds.
-target_sources(cortext PRIVATE src/models/aist_gguf_encoder.cpp
-                               src/models/aist_late_interaction.cpp)
 
 add_library(cortext::cortext ALIAS cortext)
 
@@ -630,7 +633,6 @@ target_include_directories(cortext
 
 if(CORTEXT_ENABLE_AUDIO)
   target_compile_definitions(cortext PUBLIC CORTEXT_ENABLE_AUDIO=1)
-  target_compile_definitions(cortext PRIVATE CORTEXT_REQUIRE_AIST_GGML_KERNELS=1)
 else()
   target_compile_definitions(cortext PUBLIC CORTEXT_DISABLE_AUDIO=1)
 endif()
@@ -806,6 +808,16 @@ else()
   target_compile_definitions(cortext PRIVATE CORTEXT_DISABLE_OPENTELEMETRY=1)
 endif()
 
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  # GCC 13/14 emits false-positive -Wmaybe-uninitialized inside Eigen 3.4.0
+  # SelfadjointMatrixVector.h / TriangularMatrixVector.h when instantiating
+  # Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> under -O3.
+  set_source_files_properties(
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/operations/zca_whitening_internal.cpp
+    PROPERTIES COMPILE_OPTIONS "-Wno-maybe-uninitialized"
+  )
+endif()
+
 # Use C++20 features
 target_compile_features(cortext PUBLIC cxx_std_20)
 target_compile_definitions(cortext PUBLIC CORTEXT_VERSION="${PROJECT_VERSION}")
@@ -830,8 +842,8 @@ if(CORTEXT_ENABLE_ASAN AND NOT EMSCRIPTEN)
 endif()
 
 if(CORTEXT_ENABLE_UBSAN AND NOT EMSCRIPTEN)
-  target_compile_options(cortext PUBLIC -fsanitize=undefined)
-  target_link_options(cortext PUBLIC -fsanitize=undefined)
+  target_compile_options(cortext PUBLIC -fsanitize=undefined -fno-sanitize-recover=all)
+  target_link_options(cortext PUBLIC -fsanitize=undefined -fno-sanitize-recover=all)
   message(STATUS "UndefinedBehaviorSanitizer enabled for cortext")
 endif()
 
@@ -931,8 +943,8 @@ if(EMSCRIPTEN AND BUILD_WASM)
     -sALLOW_MEMORY_GROWTH=1
     -sALLOW_TABLE_GROWTH=1
     # Emscripten's 64 KiB default stack is smaller than one Eigen GEMM
-    # blocking buffer (EIGEN_STACK_ALLOCATION_LIMIT, 128 KiB) in the
-    # late-interaction reranker; overflowing it corrupts the heap.
+    # blocking buffer (EIGEN_STACK_ALLOCATION_LIMIT, 128 KiB); overflowing
+    # it corrupts the heap.
     -sSTACK_SIZE=2097152
     -sFORCE_FILESYSTEM=1
     -sMODULARIZE=1

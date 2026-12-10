@@ -203,7 +203,7 @@ TEST_CASE("Migration 26 leaves pre-25 throughput range uninitialized",
         "INSERT INTO state(id, signals_processed, m_rate, rate_ticks) "
         "VALUES(1, 1, 70.5, 1)");
 
-    cortext::store::ApplyMigrations(*store);
+    cortext::store::ApplyMigrations(*store, 256);
 
     const auto rows = store->Execute(
         "SELECT m_rate, consolidation_rate_floor, "
@@ -265,7 +265,7 @@ TEST_CASE("Migration 29 adds a modality and source agnostic sparse route",
         "SELECT name FROM sqlite_master "
         "WHERE name LIKE 'cortext_sparse_route_%'").empty());
 
-    cortext::store::ApplyMigrations(*store);
+    cortext::store::ApplyMigrations(*store, 256);
 
     const auto ids = cortext::store::DebugGetAppliedMigrationIdsForTest(*store);
     REQUIRE(ids.count(29) == 1);
@@ -300,7 +300,7 @@ TEST_CASE("Migration 29 fails atomically on an incompatible partial schema",
     store->Execute(
         "CREATE TABLE cortext_sparse_route_nodes(memory_id INTEGER)");
 
-    REQUIRE_THROWS(cortext::store::ApplyMigrations(*store));
+    REQUIRE_THROWS(cortext::store::ApplyMigrations(*store, 256));
     const auto ids
         = cortext::store::DebugGetAppliedMigrationIdsForTest(*store);
     REQUIRE(ids.count(29) == 0);
@@ -338,7 +338,7 @@ TEST_CASE("Migration 30 moves exact signal vectors outside the global route",
         "timestamp, modality, created_at) "
         "VALUES (401, NULL, 'opaque/legacy', 301, 1000, 'audio', 1000)");
 
-    cortext::store::ApplyMigrations(*store);
+    cortext::store::ApplyMigrations(*store, 256);
 
     const auto ids = cortext::store::DebugGetAppliedMigrationIdsForTest(*store);
     REQUIRE(ids.count(30) == 1);
@@ -388,7 +388,7 @@ TEST_CASE("Migration 31 persists a knob-bounded activation centroid without "
         "PRAGMA table_info(cortext_sparse_route_meta)");
     REQUIRE(before.size() == 7);
 
-    cortext::store::ApplyMigrations(*store);
+    cortext::store::ApplyMigrations(*store, 256);
 
     const auto ids = cortext::store::DebugGetAppliedMigrationIdsForTest(*store);
     REQUIRE(ids.count(31) == 1);
@@ -414,7 +414,7 @@ TEST_CASE("Migration 34 indexes only eligible unclustered consolidation rows",
         "SELECT name FROM sqlite_master WHERE type = 'index' AND "
         "name = 'idx_memories_ltm_unclustered_strength_created'").empty());
 
-    cortext::store::ApplyMigrations(*store);
+    cortext::store::ApplyMigrations(*store, 256);
 
     const auto ids = cortext::store::DebugGetAppliedMigrationIdsForTest(*store);
     REQUIRE(ids.count(34) == 1);
@@ -554,7 +554,7 @@ TEST_CASE("Migrations normalize role-derived source metadata",
         {100LL, 100LL, std::string("association_1000_0"),
          std::string("association text"), std::string("assistant"), 0.6});
 
-    cortext::store::ApplyMigrations(*store);
+    cortext::store::ApplyMigrations(*store, 256);
 
     auto rows = store->Execute(
         "SELECT * FROM memories WHERE memory_id = ?", {100LL});

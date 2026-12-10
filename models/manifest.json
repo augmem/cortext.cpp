@@ -1,39 +1,129 @@
 {
-  "schema": "augmem.cortext.models.v1",
-  "cortext_version": "2.0.0",
-  "note": "AIST models are Git-chunked under 100 MiB so they can live in ordinary Git without LFS. Language bindings reassemble and checksum on first use; do not re-shard in binding repos \u2014 copy this tree from cortext.",
+  "schema": "augmem.cortext.models.v2",
+  "cortext_version": "3.0.0",
+  "model_family": "embeddinggemma-2",
+  "source_repo": "ggml-org/embeddinggemma-2-GGUF",
+  "license": "Apache-2.0",
+  "chunk_size_bytes": 50331648,
+  "note": "48 MiB EmbeddingGemma-2 GGUF shards are published in GitHub Release assets (cortext-assets-<version>.tar.gz) and are NOT committed to Git. This tracked models/manifest.json is the authoritative schema and checksum source of truth for release packaging and language-binding reassembly.",
   "assets": [
     {
-      "filename": "AIST-87M-GGUF/AIST-87M_q8_0.gguf",
-      "sha256": "bf4c49954eccc65183f1a97e44606e86c7ee5a4fea500457124b687a3ec97898",
-      "size": 141491936,
+      "filename": "embeddinggemma-2-GGUF/embeddinggemma-2-Q8_0.gguf",
+      "role": "text_backbone",
+      "required_for": [
+        "text",
+        "image",
+        "audio"
+      ],
+      "sha256": "2188ac1deca4b77dffefd603c2776a9d76d9d74ec01841392982ebb840b09135",
+      "size": 309855456,
       "chunks": [
         {
-          "filename": "AIST-87M-GGUF/chunks/AIST-87M_q8_0.gguf.part-000",
-          "sha256": "7f23effe470c0dbaf425457089877f060b7dcf0c5e7aa2be1d5422c5e3584a99"
+          "filename": "embeddinggemma-2-GGUF/chunks/embeddinggemma-2-Q8_0.gguf.part-000",
+          "size": 50331648,
+          "sha256": "91f2158c1be391bba4309f082c59c87082586df835df18c3b7a5390d60e70fc4"
         },
         {
-          "filename": "AIST-87M-GGUF/chunks/AIST-87M_q8_0.gguf.part-001",
-          "sha256": "bcd66bfc6a376a86997a3ac801456c7441aca2f964876d594d5e44c515cde759"
+          "filename": "embeddinggemma-2-GGUF/chunks/embeddinggemma-2-Q8_0.gguf.part-001",
+          "size": 50331648,
+          "sha256": "5895e06ca9f4547e86bcc19b92a139fd0244898ecebeb30ea2f8ad338f562818"
         },
         {
-          "filename": "AIST-87M-GGUF/chunks/AIST-87M_q8_0.gguf.part-002",
-          "sha256": "e91b751509f1a1901cb3b9922233e6a4aaf241b224ce522f5de709c7d01a4124"
+          "filename": "embeddinggemma-2-GGUF/chunks/embeddinggemma-2-Q8_0.gguf.part-002",
+          "size": 50331648,
+          "sha256": "f8deac74e77f7fe870cc1950c64fb9563dd6ed470b91065c979b0ee7fe32ea60"
+        },
+        {
+          "filename": "embeddinggemma-2-GGUF/chunks/embeddinggemma-2-Q8_0.gguf.part-003",
+          "size": 50331648,
+          "sha256": "d17fc9954ffd686fbc8e27c9cebf33c39f0aea3c8fcd72bbee235f0aa2c877b3"
+        },
+        {
+          "filename": "embeddinggemma-2-GGUF/chunks/embeddinggemma-2-Q8_0.gguf.part-004",
+          "size": 50331648,
+          "sha256": "60fdac285c1c4f76a9bd8cb6ca8c9c5c53e3250f2dfece25439a7f1243b89eaf"
+        },
+        {
+          "filename": "embeddinggemma-2-GGUF/chunks/embeddinggemma-2-Q8_0.gguf.part-005",
+          "size": 50331648,
+          "sha256": "d14743ec96563ca0310a9f80b012a4f3e3b31169c6c9c5d6e7f8094349602d04"
+        },
+        {
+          "filename": "embeddinggemma-2-GGUF/chunks/embeddinggemma-2-Q8_0.gguf.part-006",
+          "size": 7865568,
+          "sha256": "1da956a0f1c758f8d186eca8caa1cd38b7291290f4b0c0bdaba65f07d4e4da1e"
         }
       ]
     },
     {
-      "filename": "mdbr-leaf-ir/vocab.txt",
-      "sha256": "07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3"
-    },
-    {
-      "filename": "AIST-87M-GGUF/AIST-87M-LI.gguf",
-      "sha256": "e5fc69ab84fbfe826a4730346b9a9315f12dc1e11767c66d5bc38557ef4290a4",
-      "size": 410848,
+      "filename": "embeddinggemma-2-GGUF/mmproj-embeddinggemma-2-Q8_0.gguf",
+      "role": "multimodal_projector",
+      "required_for": [
+        "image",
+        "audio"
+      ],
+      "sha256": "0531309472a6bc6f4b146c3736eee7795ec9db1903c25490d3c937490cef6dd8",
+      "size": 554821056,
       "chunks": [
         {
-          "filename": "AIST-87M-GGUF/chunks/AIST-87M-LI.gguf.part-000",
-          "sha256": "e5fc69ab84fbfe826a4730346b9a9315f12dc1e11767c66d5bc38557ef4290a4"
+          "filename": "embeddinggemma-2-GGUF/chunks/mmproj-embeddinggemma-2-Q8_0.gguf.part-000",
+          "size": 50331648,
+          "sha256": "2cab4317bcc5a15d91833cc076f4071299a545f0b35a1fb3f5800097968e1a3b"
+        },
+        {
+          "filename": "embeddinggemma-2-GGUF/chunks/mmproj-embeddinggemma-2-Q8_0.gguf.part-001",
+          "size": 50331648,
+          "sha256": "dd1178ae90e14c7f982d9e264396107c0e8fc6770eda812a6e8102110d340906"
+        },
+        {
+          "filename": "embeddinggemma-2-GGUF/chunks/mmproj-embeddinggemma-2-Q8_0.gguf.part-002",
+          "size": 50331648,
+          "sha256": "08166587a7314825a07685bbc51d7a38f6d83ba8485bbd4bed0e2ec86f8c5d28"
+        },
+        {
+          "filename": "embeddinggemma-2-GGUF/chunks/mmproj-embeddinggemma-2-Q8_0.gguf.part-003",
+          "size": 50331648,
+          "sha256": "2f099e1813d0ffc6f377cad06074945497f8b5e145e03a078a05fff9f17b08d2"
+        },
+        {
+          "filename": "embeddinggemma-2-GGUF/chunks/mmproj-embeddinggemma-2-Q8_0.gguf.part-004",
+          "size": 50331648,
+          "sha256": "e1a7bd1de80179edd884273f6cfaf575aba92e88f58ee20df24fff002f7b5a54"
+        },
+        {
+          "filename": "embeddinggemma-2-GGUF/chunks/mmproj-embeddinggemma-2-Q8_0.gguf.part-005",
+          "size": 50331648,
+          "sha256": "de54c80d5faba669ac6e37eeb0dcee50036aa80e5894c303955d2ba9031d5d14"
+        },
+        {
+          "filename": "embeddinggemma-2-GGUF/chunks/mmproj-embeddinggemma-2-Q8_0.gguf.part-006",
+          "size": 50331648,
+          "sha256": "f0937063caa7d6cc89ce54659e8e69afd7d233b6c3b3ccc34c3157781a636211"
+        },
+        {
+          "filename": "embeddinggemma-2-GGUF/chunks/mmproj-embeddinggemma-2-Q8_0.gguf.part-007",
+          "size": 50331648,
+          "sha256": "1692bd351e2e10e1986cb17367dfaa09009c0d11d324e1cea78a067c7ec2d0b3"
+        },
+        {
+          "filename": "embeddinggemma-2-GGUF/chunks/mmproj-embeddinggemma-2-Q8_0.gguf.part-008",
+          "size": 50331648,
+          "sha256": "02924dbcac5a06f9c99eb2c936766c975fcf4e7c3ec5f83f919620fac7e9b395"
+        },
+        {
+          "filename": "embeddinggemma-2-GGUF/chunks/mmproj-embeddinggemma-2-Q8_0.gguf.part-009",
+          "size": 50331648,
+          "sha256": "103f8d6a87d0fcbab853f14d87f7983f7f93604cd4fe386ac285585694f10d9f"
+        },
+        {
+          "filename": "embeddinggemma-2-GGUF/chunks/mmproj-embeddinggemma-2-Q8_0.gguf.part-010",
+          "size": 50331648,
+          "sha256": "a3c4397cc83be26d7fb36d39fb8685e603d06154a12deb21ecef4188b147ab2e"
+        },
+        {
+          "filename": "embeddinggemma-2-GGUF/chunks/mmproj-embeddinggemma-2-Q8_0.gguf.part-011",
+          "size": 1172928,
+          "sha256": "4ab7c07f955650717c4831904d31b027919348683c93ae67e7ecc4878adc0bfb"
         }
       ]
     }

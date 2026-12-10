@@ -1,7 +1,13 @@
 #pragma once
 
+#include <memory>
 #include <string>
 #include <vector>
+
+namespace cortext::internal
+{
+struct ZcaWhiteningState;
+}
 
 namespace cortext::operations::retrieval_trace
 {
@@ -111,6 +117,17 @@ struct StandingPick
 void ClearLastStandingPicks ();
 void SetLastStandingPicks (const std::vector<StandingPick> &picks);
 const std::vector<StandingPick> &GetLastStandingPicks ();
+struct AnisotropyProjectionTrace
+{
+  std::vector<float> mu_hat;
+  float beta = 0.0f;
+  std::shared_ptr<const internal::ZcaWhiteningState> zca_state;
+};
+void ClearLastAnisotropyProjection ();
+void SetLastAnisotropyProjection (
+    std::vector<float> mu_hat, float beta,
+    std::shared_ptr<const internal::ZcaWhiteningState> zca_state = nullptr);
+const AnisotropyProjectionTrace &GetLastAnisotropyProjection ();
 void ClearLastRankedCandidates ();
 void SetLastRankedCandidates (const std::vector<RankedCandidate> &candidates);
 const std::vector<RankedCandidate> &GetLastRankedCandidates ();

@@ -162,7 +162,7 @@ TEST_CASE ("A nested savepoint that writes after reading waits out another "
 }
 
 TEST_CASE ("Engine signals wait out another connection's write lock",
-           "[aist][sqlite_busy][engine]")
+           "[gemma2][sqlite_busy][engine]")
 {
   BusyTempDb db;
   cortext::Cortext::Config cfg;

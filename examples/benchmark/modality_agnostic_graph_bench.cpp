@@ -1444,10 +1444,19 @@ WriteEmbeddingSurface (const std::filesystem::path &rows_path,
               "offline_groups,modalities,signal_ids\n";
 
   std::ofstream vec_out (vectors_path, std::ios::binary);
+  Eigen::Index expected_dim = 0;
+  for (const auto &row : rows)
+    {
+      if (row.embedding.size () > 0)
+        {
+          expected_dim = row.embedding.size ();
+          break;
+        }
+    }
   long long row_id = 0;
   for (auto &row : rows)
     {
-      if (row.embedding.size () != 256)
+      if (expected_dim == 0 || row.embedding.size () != expected_dim)
         {
           continue;
         }

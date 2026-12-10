@@ -49,22 +49,6 @@ MakeVec (std::initializer_list<std::pair<int, float>> values)
   return v;
 }
 
-std::vector<float>
-ToFloatVec (const Eigen::VectorXf &v)
-{
-  return std::vector<float> (v.data (), v.data () + v.size ());
-}
-
-Signal
-MakeSignal (const Eigen::VectorXf &embedding, uint64_t ts)
-{
-  Signal s;
-  s.embedding = embedding;
-  s.timestamp = ts;
-  s.source_id = "test";
-  return s;
-}
-
 class ForceRetrievalGateOp : public IOperation
 {
 public:

@@ -24,6 +24,7 @@ namespace cortext
 namespace internal
 {
 struct MemberVectorIndex; // src/operations/member_vector_index_internal.hpp
+struct ZcaWhiteningState; // src/operations/zca_whitening_internal.hpp
 }
 
 struct BoundaryDiagnostics
@@ -441,7 +442,8 @@ struct ProcessorContext
         return;
       }
     entry.embedding_norm = entry.embedding.Norm ();
-    if (entry.embedding_norm <= 1e-9f)
+    if (!std::isfinite (entry.embedding_norm) || entry.embedding_norm <= 1e-9f
+        || !entry.embedding.View ().allFinite ())
       {
         return;
       }
@@ -460,9 +462,11 @@ struct ProcessorContext
             RemoveRetrievalSurfaceSourceIndex (existing.memory_id,
                                                existing.source_id);
           }
+        RemoveLtmEmbeddingFromMean (existing);
         retrieval_surface_embedding_index.erase (existing.embedding_id);
         existing = std::move (entry);
         retrieval_surface_embedding_index[existing.embedding_id] = it->second;
+        AddLtmEmbeddingToMean (existing);
         if (reindex_source && RetrievalSurfaceSourceIndexable (existing))
           {
             AddRetrievalSurfaceSourceIndex (existing);
@@ -473,6 +477,7 @@ struct ProcessorContext
     retrieval_surface_index[entry.memory_id] = index;
     retrieval_surface_embedding_index[entry.embedding_id] = index;
     retrieval_surface_cache.push_back (std::move (entry));
+    AddLtmEmbeddingToMean (retrieval_surface_cache.back ());
     AddRetrievalSurfaceSourceIndex (retrieval_surface_cache.back ());
   }
 
@@ -496,6 +501,7 @@ struct ProcessorContext
         RemoveRetrievalSurfaceSourceIndex (removed_memory_id,
                                            removed_source_id);
       }
+    RemoveLtmEmbeddingFromMean (retrieval_surface_cache[index]);
     retrieval_surface_embedding_index.erase (
         retrieval_surface_cache[index].embedding_id);
     const size_t last = retrieval_surface_cache.size () - 1;
@@ -626,6 +632,66 @@ struct ProcessorContext
     SortRetrievalSurfaceSourceIndex (source_id);
   }
 
+  void
+  ClearLtmEmbeddingMean ()
+  {
+    ltm_embedding_sum.resize (0);
+    ltm_embedding_count = 0;
+  }
+
+  void
+  ClearZcaWhiteningState ()
+  {
+    zca_whitening_state.reset ();
+  }
+
+  void
+  AddLtmEmbeddingToMean (const RetrievalSurfaceEntry &entry)
+  {
+    if (entry.kind != "LONG_TERM" || entry.embedding.size () <= 0
+        || !std::isfinite (entry.embedding_norm) || entry.embedding_norm <= 1e-9f
+        || !entry.embedding.View ().allFinite ())
+      {
+        return;
+      }
+    const Eigen::VectorXf unit
+        = entry.embedding.View () / entry.embedding_norm;
+    if (!unit.allFinite ())
+      {
+        return;
+      }
+    if (ltm_embedding_count == 0
+        || ltm_embedding_sum.size () != unit.size ())
+      {
+        ltm_embedding_sum = unit;
+        ltm_embedding_count = 1;
+        return;
+      }
+    ltm_embedding_sum += unit;
+    ++ltm_embedding_count;
+  }
+
+  void
+  RemoveLtmEmbeddingFromMean (const RetrievalSurfaceEntry &entry)
+  {
+    if (entry.kind != "LONG_TERM" || entry.embedding.size () <= 0
+        || !std::isfinite (entry.embedding_norm) || entry.embedding_norm <= 1e-9f
+        || !entry.embedding.View ().allFinite () || ltm_embedding_count == 0)
+      {
+        return;
+      }
+    if (ltm_embedding_count == 1)
+      {
+        ClearLtmEmbeddingMean ();
+        return;
+      }
+    if (ltm_embedding_sum.size () == entry.embedding.size ())
+      {
+        ltm_embedding_sum -= entry.embedding.View () / entry.embedding_norm;
+        --ltm_embedding_count;
+      }
+  }
+
   std::vector<RetrievalSurfaceEntry> retrieval_surface_cache;
   std::unordered_map<long long, size_t> retrieval_surface_index;
   std::unordered_map<long long, size_t> retrieval_surface_embedding_index;
@@ -633,10 +699,18 @@ struct ProcessorContext
                      std::vector<RetrievalSurfaceSourceIndexEntry>>
       retrieval_surface_source_index;
   std::unordered_set<std::string> retrieval_surface_source_index_dirty;
+  // Incremental unified running sum of unit-normalized LONG_TERM embeddings
+  // kept in lockstep with retrieval_surface_cache (O(d) RAM, zero extra SQL).
+  Eigen::VectorXf ltm_embedding_sum;
+  std::size_t ltm_embedding_count = 0;
   // Query-time member channel (graph_retrieval.cpp); read from the store on
   // demand and validated per hit, so it survives cache detach/restore and
   // rollback snapshots share it.
   std::shared_ptr<internal::MemberVectorIndex> member_vector_index;
+  // Lazily built closed-form regularized ZCA whitening operator on top of
+  // Rank-1 projection (zca_whitening_internal.hpp); immutable once built and
+  // cleared on cache invalidation / rollback / Reset.
+  std::shared_ptr<internal::ZcaWhiteningState> zca_whitening_state;
 };
 
 } // namespace cortext

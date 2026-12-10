@@ -9,6 +9,7 @@
 #include "cortext/operations/working_memory.hpp"
 #include "cortext/operations/write_gate.hpp"
 #include "cortext/processor.hpp"
+#include "cortext/encoder/encoder.hpp"
 #include "cortext/processor/operation_context.hpp"
 #include "cortext/store/sqlite_store.hpp"
 #include "cortext/store/store.hpp"
@@ -20,9 +21,10 @@
 #include "operations/bounded_activation_shadow_internal.hpp"
 #include "operations/consolidation_epoch_profile_internal.hpp"
 #include "operations/consolidation_throughput_state_internal.hpp"
-#include "operations/cross_modal_index_internal.hpp"
 #include "operations/historical_surface_search_cache_internal.hpp"
 #include "operations/member_vector_index_internal.hpp"
+#include "operations/modality_agnostic_config_internal.hpp"
+#include "operations/zca_whitening_internal.hpp"
 #include "operations/signal_record_rollback_internal.hpp"
 #include "operations/sparse_retrieval_knobs_internal.hpp"
 #include "experimental_env.hpp"
@@ -30,7 +32,6 @@
 #include "working_memory_time_internal.hpp"
 #include "store/mutation_audit_internal.hpp"
 #include "store/commit_profile_internal.hpp"
-#include "store/memory_text_index_internal.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -175,12 +176,17 @@ struct DetachedProcessorCaches
       std::vector<ProcessorContext::RetrievalSurfaceSourceIndexEntry>>
       retrieval_surface_source_index;
   std::unordered_set<std::string> retrieval_surface_source_index_dirty;
+  Eigen::VectorXf ltm_embedding_sum;
+  std::size_t ltm_embedding_count = 0;
+  std::shared_ptr<internal::ZcaWhiteningState> zca_whitening_state;
 };
 
 DetachedProcessorCaches
 SnapshotProcessorCaches (const DetachedProcessorCaches &caches)
 {
-  return caches;
+  DetachedProcessorCaches copy = caches;
+  copy.zca_whitening_state.reset ();
+  return copy;
 }
 
 std::size_t
@@ -208,6 +214,8 @@ ClearDbDerivedProcessorCaches (ProcessorContext &ctx)
   ctx.retrieval_surface_embedding_index = {};
   ctx.retrieval_surface_source_index = {};
   ctx.retrieval_surface_source_index_dirty = {};
+  ctx.ClearLtmEmbeddingMean ();
+  ctx.ClearZcaWhiteningState ();
 }
 
 // Moves the DB-derived caches ClearDbDerivedProcessorCaches drops, except the
@@ -225,6 +233,11 @@ DetachDbDerivedProcessorCaches (ProcessorContext &ctx)
       = std::move (ctx.retrieval_surface_source_index);
   caches.retrieval_surface_source_index_dirty
       = std::move (ctx.retrieval_surface_source_index_dirty);
+  caches.ltm_embedding_sum = std::move (ctx.ltm_embedding_sum);
+  caches.ltm_embedding_count = ctx.ltm_embedding_count;
+  caches.zca_whitening_state = std::move (ctx.zca_whitening_state);
+  ctx.ClearLtmEmbeddingMean ();
+  ctx.ClearZcaWhiteningState ();
   return caches;
 }
 
@@ -276,6 +289,10 @@ RestoreDbDerivedProcessorCaches (ProcessorContext &ctx,
       = std::move (caches.retrieval_surface_source_index);
   ctx.retrieval_surface_source_index_dirty
       = std::move (caches.retrieval_surface_source_index_dirty);
+  ctx.ltm_embedding_sum = std::move (caches.ltm_embedding_sum);
+  ctx.ltm_embedding_count = caches.ltm_embedding_count;
+  caches.ltm_embedding_count = 0;
+  ctx.zca_whitening_state = std::move (caches.zca_whitening_state);
 }
 
 void
@@ -296,6 +313,9 @@ DetachRebuildableProcessorCaches (ProcessorContext &ctx)
       = std::move (ctx.retrieval_surface_source_index);
   caches.retrieval_surface_source_index_dirty
       = std::move (ctx.retrieval_surface_source_index_dirty);
+  caches.ltm_embedding_sum = std::move (ctx.ltm_embedding_sum);
+  caches.ltm_embedding_count = ctx.ltm_embedding_count;
+  caches.zca_whitening_state = std::move (ctx.zca_whitening_state);
   ClearRebuildableProcessorCaches (ctx);
   return caches;
 }
@@ -312,6 +332,10 @@ RestoreRebuildableProcessorCaches (ProcessorContext &ctx,
       = std::move (caches.retrieval_surface_source_index);
   ctx.retrieval_surface_source_index_dirty
       = std::move (caches.retrieval_surface_source_index_dirty);
+  ctx.ltm_embedding_sum = std::move (caches.ltm_embedding_sum);
+  ctx.ltm_embedding_count = caches.ltm_embedding_count;
+  caches.ltm_embedding_count = 0;
+  ctx.zca_whitening_state = std::move (caches.zca_whitening_state);
 }
 
 class ScopedProcessorCacheDetach
@@ -868,7 +892,6 @@ void
 InvalidateCustomOperationCaches (ProcessorContext &context)
 {
   operations::historical_surface_search_cache_internal::Erase (context);
-  operations::cross_modal_index_internal::Erase (context);
   ClearDbDerivedProcessorCaches (context);
   context.member_vector_index
       = std::make_shared<internal::MemberVectorIndex> ();
@@ -1427,6 +1450,7 @@ AssembleOutputFields (const OperationContext &op_context,
   out.stored_embedding_id = op_context.GetStoredEmbeddingId ();
   out.stored_memory_id = op_context.GetStoredMemoryId ();
   out.stored_signal_id = op_context.GetStoredSignalId ();
+  out.anisotropy_projection = op_context.GetQueryAnisotropyProjection ();
 }
 
 void
@@ -2224,6 +2248,8 @@ LoadRetrievalSurfaceCache (Store &store, ProcessorContext &ctx,
       ctx.retrieval_surface_embedding_index.clear ();
       ctx.retrieval_surface_source_index.clear ();
       ctx.retrieval_surface_source_index_dirty.clear ();
+      ctx.ClearLtmEmbeddingMean ();
+      ctx.ClearZcaWhiteningState ();
           std::unordered_map<long long, long long> base_embedding_ids;
 
       const long long constructive_recall_enabled
@@ -2686,6 +2712,9 @@ SignalProcessor::SignalProcessor (const Config &config,
       throw std::invalid_argument (
           "SignalProcessor requires finite F/S/T knobs");
     }
+  config_.retrieval_geometry
+      = operations::modality_agnostic_internal::ResolveRetrievalGeometryConfig (
+          config_.retrieval_geometry);
   // Initialize rate observation window capacity derived from Stability knob.
   if (context_)
     {
@@ -2703,7 +2732,8 @@ SignalProcessor::SignalProcessor (const Config &config,
   const auto now_ms = clock_->NowMillis ();
   if (store_)
     {
-      cortext::store::ApplyMigrations (*store_);
+      const int embedding_dim = config_.encoder->EmbeddingDim ();
+      cortext::store::ApplyMigrations (*store_, embedding_dim);
       // The member index reads the rows already stored on a connection and
       // thread of its own while the rest of open runs
       // (member_vector_index_internal.hpp).
@@ -2714,8 +2744,6 @@ SignalProcessor::SignalProcessor (const Config &config,
         {
           object_store_ = std::make_shared<SqlObjectStore> (store_);
         }
-      store::memory_text_index_internal::RunPendingBackfill (
-          *store_, object_store_.get ());
 
       // Load persisted state for algorithm resumption (v2 schema)
       loaded_state = LoadState (*store_, *context_, config_);      // Unified state
@@ -2752,7 +2780,6 @@ SignalProcessor::~SignalProcessor ()
       // Erasing it prevents a later allocation at the same address from
       // inheriting state from this processor or store.
       operations::historical_surface_search_cache_internal::Erase (*context_);
-      operations::cross_modal_index_internal::Erase (*context_);
       operations::bounded_activation_shadow_internal::Erase (*context_);
       operations::consolidation_throughput_state_internal::Erase (*context_);
       operations::consolidation_epoch_profile_internal::Erase (*context_);
@@ -2942,7 +2969,6 @@ SignalProcessor::Process (const Signal &signal)
   };
   auto restore_context_snapshot = [&] {
     operations::historical_surface_search_cache_internal::Erase (*context_);
-    operations::cross_modal_index_internal::Erase (*context_);
     signal_record_journal.RestoreRecordsInto (rollback_snapshot.context);
     *context_ = std::move (rollback_snapshot.context);
     operations::consolidation_throughput_state_internal::Reset (
@@ -3556,6 +3582,29 @@ SignalProcessor::Process (const Signal &signal)
                                     state->sqlite_sparse_route
                                         ->ActivationSearchNodeBudget ())
                               : 0.0);
+                    }
+                }
+              const auto &geom = config_.retrieval_geometry;
+              if (geom.zca_enabled && geom.anisotropy_beta > 0.0
+                  && !context_->retrieval_surface_cache.empty ())
+                {
+                  const int expected_dim
+                      = config_.encoder ? config_.encoder->EmbeddingDim () : 0;
+                  Eigen::VectorXf mu_hat;
+                  if (expected_dim > 0
+                      && operations::historical_surface_search_cache_internal::
+                             TryUnitMean (*context_, expected_dim, mu_hat))
+                    {
+                      operations::zca_whitening_internal::Params zca_params;
+                      zca_params.eps0 = geom.zca_eps;
+                      zca_params.adapt_c = geom.zca_adapt_c;
+                      zca_params.power = geom.zca_power;
+                      double zca_build_ms = 0.0;
+                      (void)operations::zca_whitening_internal::EnsureOperator (
+                          *context_, mu_hat, geom.anisotropy_beta, zca_params,
+                          nullptr, &zca_build_ms);
+                      op_context.AddOperationTiming (
+                          "SignalProcessor.zca_build_ms", zca_build_ms);
                     }
                 }
             }

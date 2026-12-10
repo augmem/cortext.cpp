@@ -31,19 +31,22 @@ export class CortextWasm {
     this.module.FS.writeFile(path, bytes);
   }
 
+  // Stage EmbeddingGemma-2 weights into the Emscripten virtual filesystem.
+  // Note: browser EmbeddingGemma-2 inference requires the upcoming
+  // cortext.wasm v3.0 Emscripten build (native builds are the v3.0.0 targets).
   async writeModelFile(file, {
-    directory = "/models/AIST-87M-GGUF",
-    filename = "AIST-87M_q8_0.gguf",
+    directory = "/models/embeddinggemma-2-GGUF",
+    filename = "embeddinggemma-2-Q8_0.gguf",
   } = {}) {
     const bytes = new Uint8Array(await file.arrayBuffer());
     this.writeFile(`${directory}/${filename}`, bytes);
   }
 
-  // The late-interaction reranker is required with the AIST model; the engine
-  // looks for it beside the model (models/AIST-87M-GGUF/AIST-87M-LI.gguf).
-  async writeLateInteractionModelFile(file, {
-    directory = "/models/AIST-87M-GGUF",
-    filename = "AIST-87M-LI.gguf",
+  // Optional multimodal projector for image and audio inputs; resolved beside
+  // the EmbeddingGemma-2 text backbone in /models/embeddinggemma-2-GGUF/.
+  async writeMmprojFile(file, {
+    directory = "/models/embeddinggemma-2-GGUF",
+    filename = "mmproj-embeddinggemma-2-Q8_0.gguf",
   } = {}) {
     await this.writeModelFile(file, { directory, filename });
   }

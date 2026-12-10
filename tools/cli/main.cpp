@@ -634,10 +634,9 @@ int main (int argc, char **argv)
   catch (const std::exception &error)
     {
       std::cerr << "failed to open cortext engine: " << error.what () << "\n"
-                << "hint: set CORTEXT_AIST_MODEL_PATH to an AIST .gguf file "
-                   "(and CORTEXT_LI_MODEL_PATH to AIST-87M-LI.gguf when it "
-                   "is not beside it) if the bundled/default model is "
-                   "unavailable\n";
+                << "hint: set CORTEXT_GEMMA2_MODEL_PATH to an "
+                   "embeddinggemma-2 .gguf file, or run "
+                   "`python3 scripts/download_model.py`\n";
       return 1;
     }
 

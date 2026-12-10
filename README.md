@@ -10,7 +10,7 @@ Cortext is a C++20 memory engine that ingests text, audio, and image signals,
 stores durable memory traces in SQLite, and returns a small context packet of
 relevant memories on later calls. It is designed for long-running assistants
 and realtime applications that need memory without sending an entire history
-window back to an LLM.
+window back to an LLM — and with zero LLM calls on either write or read paths.
 
 This repository is the **C++ engine** (`augmem/cortext.cpp`). Language packages
 live in sibling repos.
@@ -26,29 +26,38 @@ Links: [Releases](https://github.com/augmem/cortext.cpp/releases) /
 
 ## Recent Changes
 
-- Unreleased (engine v5): per-call evidence budget on every process call,
-  `standing_memory` returned outside the retrieved ranking, `"mixed"` memories
-  that return every signal's payload with its own `mimetype` and `timestamp`,
-  text with caller media, and query reference time (`reference_ms` / `as_of`).
-  `cortext_config.procedural_enabled` and the Soft Anchor fields are removed
-  (C struct layout change), whole memories are returned unless a budget is
-  set, and the late-interaction reranker `AIST-87M-LI.gguf` is required with
-  the AIST model.
-- `v1.2.0`: Retention is now `Natural` (default), `Durable`, `Boundary`, and
-  `Ephemeral`. Omitted retention is Natural: `force_boundary=false` and
-  `force_write=false` so episode algorithms decide. `Durable` keeps force
-  boundary + force write (explicit chat turns). `Boundary` forces the turn
-  edge only. `Ephemeral` remains no-store query. Exposed on C++ Process*,
-  C `cortext_process_json_options.retention`, and Python/JS/Go bindings.
-- `v1.1.10`: public `Retention::Ephemeral` calls force a retrieval boundary
-  without writing the query, so CLI/package recall works as documented.
-- `v1.1.9`: package examples use real OpenAI Chat Completions message arrays.
-- `v1.1.8`: PyPI and npm packages ship cross-platform native libraries/addons
-  and download the verified AIST q8_0 model into a user cache on first use.
-- Public retention policies: Natural (default/episode), Durable (force turn
-  store), Boundary (force edge), Ephemeral (query without store).
-- Command-line tools are built with `CORTEXT_BUILD_TOOLS=ON`; examples remain
-  behind `CORTEXT_BUILD_EXAMPLES=ON`.
+- **`v3.0.0`**: Pure modality-agnostic multimodal cutover on **EmbeddingGemma-2 Q8_0**
+  (`google/embeddinggemma-2` / `ggml-org/embeddinggemma-2-GGUF`, Apache-2.0) running
+  natively in-process via `llama.cpp v1.1.0` (`libllama` + `libmtmd` + `libggml`,
+  embedded Metal GPU on macOS).
+  - **Unified 512-dim MRL space** (`128/256/512/768` configurable via
+    `CORTEXT_EMBEDDING_DIM`), `image_max_tokens=70`, dynamic auto-expanding
+    context (`512 -> 1024 -> 2048 -> 4096 -> 8192`), lazy `mmproj` load on first
+    image/audio signal, and asymmetric task prefixes on text only (zero prefix
+    on standalone image/audio).
+  - **Pure embedding-space geometry**: deleted AIST-87M, the trained
+    late-interaction reranker, the FTS5 lexical sidecar, per-modality cross-modal
+    z-score indexes, English-regex standing directives, and split text/audio
+    affect centroids (`-14,588` lines). Replaced with unified 768d->MRL affect
+    centroids, embedding-space standing directives, store-wide **Rank-1
+    anisotropy projection** ($\beta = 0.70$), and **closed-form Regularized ZCA
+    Whitening** with an exact adjoint Stage-1 ANN query (zero HNSW rebuilds).
+  - **Storage & hydration**: `vec0` `chunk_size=128`, 64 MiB bounded BLAKE3
+    `BlobLruCache`, batched `HydrateContext`, and generalized multimodal
+    supersession hydration.
+  - **Zero-shot SOTA**: **90.2%** on LoCoMo (beating Mem0 OSS 89.0% and
+    Graphiti 81.0% under the exact same pipeline with 0 write-time LLM calls),
+    **75.4%** on BEAM 100K AMB, and **56.5%** on MemLens-MM single-shot
+    multimodal QA — 100% zero-shot with no trained reranker.
+  - **Stable public API**: `include/cortext/cortext.hpp` and
+    `include/cortext/capi.h` signatures are unchanged from `v2.0.0`.
+- `v2.0.0`: Engine v5 — per-call evidence budget, `standing_memory` outside the
+  retrieved ranking, `"mixed"` multimodal memories with per-blob `mimetype` and
+  `timestamp`, text with caller media, and query reference time
+  (`reference_ms` / `as_of`).
+- `v1.2.0`: Public retention policies: `Natural` (default/episode), `Durable`
+  (force turn store), `Boundary` (force edge), and `Ephemeral` (query without
+  store).
 
 ## Quick Start
 
@@ -58,7 +67,7 @@ Python ([cortext.py](https://github.com/augmem/cortext.py) — GitHub Releases
 wheelhouse, not bare default PyPI):
 
 ```bash
-export CORTEXT_VERSION=1.2.4
+export CORTEXT_VERSION=3.0.0
 pip install "cortext==${CORTEXT_VERSION}" \
   --find-links "https://github.com/augmem/cortext.py/releases/download/v${CORTEXT_VERSION}/index.html"
 ```
@@ -69,9 +78,11 @@ Node.js / TypeScript ([cortext.ts](https://github.com/augmem/cortext.ts)):
 npm install @augmem/cortext
 ```
 
-C++ from this engine repo:
+C++ from this engine repo (CMake automatically fetches and statically links
+`llama.cpp v1.1.0` when `CORTEXT_LLAMA_CPP_PREFIX` is unset):
 
 ```bash
+python3 scripts/download_model.py
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ctest --test-dir build -R cortext_tests --output-on-failure
@@ -85,13 +96,15 @@ cmake --build build -j --target cortext_cli
 ./build/tools/cli/cortext_cli --help
 ```
 
-Default CMake/Zig builds **link Git AIST shards into `libcortext`** and
-assemble the full GGUF on first load (no LFS, no runtime download, no
-`CORTEXT_AIST_MODEL_PATH`). Refresh tracked shards with:
+Download the verified EmbeddingGemma-2 Q8_0 GGUF assets (`embeddinggemma-2-Q8_0.gguf`
+and `mmproj-embeddinggemma-2-Q8_0.gguf`) into `models/embeddinggemma-2-GGUF/` with:
 
 ```bash
-python3 scripts/shard_model.py
+python3 scripts/download_model.py
 ```
+
+Or pass `--text-only` if you only need the text backbone without image/audio
+multimodal projection.
 
 ## Try It
 
@@ -144,21 +157,30 @@ apply to ephemeral recall only. Non-text payloads print as
 
 ## Description
 
-Cortext is built around a local feedback loop:
+Cortext is built around a local, modality-agnostic feedback loop:
 
-- **Durable memory:** signal metadata in SQLite, payloads in sqlite-objstore,
-  and vector retrieval through sqlite-vec.
-- **Multimodal embeddings:** text, audio, speech, and image inputs share one
-  AIST-87M GGUF retrieval space.
+- **Durable memory:** signal metadata in SQLite, BLAKE3 content-addressed
+  payloads in `sqlite-objstore` (with a 64 MiB bounded `BlobLruCache`), and
+  vector retrieval through `sqlite-vec` (`chunk_size=128`) and an in-memory
+  HNSW sparse route.
+- **Unified multimodal embeddings:** text, audio, speech, and image inputs share
+  one **EmbeddingGemma-2 Q8_0** 512-dim MRL space via in-process `llama.cpp v1.1.0`
+  (`libllama` + `libmtmd` + `libggml`), with store-wide Rank-1 anisotropy
+  projection and closed-form Regularized ZCA Whitening.
+- **Zero-shot & modality-agnostic:** no trained reranker, no FTS5 lexical
+  sidecar, no language-specific regexes, and zero LLM calls on write or read.
+  Affect centroids and standing-directive detectors operate directly in
+  EmbeddingGemma-2's unified space across text, spoken audio, and images.
 - **Three control knobs:** Focus (F), Sensitivity (S), and Stability (T)
-  derive thresholds, decay, storage cadence, consolidation, and retrieval
-  behavior.
-- **Graph-native context:** memories are connected by reinforcement,
-  sequence, consolidation, and supersession edges.
-- **Small native surface:** C++ facade, stable C ABI, and bindings for Python,
-  Go, JavaScript/TypeScript, Dart, and WebAssembly.
-- **Research traceability:** experiments, ablations, and manuscript sections
-  live in `docs/paper/` next to the implementation.
+  derive segmentation thresholds, working memory, retrieval breadth,
+  consolidation hints, and streaming pacing.
+- **Graph-native context:** memories are connected by `supersedes` edges and
+  hydrated with adjacent turns, superseded predecessors, superseding successors,
+  and embedding-detected standing directives.
+- **Small native surface:** C++ facade, stable C ABI (unchanged from `v2.0.0`),
+  and bindings for Python, Go, JavaScript/TypeScript, Dart, and WebAssembly.
+- **Research traceability:** experiments, ablations, negative results, and
+  manuscript sections live in `docs/paper/` next to the implementation.
 
 Use Cortext when an app or agent outlives its context window. Instead of
 resending tens of thousands of history tokens or maintaining a separate RAG
@@ -171,56 +193,66 @@ Requirements:
 
 - C++20 compiler
 - CMake 3.16+
-- Git and Python 3 for dependency/model bootstrap
+- Git and Python 3.10+ for dependency/model bootstrap
 
-Standard debug build:
+Standard Release build (auto-fetches `llama.cpp v1.1.0` via CMake FetchContent
+with static `libllama`/`libmtmd`/`libggml` and embedded Metal GPU on macOS):
 
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ctest --test-dir build -R cortext_tests --output-on-failure
 ```
 
-Model-free CI-style gate:
+To link against a prebuilt `llama.cpp >= v1.1.0` install prefix instead of
+FetchContent:
 
 ```bash
-./build/tests/cortext_tests '~[aist]' --reporter compact
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+  -DCORTEXT_LLAMA_CPP_PREFIX=/path/to/llama.cpp-v1.1.0-install
+cmake --build build -j
+```
+
+Model-free CI-style gate (no GGUF download required):
+
+```bash
+./build/tests/cortext_tests '~[gemma2]' --reporter compact
+```
+
+Run EmbeddingGemma-2 integration tests (requires `scripts/download_model.py` or
+`CORTEXT_GEMMA2_MODEL_PATH`):
+
+```bash
+./build/tests/cortext_tests '[gemma2]' --reporter compact
 ```
 
 Build examples:
 
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DCORTEXT_BUILD_EXAMPLES=ON
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCORTEXT_BUILD_EXAMPLES=ON
 cmake --build build -j --target cortext_topical_chat_analysis
 ./build/examples/topical_chat_analysis/cortext_topical_chat_analysis --help
 ```
 
-Build an installable CLI with Zig:
+Build the CLI with Zig (requires a prebuilt `llama.cpp >= v1.1.0` prefix):
 
 ```bash
-zig build -Doptimize=ReleaseFast -Dshared=false -Dcli=true -Dfetch-aist-model=false
+zig build -Doptimize=ReleaseFast -Dshared=false -Dcli=true \
+  -Dllama-cpp-prefix=/path/to/llama.cpp-v1.1.0-install
 ./zig-out/bin/cortext_cli --help
-```
-
-Cross-build CLI artifacts:
-
-```bash
-zig build -Dtarget=x86_64-linux-gnu -Doptimize=ReleaseFast -Dshared=false -Dcli=true -Dfetch-aist-model=false
-zig build -Dtarget=aarch64-linux-gnu -Doptimize=ReleaseFast -Dshared=false -Dcli=true -Dfetch-aist-model=false
-zig build -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseFast -Dshared=false -Dcli=true -Dfetch-aist-model=false
-zig build -Dtarget=x86_64-macos -Doptimize=ReleaseFast -Dshared=false -Dcli=true -Dfetch-aist-model=false
-zig build -Dtarget=aarch64-macos -Doptimize=ReleaseFast -Dshared=false -Dcli=true -Dfetch-aist-model=false
 ```
 
 Important CMake options:
 
-- `CORTEXT_BUILD_TOOLS=ON`: build command-line tools.
+- `CORTEXT_LLAMA_CPP_PREFIX=""`: optional prefix containing prebuilt
+  `llama.cpp >= v1.1.0` (`libllama`, `libmtmd`, `libggml`). When unset, CMake
+  goes directly to pinned `FetchContent` (`llama.cpp v1.1.0`, commit
+  `171527522610996f5f0acf12334e185156ca8f44`) by default; ambient system-prefix
+  probing requires opt-in `-DCORTEXT_USE_SYSTEM_LLAMA_CPP=ON`.
+- `CORTEXT_BUILD_TOOLS=ON`: build command-line tools (`cortext_cli`).
 - `CORTEXT_BUILD_EXAMPLES=ON`: build examples and benchmark demos.
-- `CORTEXT_EMBED_AIST_MODEL=ON` **(default)**: link AIST shards into `libcortext` and assemble at load. Opt out with `=OFF` / `-Dembed-aist-model=false`.
-- `CORTEXT_FETCH_AIST_MODEL=ON`: only used when bootstrapping missing shards at build time (default off).
-- `CORTEXT_AIST_MODEL_QUANT=q8_0`: choose `q8_0`, `q5_1`, or `all` when fetching a full model to re-shard.
-- `CORTEXT_FETCH_GGML=ON`: fetch and build bundled GGML.
-- `CORTEXT_USE_SYSTEM_GGML=ON`: use a preinstalled GGML for packagers.
+- `CORTEXT_BUILD_NODE_BINDINGS=ON`: build optional N-API addon (`ffi/node/`).
+- `CORTEXT_DISABLE_OPENTELEMETRY=ON`: disable opt-out OpenTelemetry dependency.
 - `CORTEXT_EXPERIMENT_HOOKS=OFF`: compile out eval-only ablation hooks.
 
 ## C++ API
@@ -278,7 +310,7 @@ int main ()
 }
 ```
 
-Public entrypoints:
+Public entrypoints (unchanged from `v2.0.0`):
 
 - C++ API: `include/cortext/cortext.hpp`
 - C API: `include/cortext/capi.h`
@@ -286,20 +318,19 @@ Public entrypoints:
 Core calls:
 
 - `ProcessText`, `ProcessAudio`, `ProcessImage`: process a signal (default
-  retention is Natural — no forced turn edge; storage via write gate).
+  retention is `Natural` — no forced turn edge; storage via write gate).
 - Media overloads (`ProcessText`, `ProcessAudio`, `ProcessImage` with
   `Cortext::Media`; C `cortext_process_{text,audio,image}_with_media*`) keep
   the canonical input for embedding and processing. Non-empty caller media
   replaces the stored payload and MIME type; empty media stores the canonical
-  input, exactly like the calls without media. A payload is used as text
-  (keyword index, standing memories, packet text) only when its MIME type is
-  `text/*`.
+  input, exactly like the calls without media.
 - `Retention::Durable`: force turn boundary + force write (chat convenience).
 - `Retention::Boundary`: force turn boundary only; write gate still applies.
 - `Retention::Ephemeral`: process and retrieve without storing the input.
 - `EmbedText`, `EmbedAudio`, `EmbedImage`: embedding-only calls that do not
   mutate memory state.
-- `Consolidate`: explicit shallow consolidation.
+- `Consolidate`: explicit maintenance (seals/recenters the sparse HNSW route
+  and refreshes the ZCA whitening operator).
 - `Flush`: commit pending episode writes.
 - `Reset`: reset volatile processor state while keeping durable memory.
 
@@ -312,10 +343,11 @@ Top-level fields include:
 
 - `retrieved_memory`: long-term memories selected for the current signal.
 - `standing_memory`: standing directives for a query ("Always ...", "I
-  prefer ..."), outside the retrieved ranking: each entry holds only the
-  stored signals that state a directive, best first, within its own small
-  byte budget. Place it ahead of `retrieved_memory`; it does not count
-  against a cut of the retrieved list.
+  prefer ...", or spoken/multimodal equivalents), detected and ranked purely in
+  EmbeddingGemma-2's unified embedding space outside the retrieved ranking.
+  Each entry holds only the stored signals that state a directive, best first,
+  within its own small byte budget. Place it ahead of `retrieved_memory`; it
+  does not count against a cut of the retrieved list.
 - `working_memory`: active short-term memory slots.
 - `embedding`: the current signal embedding when requested.
 
@@ -339,9 +371,10 @@ candidates through a temporal channel fused by reciprocal rank; nothing is
 dropped for being later. With `as_of`, memories that start after the reference
 time are hidden, as are later turns and restatements attached to retrieved
 ones.
+
 - `should_interrupt`, `interrupt_aborted`, `at_boundary`: realtime behavior.
 - `consolidation_state`: ordered `None`, `Recommended`, or `Required`
-  maintenance urgency derived from the current throughput range.
+  maintenance urgency derived from sparse-route growth and throughput range.
 - `output`: scores, write decisions, operation timings, and storage ids.
 - `encode_ms`, `process_ms`, `hydrate_ms`, `total_ms`: latency breakdown.
 
@@ -380,11 +413,11 @@ For C++ callers, `Memory::content` is already raw bytes, with
 `content[].base64` according to `content[].mimetype`.
 
 A retrieved memory can carry blobs from other memories (adjacent turns, the
-older version of a fact it superseded, the newer version that superseded it),
-so each blob has its own time: `Memory::content_timestamps` (JSON
-`content[].timestamp`) is the stored signal time in ms of each blob, in
-content order, 0 when unknown. The memory's `timestamp` is the memory's own
-time.
+older version of a fact it superseded, the newer version that superseded it —
+across text, image, and audio payloads), so each blob has its own time:
+`Memory::content_timestamps` (JSON `content[].timestamp`) is the stored signal
+time in ms of each blob, in content order, 0 when unknown. The memory's
+`timestamp` is the memory's own time.
 
 ## Language packages (standalone)
 
@@ -399,36 +432,38 @@ Language bindings are **not** vendored in this engine repository. Use:
 | WebAssembly | [augmem/cortext.wasm](https://github.com/augmem/cortext.wasm) | npm `@augmem/cortext-wasm` |
 
 This repo still builds optional **N-API** glue under `ffi/node/` (for producing
-`cortext.node` artifacts consumed by cortext.ts) and **WASM** via
-`./build-wasm.sh` (Emscripten). Shared multi-arch natives and model shards ship
-as GitHub Release assets (`cortext-assets-<version>.tar.gz`).
+`cortext.node` artifacts consumed by `cortext.ts`). Shared multi-arch natives
+and EmbeddingGemma-2 model shards ship as GitHub Release assets
+(`cortext-assets-<version>.tar.gz`).
 
-Native C++ and CLI users should keep the model under `models/` or set
-`CORTEXT_AIST_MODEL_PATH` when not using an embed-on library build.
+### Model manifest and release shards (for language bindings)
 
-### Git-friendly AIST model shards (for language bindings)
+This repo tracks **only** `models/manifest.json` (`schema: augmem.cortext.models.v2`)
+in Git as the authoritative checksum and shard-layout source of truth for
+EmbeddingGemma-2 Q8_0 (`ggml-org/embeddinggemma-2-GGUF`, Apache-2.0):
 
-This repo owns the AIST q8_0 GGUF **shards** and the shards of its
-late-interaction reranker (`AIST-87M-LI.gguf`, required with the model).
-Binding packages (`cortext.go`, plugins, …) should **copy** the tree — they
-must not re-implement sharding.
+- `embeddinggemma-2-Q8_0.gguf` (`309,855,456` bytes, 7 x 48 MiB chunks; required for all modalities)
+- `mmproj-embeddinggemma-2-Q8_0.gguf` (`554,821,056` bytes, 12 x 48 MiB chunks; required for image and audio)
+
+Binary GGUF files and 48 MiB shards are **not** committed to Git; shards ship in
+GitHub Release assets (`cortext-assets-<version>.tar.gz`). Binding packages
+should consume the published release tarball or download the verified whole
+GGUFs directly — they must not re-implement sharding.
 
 ```bash
-# After download_aist_model / a local full GGUF under models/:
-python3 scripts/shard_model.py
+# Fetch and SHA-256-verify whole GGUFs into models/embeddinggemma-2-GGUF/:
+python3 scripts/download_model.py
+
+# Produce 48 MiB release shards + manifest under dist/release-assets/models/:
+python3 scripts/shard_model.py --source-dir models/embeddinggemma-2-GGUF
+
+# Reassemble and verify shards from an unpacked release tarball:
+python3 scripts/shard_model.py --reassemble "$DEST" \
+  --manifest "$ASSETS/models/manifest.json"
 ```
 
-Tracked layout (full `.gguf` stays gitignored):
-
-```text
-models/manifest.json
-models/AIST-87M-GGUF/chunks/AIST-87M_q8_0.gguf.part-*
-models/AIST-87M-GGUF/chunks/AIST-87M-LI.gguf.part-*
-models/mdbr-leaf-ir/vocab.txt
-```
-
-Optional surname/forename CSVs used by probe tools follow the same no-LFS
-pattern (`python3 scripts/shard_surnames.py`, full CSVs gitignored):
+Optional surname/forename CSVs used by probe tools follow a no-LFS pattern
+(`python3 scripts/shard_surnames.py`, full CSVs gitignored):
 
 ```text
 data/surnames/manifest.json
@@ -437,63 +472,50 @@ data/surnames/country_codes.csv
 data/surnames/LICENSE.txt
 ```
 
-Bindings reassemble every manifest asset on first use (verify per-chunk and
-whole-file SHA-256 from `models/manifest.json`), place `AIST-87M-LI.gguf`
-beside `AIST-87M_q8_0.gguf`, then set `CORTEXT_AIST_MODEL_PATH` (and
-`CORTEXT_LI_MODEL_PATH` when the reranker lives elsewhere). Example vendor
-step for a sibling checkout:
-
-```bash
-# Preserve relative paths under models/ (manifest + chunks + vocab).
-mkdir -p ../cortext.go/models/AIST-87M-GGUF ../cortext.go/models/mdbr-leaf-ir
-cp models/manifest.json ../cortext.go/models/
-cp -R models/AIST-87M-GGUF/chunks ../cortext.go/models/AIST-87M-GGUF/
-cp models/mdbr-leaf-ir/vocab.txt ../cortext.go/models/mdbr-leaf-ir/
-```
-
 ### Shared release assets (natives + model shards)
 
-Multi-arch shared libraries and the same model shard tree are also published
-on each GitHub Release so thin installers can pull one tarball:
+Self-contained multi-platform CMake shared libraries (with `llama.cpp v1.1.0`
+statically linked and Metal GPU embedded on macOS) and the 48 MiB
+EmbeddingGemma-2 shard tree are published on each GitHub Release so thin
+installers can pull one canonical bundle:
 
 ```bash
-# Build locally (Zig cross-compile all six platform tags + shard model)
+# Build locally for the host platform + shard EmbeddingGemma-2 models:
 python3 scripts/build_release_assets.py
 
 # Outputs:
-#   dist/release-assets/native/<tag>/…
-#   dist/release-assets/models/…   (chunks + vocab + manifest)
+#   dist/release-assets/manifest.json
+#   dist/release-assets/native/<tag>/...
+#   dist/release-assets/models/...   (manifest + 48 MiB chunks)
 #   dist/cortext-assets-<version>.tar.gz
 #   dist/cortext-assets-<version>.tar.gz.sha256
 ```
 
 On `v*` tags (and published releases), `.github/workflows/release-assets.yml`
-builds that tree and uploads `cortext-assets-<version>.tar.gz` to the release.
+builds all five CI platforms and uploads `cortext-assets-<version>.tar.gz` and
+its `.sha256` to the release.
 
-Unpacked layout for binding installers (natives may already embed AIST when
-built with `-Dembed-aist-model=true`; the `models/` tree is still published so
-thin/embed-off consumers can reassemble or vendor shards):
+Unpacked layout for binding installers:
 
 ```text
+manifest.json
 native/manifest.json
 native/linux-x86_64/libcortext.so
 native/linux-aarch64/libcortext.so
 native/macos-x86_64/libcortext.dylib
 native/macos-aarch64/libcortext.dylib
 native/windows-x86_64/cortext.dll
-native/windows-aarch64/cortext.dll
 models/manifest.json
-models/AIST-87M-GGUF/chunks/AIST-87M_q8_0.gguf.part-*
-models/AIST-87M-GGUF/chunks/AIST-87M-LI.gguf.part-*
-models/mdbr-leaf-ir/vocab.txt
+models/embeddinggemma-2-GGUF/chunks/embeddinggemma-2-Q8_0.gguf.part-000 .. part-006
+models/embeddinggemma-2-GGUF/chunks/mmproj-embeddinggemma-2-Q8_0.gguf.part-000 .. part-011
 ```
 
-Install assets for a binding package. There is **no** core `CORTEXT_ASSETS_DIR`
-env var — use the paths the runtime and bindings already read
-(`CORTEXT_LIBRARY_PATH`, `CORTEXT_AIST_MODEL_PATH`, `CORTEXT_LI_MODEL_PATH`):
+Install assets for a binding package using the paths the runtime and bindings
+read (`CORTEXT_LIBRARY_PATH`, `CORTEXT_MODEL_DIR`, `CORTEXT_GEMMA2_MODEL_PATH`,
+`CORTEXT_GEMMA2_MMPROJ_PATH`):
 
 ```bash
-ASSETS_VERSION=2.0.0   # or the release you want
+ASSETS_VERSION=3.0.0   # or the release you want
 ASSETS="$HOME/.cache/augmem/cortext/assets"
 curl -fsSL -o cortext-assets.tgz \
   "https://github.com/augmem/cortext.cpp/releases/download/v${ASSETS_VERSION}/cortext-assets-${ASSETS_VERSION}.tar.gz"
@@ -501,170 +523,168 @@ mkdir -p "$ASSETS"
 tar -xzf cortext-assets.tgz -C "$ASSETS"
 
 # Shared library (pick the host platform tag):
-#   linux-x86_64 | linux-aarch64 | macos-x86_64 | macos-aarch64 | windows-x86_64 | windows-aarch64
+#   linux-x86_64 | linux-aarch64 | macos-x86_64 | macos-aarch64 | windows-x86_64
 export CORTEXT_LIBRARY_PATH="$ASSETS/native/linux-x86_64/libcortext.so"
 
-# Default release natives embed AIST (assemble-at-load). Only if you need an
-# external GGUF (embed-off build, or tools that require a file path):
-mkdir -p "$ASSETS/models/AIST-87M-GGUF"
-cat "$ASSETS"/models/AIST-87M-GGUF/chunks/AIST-87M_q8_0.gguf.part-* \
-  > "$ASSETS/models/AIST-87M-GGUF/AIST-87M_q8_0.gguf"
-# The late-interaction reranker is required with the model; beside it, it
-# resolves without CORTEXT_LI_MODEL_PATH.
-cat "$ASSETS"/models/AIST-87M-GGUF/chunks/AIST-87M-LI.gguf.part-* \
-  > "$ASSETS/models/AIST-87M-GGUF/AIST-87M-LI.gguf"
-export CORTEXT_AIST_MODEL_PATH="$ASSETS/models/AIST-87M-GGUF/AIST-87M_q8_0.gguf"
+# Reassemble and verify both GGUFs from the 48 MiB shards:
+python3 scripts/shard_model.py --reassemble "$ASSETS/models" \
+  --manifest "$ASSETS/models/manifest.json"
+export CORTEXT_MODEL_DIR="$ASSETS/models"
 ```
 
 ## Runtime Model
 
-Cortext requires the AIST-87M GGUF encoder. Default shared-library builds
-behave **as if the model lives inside `libcortext`**:
+Cortext `v3.0.0` runs **EmbeddingGemma-2 Q8_0** (`ggml-org/embeddinggemma-2-GGUF`,
+Apache-2.0) natively in-process through `llama.cpp v1.1.0` (`libllama` +
+`libmtmd` + `libggml`). Binary weights are external GGUF files (not embedded in
+`libcortext`).
 
-1. Git stores only under-100 MiB **shards** (no LFS) under
-   `models/AIST-87M-GGUF/chunks/` plus `models/manifest.json` and vocab.
-   Optional name CSVs use the same pattern under `data/surnames/chunks/`;
-   reassemble with `python3 scripts/shard_surnames.py --assemble` when needed.
-2. The build **links those shards** (and vocab) into the shared library via
-   `.incbin` (`CORTEXT_EMBED_AIST_MODEL=ON`).
-3. On first engine create, `MaterializeEmbeddedAistModel()` **assembles** the
-   full GGUF in the process cache, verifies per-shard and whole-file SHA-256,
-   and opens that path. No network download and no `CORTEXT_AIST_MODEL_PATH`.
+Model resolution order:
 
-Resolution order:
+1. `CORTEXT_GEMMA2_MODEL_PATH` (explicit `.gguf` file path)
+2. On-disk search roots (in order): `$CORTEXT_MODEL_DIR`,
+   `$XDG_CACHE_HOME/cortext/models/embeddinggemma-2-GGUF` /
+   `~/.cache/cortext/models/embeddinggemma-2-GGUF` (or
+   `%LOCALAPPDATA%/cortext/models/embeddinggemma-2-GGUF` on Windows), then
+   repo-local `models/embeddinggemma-2-GGUF` (and `../models/embeddinggemma-2-GGUF`,
+   `../../models/embeddinggemma-2-GGUF`)
+3. Companion multimodal projector (`mmproj-embeddinggemma-2-Q8_0.gguf`): resolved
+   from `CORTEXT_GEMMA2_MMPROJ_PATH` or auto-detected as a sibling
+   `mmproj-*.gguf` beside the text backbone. Loaded lazily on the first image or
+   audio signal by default (`CORTEXT_GEMMA2_LAZY_MMPROJ=1`).
 
-1. `CORTEXT_AIST_MODEL_PATH` (explicit full `.gguf`)
-2. On-disk search under `models/` (checkout layout)
-3. Linked shards → assemble-at-load cache
+EmbeddingGemma-2 maps text, audio, and images into one unified Matryoshka
+(MRL) space:
 
-Disable with `-DCORTEXT_EMBED_AIST_MODEL=OFF` / `-Dembed-aist-model=false` if you
-intentionally want an external model only.
+- Default dimension: **512** (`128`, `256`, `512`, or `768` via `CORTEXT_EMBEDDING_DIM`).
+- Asymmetric task prefixes on text **only**: `"title: none | text: "` for
+  documents and `"task: search result | query: "` for queries. Standalone image
+  and audio inputs receive zero text prefix.
+- Dynamic context window: starts at `n_ctx = 512` and auto-expands in
+  power-of-2 buckets (`512 -> 1024 -> 2048 -> 4096 -> 8192`) for longer inputs.
+- Audio inputs are 16 kHz mono float32 PCM. Image inputs are row-major RGB/RGBA
+  bytes with explicit width, height, and channel count (default vision budget
+  `image_max_tokens = 70`).
 
-The late-interaction reranker `AIST-87M-LI.gguf` (0.4 MB) is required whenever
-the AIST model is used; engine creation fails without it. It resolves from
-`CORTEXT_LI_MODEL_PATH`, else `AIST-87M-LI.gguf` beside the resolved AIST
-model, else its shards linked into the library. `scripts/download_aist_model.py`
-assembles it beside the downloaded model.
+Every database pins the encoder fingerprint and dimension that produced its
+embeddings. Opening a pre-v3 (256-dim) database with a v3 (512-dim
+EmbeddingGemma-2) encoder fails loudly instead of silently comparing vectors
+from different spaces.
 
-AIST maps text, audio, and images into one retrieval space. Audio inputs are
-16 kHz mono float32 PCM. Image inputs are row-major RGB/RGBA bytes with
-explicit width, height, and channel count.
+Environment variables:
 
-Every database pins the encoder fingerprint that produced its embeddings.
-Changing encoder assets for an existing database fails loudly instead of
-silently comparing vectors from different spaces.
-
-Useful environment variables:
-
-- `CORTEXT_AIST_MODEL_PATH`: explicit model file.
-- `CORTEXT_LI_MODEL_PATH`: explicit late-interaction reranker file.
-- `CORTEXT_AIST_THREADS`: native runtime thread count.
-- `CORTEXT_AIST_N_GPU_LAYERS`: GPU offload layer hint.
-- `CORTEXT_AIST_CONTEXT_LENGTH`: tokenizer/runtime context length.
-- `CORTEXT_SQLITE_*`, `CORTEXT_OBJSTORE_*`: storage tuning for packagers and
-  profiling.
+- `CORTEXT_GEMMA2_MODEL_PATH`: explicit EmbeddingGemma-2 text backbone GGUF path.
+- `CORTEXT_GEMMA2_MMPROJ_PATH`: explicit multimodal projector GGUF path.
+- `CORTEXT_MODEL_DIR`: root directory searched for `embeddinggemma-2-GGUF/`.
+- `CORTEXT_EMBEDDING_DIM`: MRL output dimension (`128`, `256`, `512` default, `768`).
+- `CORTEXT_GEMMA2_GPU_LAYERS`: transformer layers offloaded to GPU (default `99`).
+- `CORTEXT_GEMMA2_THREADS`: worker thread count (`>= 1`; unset = automatic, clamped to `[1, max(64, 2*hw)]`).
+- `CORTEXT_GEMMA2_CTX`: initial context length in tokens (default `512`).
+- `CORTEXT_GEMMA2_IMAGE_MAX_TOKENS`: vision soft-token budget upper bound (default `70`).
+- `CORTEXT_GEMMA2_LAZY_MMPROJ`: defer loading `mmproj` until first image/audio call (`1` default, `0` eager).
+- `CORTEXT_GEMMA2_PROMPT_MODE`: text prefix policy (`asymmetric` default, `doc`, `raw`).
+- `CORTEXT_GGML_LOG_LEVEL`: `llama.cpp`/GGML log verbosity (`none`, `error`, `warn`, `info`, `debug`).
+- `CORTEXT_BLOB_CACHE_BYTES`: hydration BLAKE3 `BlobLruCache` byte capacity, bounded to `[0, min(4 GiB, SIZE_MAX)]` (default `64 MiB`).
+- `CORTEXT_ANISOTROPY_BETA`: Rank-1 anisotropy projection strength in `[0.0, 1.0]` (default `0.70`; `0.0` disables).
+- `CORTEXT_ZCA_ENABLED`: closed-form Regularized ZCA Whitening toggle (`1` default whenever `beta > 0`, `0` disables).
+- `CORTEXT_ZCA_EPS`, `CORTEXT_ZCA_ADAPT_C`, `CORTEXT_ZCA_POWER`: ZCA regularization floor (`0.05`, clamped to `[1e-6, 100.0]`), adaptive scaling (`15.0`, clamped to `[0.0, 1e6]`), and power (`0.50`, clamped to `[0.0, 2.0]`). Out-of-range finite `CORTEXT_ANISOTROPY_BETA` / `CORTEXT_ZCA_*` values are clamped to safe bounds, while malformed strings (and non-finite values) fail fast with `std::invalid_argument`.
+- `CORTEXT_SQLITE_*`, `CORTEXT_OBJSTORE_*`: storage tuning for packagers and profiling.
 
 ## Storage
 
 Cortext separates metadata from payload storage:
 
 - `cortext::Store` / `cortext::Transaction`: database boundary.
-- `SQLiteStore`: built-in metadata store.
+- `SQLiteStore`: built-in metadata store (`vec0` `chunk_size=128`).
 - `cortext::ObjectStore` / `cortext::ObjectTransaction`: payload boundary.
-- `SqlObjectStore`: built-in sqlite-objstore implementation.
+- `SqlObjectStore`: built-in `sqlite-objstore` implementation, paired with a
+  64 MiB bounded BLAKE3 `BlobLruCache` in `Cortext`.
 
 Store and transaction instances are single-owner handles. Use a single writer
 per database; Cortext does not merge concurrent writer state.
 
 ## Benchmarks
 
-Cortext makes no LLM calls to store or recall. Every score below comes from
-replaying each benchmark's conversations into the engine as they happened:
-live ingest, Natural retention, and consolidation when the engine recommends
-it. Then each question is asked against the final store, and the retrieved
-context goes to an answer model and a judge, using each benchmark's own
-published QA prompts. The answer model and the judge are both `gpt-6.1-sol`
-at low reasoning effort. Packets are capped at a 34,800-byte evidence budget
-(about 8k tokens). Measured October 2026 on the v5 engine, macOS arm64.
+Cortext makes **zero LLM calls** to store or recall and uses **no trained
+reranker** (100% zero-shot). Every score below comes from replaying each
+benchmark's conversations into the engine as they happened: live ingest,
+`Natural` retention, and consolidation when the engine recommends it. Then each
+question is asked against the final store, and the retrieved context goes to an
+answer model and a judge using each benchmark's published QA prompts. Both the
+answer model and judge are `gpt-6.1-sol` at low reasoning effort, with a
+34,800-byte evidence budget (about 8k tokens), measured on macOS arm64.
 
-### Same pipeline, three memory layers: LoCoMo
+### Same pipeline, four runs: LoCoMo (1,540 questions, 100% zero-shot)
 
-All three systems ran on the same LoCoMo conversations (1,540 questions,
-categories 1–4). Each one's retrieval went to the same answer model and judge,
-under the same evidence budget.
+All systems ran on the same LoCoMo conversations (1,540 questions, categories
+1–4) with the same answer model, judge, and 34,800-byte evidence budget.
 
 | System | Accuracy | Multi-hop | Temporal | Single-hop | Open-domain | Recall p50 / p95 | LLM calls to store |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Cortext** | 86.2% | 83.3% | 85.1% | 90.0% | **64.6%** | **9.7 / 13.7 ms** | **0** |
-| Mem0 OSS 2.2.1 | **89.0%** | **91.8%** | **89.1%** | **91.0%** | 62.5% | 167 / 250 ms | 544 calls, 5.7M tokens |
+| **Cortext v3.0.0** (EmbeddingGemma-2 + ZCA) | **90.2%** | **92.6%** | 87.5% | **93.3%** | **64.6%** | 19.5 / 25.0 ms | **0** |
+| Mem0 OSS 2.2.1 | 89.0% | 91.8% | **89.1%** | 91.0% | 62.5% | 167 / 250 ms | 544 calls, 5.7M tokens |
+| Cortext v2.0.0 (AIST+LI, historical) | 86.2% | 83.3% | 85.1% | 90.0% | **64.6%** | **9.7 / 13.7 ms** | **0** |
 | Graphiti 0.31.1 (Zep's OSS engine) | 81.0% | 89.0% | 78.8% | 81.3% | 61.5% | 143 / 157 ms | 4,151 calls, 14.4M tokens |
 
-The competitors were set up as follows:
-- **Shared setup:** the same extraction model as the answer model. The
-  embedder is EmbeddingGemma-2 Q8_0 running locally, close to Cortext's own
-  local encoder.
-- **Mem0:** run per Mem0's eval convention: each session is added from both
-  speakers' perspectives, and both speakers' memories are searched. Each
-  session's date is injected into extraction, which helps Mem0.
-- **Graphiti:** one episode per session, anchored to the session time, with
-  hybrid search.
+Competitor setup:
+- **Shared setup:** same extraction and answer model (`gpt-6.1-sol` low); local
+  EmbeddingGemma-2 Q8_0 embedder (identical backbone to Cortext v3.0.0).
+- **Mem0:** run per Mem0's eval convention (each session added from both
+  speakers' perspectives with session dates injected; both speakers searched).
+- **Graphiti:** one episode per session anchored to session time, hybrid search.
 
-Mem0's 2.8-point lead comes almost entirely from multi-hop and temporal
-questions, where its write-time LLM writes consolidated, dated facts. Cortext
-gets within that margin with no model calls at write time and recall about 17×
-faster.
+Cortext `v3.0.0` surpasses Mem0 OSS (+1.2 pp overall, leading on Multi-hop,
+Single-hop, and Open-domain) and Graphiti (+9.2 pp) while making **zero**
+write-time LLM calls and recalling ~8.5x faster than Mem0.
 
-### Against published results
+### Zero-Shot End-to-End QA Across Modalities (`v3.0.0`)
 
-These competitor numbers are the vendors' or papers' own, each with its own
-answer model, judge and protocol. They were not re-run here, so treat the gaps
-as directional.
+| Benchmark | Cortext v3.0.0 (100% zero-shot) | Recall p50 / p95 | Comparison |
+| --- | ---: | ---: | --- |
+| **LoCoMo** (1,540 q, text) | **90.2%** (1,389/1,540) | 19.5 / 25.0 ms | Same-pipeline: Mem0 OSS 89.0%, Cortext v2.0.0 86.2%, Graphiti 81.0% |
+| **BEAM 100K AMB** (400 q, 1,051 nuggets) | **75.4%** (`pref` 95.0%, `extract` 90.4%, `instr` 90.0%, `temp` 75.0%, `update` 74.4%) | 23.8 / 77.9 ms | Published AMB: Hindsight 73.4%, Cortext v2.0.0 (AIST+LI) 72.2%, Honcho 63.0% |
+| **MemLens-MM** (108 q, single-shot, 648 real images attached) | **56.5%** (61/108; gold image attached 71/90 = 78.9%; refusal 10/10 = 100.0%) | 83.4 / 90.3 ms | Published: Mem0 43.2% (text captions), MemOS 36.5%, MemAgent-7B 32.8% |
 
-| Benchmark | Cortext | Reranker training | Published |
-| --- | ---: | --- | --- |
-| LoCoMo (1,540 q) | 86.2% (87.9% on corrected keys) | zero-shot | Mem0 92.5, Honcho 89.9, Hindsight 89.6, Zep 75.1 |
-| BEAM 100K / 1M / 10M, ExaBase protocol | 83.8 / 80.0 / 70.8 | 100K, 10M zero-shot; 1M overlaps | past.dev 92.1 / 90.7 / 85.0; Exabase M-1 76.9 / 75.0 / 68.0 |
-| BEAM 100K / 1M / 10M, AMB protocol | 72.2 / 70.4 / 53.6 | 100K, 10M zero-shot; 1M overlaps | Hindsight 73.4 / 73.9 / 64.1; Honcho 63.0 / 63.1 / 40.6; Mem0 – / 64.1 / 48.6 |
-| LongMemEval-S (500 q) | **93.8%** | overlaps | Mem0 94.4, Hindsight 91.4, EmergenceMem 86.0, Supermemory 85.2, Zep 71.2 |
-| LongMemEval-M (100 q) | 78.0% | overlaps | — |
-| DolphinBench (600 tests, agent with memory tools) | **87.0%** | overlaps | Mem0 + Hermes 70.7, Hindsight + Hermes 69.5, Honcho + Hermes 68.5 |
-| MemLens agent subset (195 q, 32k, images) | **72.3%** | overlaps | Mem0 43.2 (text captions), MemOS 36.5, MemAgent-7B 32.8 |
+> **Protocol note on MemLens:** `v3.0.0`'s **56.5%** is a strict single-shot
+> zero-shot evaluation over the 108-question MemLens-MM real-image set (648
+> images attached directly to the answer model, no agent loop, no reranker
+> training). The historical `v2.0.0` figure of 72.3% was measured on the
+> 195-question multi-turn agentic MemLens subset with a reranker whose training
+> set overlapped MemLens (zero-shot unseen 56 q: 78.6%); the two protocols are
+> not directly comparable.
 
-Caveats:
-- **Reranker training overlap:** the late-interaction reranker was trained
-  partly on LongMemEval, MemLens, DolphinBench and the BEAM 1M train
-  conversations, with held-out splits (20% of LongMemEval and MemLens
-  questions, 30% of BEAM 1M conversations, one DolphinBench persona). Rows
-  marked "overlaps" are therefore not zero-shot. LoCoMo and BEAM 100K and 10M
-  were never trained on. On the questions it never saw, Cortext scores 96.5%
-  (LongMemEval-S, 115 q) and 78.6% (MemLens, 56 q).
-- **Agent models:** DolphinBench ran with a `gpt-6.1-sol` agent; the published
-  rows used `gpt-5.6-luna`.
+### Zero-Shot Retrieval Ablation (`v3.0.0 ZCA` vs `v2.0.0 AIST+LI`)
 
-### Earlier evaluations
+Exact same-corpus packet-retrieval comparison (`--top-k 100 --retention natural
+--evidence-budget-bytes 34800`, 100% zero-shot):
 
-These are packet-quality judge runs from before v5.
+| Benchmark / Slice | Metric | v2.0.0 (AIST+LI) | v3.0.0 Raw (512d) | v3.0.0 Rank-1 | **v3.0.0 ZCA** | Delta vs v2 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| LoCoMo (`n=1,533`) | `ev_8k` / `ev_rr` / `ev_any` | 72.80 / 59.80 / 89.17% | 77.69 / 65.90 / 88.45% | 79.78 / 68.15 / 89.76% | **82.00 / 70.62 / 91.00%** | **+9.20 / +10.82 / +1.83 pp** |
+| LoCoMo-Img (`t2i`, `n=795`) | `hit@8k` / `rr` | 40.38 / 28.13% | 56.60 / 46.85% | 58.49 / 49.52% | **58.87 / 50.23%** | **+18.49 / +22.10 pp** |
+| LoCoMo-Img (`qa`, `n=1,532`) | `hit@8k` / `rr` | 78.46 / 61.63% | 80.16 / 66.39% | 82.57 / 68.11% | **84.86 / 71.63%** | **+6.40 / +10.00 pp** |
+| LoCoMo-Aud (`audio_ev`, `n=170`) | `hit@8k` / `rr` | 57.65 / 39.28% | 88.82 / 59.94% | 87.06 / 58.10% | **88.24 / 60.91%** | **+30.59 / +21.64 pp** |
+| LoCoMo-Aud (`mixed_ev`, `n=15`) | `hit@8k` | 60.00% | 80.00% | 80.00% | **93.33%** | **+33.33 pp** |
+| MemLens-MM (`t2i`, `n=90`) | `hit` / `rr` | 64.44 / 33.02% | 63.33 / 31.05% | 65.56 / 32.95% | **74.44 / 35.70%** | **+10.00 / +2.68 pp** |
 
-| Eval | Result | Context Cost |
-| --- | --- | ---: |
-| MSC hosted frontier judge, 9 probes, 3 reps | Cortext 7/9 probe wins, 21/27 row wins | 998 tokens vs 49,196 for chat+RAG |
-| MSC 128k RAG ablation, 6 systems | Cortext 6/9 probe wins, 19/27 row wins | 816 tokens; compaction 7,110; rolling window 15,999 |
-| One-year sparse replay, local Gemma4 judge | Cortext 47/93 raw wins | 467 tokens vs 7,447 for chat+RAG |
+### Historical `v2.0.0` Reference Runs
 
-Full protocols, caveats, and artifacts are in
-`docs/paper/sections/9_experimental.qmd` and
+Historical `v2.0.0` (AIST-87M + late-interaction reranker) scores on additional
+benchmarks (LongMemEval-S 93.8%, LongMemEval-M 78.0%, BEAM 1M/10M, DolphinBench
+87.0%, and pre-v2 MSC packet-quality runs) are preserved with full overlap
+disclosures in `docs/paper/sections/9_experimental.qmd` and
 `docs/paper/_manuscript/index.md`.
 
 ## How It Works
 
 ```mermaid
 flowchart TD
-    input["input<br/>(text / audio / image)"] --> perception[perception]
+    input["input<br/>(text / audio / image)"] --> perception["EmbeddingGemma-2<br/>512d MRL"]
     perception --> accumulator[stream accumulator]
     accumulator --> wm[working memory]
-    wm --> retrieval[graph retrieval]
+    wm --> retrieval["Rank-1 + ZCA retrieval<br/>(adjoint Stage-1 ANN -> GEMM Stage-2)"]
     retrieval --> ctx[context out]
-    wm --> consolidation[shallow consolidation]
+    wm --> consolidation["maintenance<br/>(route seal + ZCA refresh)"]
     consolidation --> ltm[long-term store]
 
     retrieval -. usage / prediction error .-> control
@@ -672,53 +692,27 @@ flowchart TD
 
     control["homeostatic control<br/>F / S / T"]
 
-    control -. write gates / thresholds / decay / cadence .-> perception
+    control -. segmentation / breadth / cadence .-> perception
     control -.-> accumulator
     control -.-> wm
     control -.-> consolidation
 ```
 
 The production loop is composed from small operations in `src/operations/`.
-Retrieval combines embedding similarity, graph edges, temporal scoring,
-supersession demotion, and working-memory state. Feedback updates
-F/S/T so later writes, decay, thresholds, attention width, and consolidation
-cadence adapt to the stream.
+Retrieval combines EmbeddingGemma-2 unified vectors, store-wide Rank-1
+anisotropy projection, closed-form Regularized ZCA Whitening, multi-granularity
+member scoring, optional reference-time seeds, supersession hydration, and
+working-memory state.
 
 ## WebAssembly
 
-The browser build uses Emscripten and emits an ES module plus `.wasm` payload:
-
-```bash
-./build-wasm.sh
-```
-
-Browser package and wrapper: [augmem/cortext.wasm](https://github.com/augmem/cortext.wasm).
-The in-repo browser demo lives in `examples/web/`; it remembers text (with an
-optional media file) and recalls with an evidence budget and a reference time.
-For demos, either select both model files in the UI (`AIST-87M_q8_0.gguf` and
-`AIST-87M-LI.gguf`) or preload them:
-
-```bash
-python3 scripts/download_aist_model.py --output-dir models --quant q8_0
-# Preload only the runtime files (not the Git chunks).
-mkdir -p wasm-models/AIST-87M-GGUF wasm-models/mdbr-leaf-ir
-cp models/AIST-87M-GGUF/AIST-87M_q8_0.gguf models/AIST-87M-GGUF/AIST-87M-LI.gguf \
-  wasm-models/AIST-87M-GGUF/
-cp models/mdbr-leaf-ir/vocab.txt wasm-models/mdbr-leaf-ir/
-./build-wasm.sh -DCORTEXT_WASM_PRELOAD_MODEL_ASSETS_DIR="$PWD/wasm-models"
-python3 -m http.server 8000
-```
-
-Then open `http://localhost:8000/examples/web/`. `node tests/wasm/smoke.mjs
-build-wasm/dist/wasm` smoke-tests the same bundle in Node (CI runs it).
-
-The browser build has no threads and no shared-memory file locking, so file
-databases use SQLite's rollback journal (not WAL), object payloads live in the
-Emscripten filesystem beside the database (the `vfs` objstore backend;
-`CORTEXT_*` environment knobs such as `CORTEXT_SQLITE_JOURNAL_MODE` can be set
-from JavaScript on `Module.ENV` in a `preRun` callback), and C
-API errors come back through `cortext_last_error()` (native WebAssembly
-exceptions, `-fwasm-exceptions`). Audio is compiled out of the browser preset.
+`EmbeddingGemma2Encoder` requires a native (non-Emscripten) build in `v3.0.0`
+(native C++, C, Python, Go, TypeScript/Node, and Dart builds are the `v3.0.0`
+shipping targets). Browser WebAssembly support for EmbeddingGemma-2
+(`llama.cpp` + `libmtmd` under Emscripten) is tracked as a post-`v3.0.0`
+follow-up in [augmem/cortext.wasm](https://github.com/augmem/cortext.wasm).
+`examples/web/` and `tests/wasm/smoke.mjs` are retained as the browser demo
+and smoke harness for that upcoming `cortext.wasm` `v3.0` Emscripten build.
 
 ## Tradeoffs
 
@@ -726,29 +720,35 @@ exceptions, `-fwasm-exceptions`). Audio is compiled out of the browser preset.
   return a small, relevant packet. Full history can be more complete if you can
   afford the tokens and prefill latency.
 - **Pinned local encoder.** Databases are tied to the embedding model
-  fingerprint that produced them.
+  fingerprint and dimension that produced them; upgrading from `v2.0.0`
+  (256-dim AIST) to `v3.0.0` (512-dim EmbeddingGemma-2) requires re-ingesting
+  into a fresh store.
+- **External model weights.** `v3.0.0` loads EmbeddingGemma-2 Q8_0 GGUF assets
+  from disk (`scripts/download_model.py` or `cortext-assets-3.0.0.tar.gz`)
+  rather than embedding weights inside `libcortext`.
 - **Single writer per database.** Multi-device sync and concurrent-writer merge
   are not implemented.
-- **Source-backed traces.** v1 stores and retrieves observed signals; it does
-  not run an LLM fact extraction layer that rewrites memories.
-- **Native runtime.** C++20 and local model assets are part of the core
-  deployment story.
+- **Source-backed traces.** Cortext stores and retrieves observed signals; it
+  does not run an LLM fact extraction layer that rewrites memories.
 
 ## Repository Layout
 
 - `include/`, `src/`: public headers and C++ implementation.
-- `src/operations/`: control-loop and memory pipeline operations.
+- `src/operations/`: control-loop, ZCA whitening, standing-directive, and
+  memory pipeline operations.
 - `tests/`: Catch2 test suite.
 - `examples/`: benchmarks, demos, and smoke tests.
 - `ffi/node/`: optional N-API addon source (`addon.cpp`) for Node package builds.
-- `scripts/`, `tools/`: CLI, release packaging, experiment harnesses, and
-  offline utilities.
+- `scripts/`, `tools/`: CLI, model download/sharding, release packaging,
+  experiment harnesses, and offline utilities.
 - `docs/paper/`: manuscript source, generated markdown, and artifacts.
-- `models/`, `third_party/`: local model assets and vendored dependencies.
+- `models/`, `third_party/`: tracked `models/manifest.json` and vendored
+  dependencies (`sqlite`, `sqlite-vec`, `sqlite-objstore`).
 
 ## Paper
 
-The architecture and experimental record are specified in the manuscript:
+The architecture, negative results, and experimental record are specified in
+the manuscript:
 
 ```bash
 QUARTO_DISABLE_GIT=1 QUARTO_DISABLE_GITHUB=1 quarto render docs/paper

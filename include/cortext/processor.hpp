@@ -21,10 +21,6 @@ struct Signal;
 class OperationContext;
 class Encoder;
 class Clock;
-namespace internal
-{
-class LateInteractionModel;
-}
 
 /// @brief Orchestrates the signal processing.
 ///
@@ -36,16 +32,27 @@ public:
   /// @brief Configuration for the Processor's behavior.
   struct Config
   {
+    /// @brief Immutable retrieval-geometry tuning resolved once at
+    /// SignalProcessor construction (no per-query std::getenv reads).
+    struct RetrievalGeometryConfig
+    {
+      double anisotropy_beta = 0.70;
+      bool zca_enabled = true;
+      double zca_eps = 0.05;
+      double zca_adapt_c = 15.0;
+      double zca_power = 0.50;
+      bool use_env_overrides = true;
+    };
+
     double focus = 0.5;
     double sensitivity = 0.5;
     double stability = 0.5;
     bool affect_interrupt = true;
 
+    RetrievalGeometryConfig retrieval_geometry;
+
     Encoder *encoder = nullptr; // Required for embedding-based operations
     std::shared_ptr<Clock> clock;
-    /// Learned late-interaction reranker (queries rerank the head of the
-    /// candidate pool); null when the encoder has no position features.
-    const internal::LateInteractionModel *late_interaction = nullptr;
   };
 
   /// @brief Constructs a SignalProcessor with a defined set of operations.
@@ -123,6 +130,17 @@ public:
 
     // Per-operation timings (ms) for this signal
     std::unordered_map<std::string, double> operation_ms;
+
+    // Active query-time anisotropy projection (Rank-1 / ZCA) used during
+    // retrieval, passed explicitly to downstream hydration/evidence fitting
+    // without relying on thread-local diagnostic trace state.
+    struct AnisotropyProjection
+    {
+      std::vector<float> mu_hat;
+      float beta = 0.0f;
+      std::shared_ptr<const internal::ZcaWhiteningState> zca_state;
+    };
+    AnisotropyProjection anisotropy_projection;
   };
 
   /// @brief Processes a single signal by executing the instruction set.

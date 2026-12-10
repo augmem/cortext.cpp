@@ -2272,7 +2272,7 @@ TEST_CASE ("SQLite sparse route backfills a large existing surface in fixed "
   REQUIRE (state.sqlite_sparse_route_backfill->BuildCursor ()
            == static_cast<long long> (parameters.backfill_batch_size));
   REQUIRE (state.sqlite_sparse_route_backfill->ActiveCount ()
-           == static_cast<long long> (parameters.backfill_batch_size));
+           == parameters.backfill_batch_size);
   REQUIRE (store->Execute (
                "SELECT singleton FROM cortext_sparse_route_meta")
                .empty ());
@@ -2432,8 +2432,7 @@ TEST_CASE ("SQLite sparse route starts backfill at the knob-derived headroom "
   REQUIRE (state.sqlite_sparse_route_backfill_last_sealed_rows
            <= parameters.backfill_batch_size);
   REQUIRE (state.sqlite_sparse_route_backfill->ActiveCount ()
-           <= static_cast<long long> (parameters.route_capacity
-                                      + parameters.backfill_batch_size));
+           <= parameters.route_capacity + parameters.backfill_batch_size);
 }
 
 /// Active route rows (other than the entry) that no persisted level-0 link

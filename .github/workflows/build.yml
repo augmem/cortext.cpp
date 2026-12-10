@@ -6,226 +6,301 @@ on:
   pull_request:
     branches: [ main ]
 
+permissions:
+  contents: read
+
 jobs:
   ubuntu-native:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     steps:
-    - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-    - name: Install dependencies
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y cmake build-essential pkg-config libsqlite3-dev
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake build-essential pkg-config
 
-    - name: Configure CMake
-      run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCORTEXT_EMBED_AIST_MODEL=OFF -DCORTEXT_FETCH_AIST_MODEL=OFF -DCORTEXT_DISABLE_OPENTELEMETRY=ON -DCORTEXT_EXPERIMENT_HOOKS=ON
+      - name: Configure CMake (FetchContent llama.cpp v1.1.0)
+        run: |
+          cmake -S . -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCORTEXT_DISABLE_OPENTELEMETRY=ON \
+            -DCORTEXT_EXPERIMENT_HOOKS=ON
 
-    - name: Build
-      run: cmake --build build -j8
+      - name: Build
+        run: cmake --build build -j"$(nproc)"
 
-    - name: Test
-      run: ./build/tests/cortext_tests '~[aist]' --reporter compact
+      - name: Test
+        run: ./build/tests/cortext_tests '~[gemma2]' --reporter compact
+
+  macos-native:
+    runs-on: macos-15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure CMake (FetchContent llama.cpp v1.1.0 + embedded Metal)
+        run: |
+          cmake -S . -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCORTEXT_DISABLE_OPENTELEMETRY=ON \
+            -DCORTEXT_EXPERIMENT_HOOKS=ON
+
+      - name: Build
+        run: cmake --build build -j"$(sysctl -n hw.ncpu)"
+
+      - name: Test
+        run: ./build/tests/cortext_tests '~[gemma2]' --reporter compact
 
   arch-native:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     steps:
-    - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-    - name: Build and test on Arch Linux
-      run: |
-        docker run --rm -v "$PWD:/workspace" -w /workspace archlinux:base-devel bash -lc '
-          pacman -Syu --noconfirm cmake make gcc pkgconf sqlite git
-          git config --global --add safe.directory /workspace
-          cmake -S . -B build-arch -DCMAKE_BUILD_TYPE=Release -DCORTEXT_EMBED_AIST_MODEL=OFF -DCORTEXT_FETCH_AIST_MODEL=OFF -DCORTEXT_DISABLE_OPENTELEMETRY=ON -DCORTEXT_EXPERIMENT_HOOKS=ON
-          cmake --build build-arch -j"$(nproc)"
-          ./build-arch/tests/cortext_tests "~[aist]" --reporter compact
-        '
-
-  ubuntu-aist:
-    runs-on: ubuntu-latest
-
-    steps:
-    - uses: actions/checkout@v4
-
-    - name: Install dependencies
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y cmake build-essential pkg-config libsqlite3-dev
-
-    - name: Cache AIST q8_0 model
-      uses: actions/cache@v4
-      with:
-        path: |
-          models/AIST-87M-GGUF/AIST-87M_q8_0.gguf
-          models/mdbr-leaf-ir/vocab.txt
-        key: aist-q8_0-bf4c49954eccc65183f1a97e44606e86c7ee5a4fea500457124b687a3ec97898-bert-vocab-07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3
-
-    - name: Ensure AIST q8_0 model
-      run: python3 scripts/download_aist_model.py --output-dir models --quant q8_0
-
-    - name: Configure CMake
-      run: cmake -S . -B build-aist -DCMAKE_BUILD_TYPE=Release -DCORTEXT_EMBED_AIST_MODEL=ON -DCORTEXT_FETCH_AIST_MODEL=OFF -DCORTEXT_DISABLE_OPENTELEMETRY=ON -DCORTEXT_EXPERIMENT_HOOKS=ON
-
-    - name: Build
-      run: cmake --build build-aist -j8
-
-    - name: Test AIST
-      run: ./build-aist/tests/cortext_tests '[aist]' --reporter compact
+      - name: Build and test on Arch Linux
+        run: |
+          docker run --rm -v "$PWD:/workspace" -w /workspace archlinux:base-devel bash -lc '
+            pacman -Syu --noconfirm cmake make gcc pkgconf git python
+            git config --global --add safe.directory /workspace
+            cmake -S . -B build-arch \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCORTEXT_DISABLE_OPENTELEMETRY=ON \
+              -DCORTEXT_EXPERIMENT_HOOKS=ON
+            cmake --build build-arch -j"$(nproc)"
+            ./build-arch/tests/cortext_tests "~[gemma2]" --reporter compact
+          '
 
   ubuntu-sanitizers:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     steps:
-    - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-    - name: Install dependencies
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y cmake build-essential pkg-config libsqlite3-dev
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake build-essential pkg-config
 
-    - name: Configure CMake
-      run: cmake -S . -B build-sanitizers -DCMAKE_BUILD_TYPE=Debug -DCORTEXT_EMBED_AIST_MODEL=OFF -DCORTEXT_FETCH_AIST_MODEL=OFF -DCORTEXT_DISABLE_OPENTELEMETRY=ON -DCORTEXT_EXPERIMENT_HOOKS=ON -DCORTEXT_ENABLE_ASAN=ON -DCORTEXT_ENABLE_UBSAN=ON
+      - name: Configure CMake (ASan + UBSan)
+        run: |
+          cmake -S . -B build-sanitizers \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCORTEXT_DISABLE_OPENTELEMETRY=ON \
+            -DCORTEXT_EXPERIMENT_HOOKS=ON \
+            -DCORTEXT_ENABLE_ASAN=ON \
+            -DCORTEXT_ENABLE_UBSAN=ON
 
-    - name: Build
-      run: cmake --build build-sanitizers -j8
+      - name: Build
+        run: cmake --build build-sanitizers -j"$(nproc)"
 
-    - name: Test
-      env:
-        ASAN_OPTIONS: detect_leaks=0
-      run: ./build-sanitizers/tests/cortext_tests '~[aist]' --reporter compact
+      - name: Test
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: |
+          ./build-sanitizers/tests/cortext_tests '~[gemma2]' --reporter compact
+          ./build-sanitizers/tests/cortext_tests '[gemma2][unit]' --reporter compact
 
-  wasm-browser:
-    runs-on: ubuntu-latest
-
-    steps:
-    - uses: actions/checkout@v4
-
-    - uses: mymindstorm/setup-emsdk@v14
-      with:
-        version: 3.1.74
-
-    - name: Cache AIST q8_0 model
-      uses: actions/cache@v4
-      with:
-        path: |
-          models/AIST-87M-GGUF/AIST-87M_q8_0.gguf
-          models/mdbr-leaf-ir/vocab.txt
-        key: aist-q8_0-bf4c49954eccc65183f1a97e44606e86c7ee5a4fea500457124b687a3ec97898-bert-vocab-07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3
-
-    - name: Ensure AIST q8_0 model and late-interaction reranker
-      run: python3 scripts/download_aist_model.py --output-dir models --quant q8_0
-
-    - name: Build browser WebAssembly bundle
-      run: |
-        # Preload only the runtime model files, not the Git chunks.
-        mkdir -p wasm-models/AIST-87M-GGUF wasm-models/mdbr-leaf-ir
-        cp models/AIST-87M-GGUF/AIST-87M_q8_0.gguf models/AIST-87M-GGUF/AIST-87M-LI.gguf wasm-models/AIST-87M-GGUF/
-        cp models/mdbr-leaf-ir/vocab.txt wasm-models/mdbr-leaf-ir/
-        ./build-wasm.sh -DCORTEXT_WASM_PRELOAD_MODEL_ASSETS_DIR="$PWD/wasm-models"
-
-    - name: Check browser artifacts
-      run: |
-        test -s build-wasm/dist/wasm/cortext.js
-        test -s build-wasm/dist/wasm/cortext.wasm
-        test -s build-wasm/dist/wasm/cortext.data
-
-    - uses: actions/setup-node@v4
-      with:
-        node-version: 22
-
-    - name: Smoke-test the browser bundle in Node
-      run: node tests/wasm/smoke.mjs build-wasm/dist/wasm
-
-  zig-smoke:
-    runs-on: ubuntu-latest
+  ubuntu-gemma2-integration:
+    runs-on: ubuntu-24.04
 
     steps:
-    - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-    - uses: mlugg/setup-zig@v2
-      with:
-        version: 0.15.2
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake build-essential pkg-config
 
-    - name: Install host dependencies
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y libsqlite3-dev
+      - name: Cache EmbeddingGemma-2 Q8_0 models
+        uses: actions/cache@v4
+        with:
+          path: |
+            models/embeddinggemma-2-GGUF/embeddinggemma-2-Q8_0.gguf
+            models/embeddinggemma-2-GGUF/mmproj-embeddinggemma-2-Q8_0.gguf
+          key: gemma2-q8_0-2188ac1deca4b77dffefd603c2776a9d76d9d74ec01841392982ebb840b09135-mmproj-0531309472a6bc6f4b146c3736eee7795ec9db1903c25490d3c937490cef6dd8
 
-    - name: Fetch Zig dependencies
-      run: zig build --fetch -Dshared=true -Dembed-aist-model=false
+      - name: Ensure EmbeddingGemma-2 Q8_0 models
+        run: python3 scripts/download_model.py --output-dir models
 
-    - name: Build Zig host FFI library
-      run: zig build -Dshared=true -Dembed-aist-model=false
+      - name: Configure CMake
+        run: |
+          cmake -S . -B build-gemma2 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCORTEXT_DISABLE_OPENTELEMETRY=ON \
+            -DCORTEXT_EXPERIMENT_HOOKS=ON
 
-    - name: Cross-build Zig FFI library
-      run: zig build -Dtarget=x86_64-linux-gnu -Dshared=true -Dembed-aist-model=false
+      - name: Build
+        run: cmake --build build-gemma2 -j"$(nproc)"
 
-  zig-cli-install:
-    runs-on: ${{ matrix.os }}
+      - name: Run EmbeddingGemma-2 engine and integration tests
+        env:
+          CORTEXT_GEMMA2_MODEL_PATH: ${{ github.workspace }}/models/embeddinggemma-2-GGUF/embeddinggemma-2-Q8_0.gguf
+        run: |
+          ./build-gemma2/tests/cortext_tests '[gemma2]' --reporter compact
+          ./build-gemma2/tests/cortext_tests '[gemma2][integration]' --reporter compact
+
+  model-manifest-check:
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            artifact: cortext_cli
-          - os: windows-latest
-            artifact: cortext_cli.exe
+        python-version: ["3.10", "3.11"]
 
     steps:
-    - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-    - uses: mlugg/setup-zig@v2
-      with:
-        version: 0.15.2
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
 
-    - name: Build installable Zig CLI
-      shell: bash
-      run: zig build -Doptimize=ReleaseFast -Dshared=false -Dcli=true -Dembed-aist-model=false -Dfetch-aist-model=false
+      - name: Install Python lint, type-check, and test tools
+        run: |
+          python3 -m pip install --disable-pip-version-check \
+            ruff==0.8.4 \
+            mypy==1.13.0 \
+            numpy==2.1.3
 
-    - name: Check installed CLI artifact
-      shell: bash
-      run: |
-        if [[ "${RUNNER_OS}" == "Windows" ]]; then
-          test -s "zig-out/bin/${{ matrix.artifact }}"
-        else
-          test -x "zig-out/bin/${{ matrix.artifact }}"
-        fi
+      - name: Lint and format check Python scripts
+        run: |
+          ruff check \
+            scripts/download_model.py \
+            scripts/shard_model.py \
+            scripts/build_release_assets.py \
+            scripts/run_ltm_ranking_benchmark.py \
+            tools/centroid_vectors/build_gemma2_centroids.py \
+            tools/centroid_vectors/build_gemma2_standing_prototypes.py \
+            tests/python
+          ruff format --check \
+            scripts/download_model.py \
+            scripts/shard_model.py \
+            scripts/build_release_assets.py \
+            scripts/run_ltm_ranking_benchmark.py \
+            tools/centroid_vectors/build_gemma2_centroids.py \
+            tools/centroid_vectors/build_gemma2_standing_prototypes.py \
+            tests/python
 
-  zig-cli-targets:
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: x86_64-linux-gnu
-            artifact: cortext_cli
-          - target: x86_64-windows-gnu
-            artifact: cortext_cli.exe
-          - target: x86_64-macos
-            artifact: cortext_cli
-          - target: aarch64-macos
-            artifact: cortext_cli
+      - name: Type-check Python scripts
+        run: mypy
 
-    steps:
-    - uses: actions/checkout@v4
+      - name: Byte-compile Python scripts
+        run: |
+          python3 -m py_compile \
+            scripts/download_model.py \
+            scripts/shard_model.py \
+            scripts/build_release_assets.py \
+            scripts/run_ltm_ranking_benchmark.py \
+            tools/centroid_vectors/build_gemma2_centroids.py \
+            tools/centroid_vectors/build_gemma2_standing_prototypes.py \
+            tests/python/test_model_scripts.py \
+            tests/python/test_centroid_tools.py
 
-    - uses: mlugg/setup-zig@v2
-      with:
-        version: 0.15.2
+      - name: Run Python script unit tests
+        env:
+          PYTHONPATH: scripts:tools/centroid_vectors
+        run: python3 -m unittest discover -s tests/python -v
 
-    - name: Build Zig CLI target artifact
-      shell: bash
-      run: |
-        zig build \
-          -Dtarget=${{ matrix.target }} \
-          -Doptimize=ReleaseFast \
-          -Dshared=false \
-          -Dcli=true \
-          -Dembed-aist-model=false \
-          -Dfetch-aist-model=false
+      - name: Validate tracked models/manifest.json, SSOT drift, and deterministic shard roundtrip
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import subprocess
+          import sys
+          import tempfile
+          from pathlib import Path
 
-    - name: Check target CLI artifact
-      shell: bash
-      run: test -s "zig-out/bin/${{ matrix.artifact }}"
+          sys.path.insert(0, str(Path("scripts").resolve()))
+          import download_model
+          import shard_model
+
+          manifest_path = Path("models/manifest.json")
+          manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+          assert manifest["schema"] == "augmem.cortext.models.v2", manifest["schema"]
+          assert manifest["model_family"] == "embeddinggemma-2", manifest["model_family"]
+          assert manifest["source_repo"] == "ggml-org/embeddinggemma-2-GGUF", manifest["source_repo"]
+          assert manifest["license"] == "Apache-2.0", manifest["license"]
+          assert manifest["chunk_size_bytes"] == 48 * 1024 * 1024, manifest["chunk_size_bytes"]
+
+          assets = {a["filename"]: a for a in manifest["assets"]}
+          assert len(assets) == 2, list(assets)
+
+          backbone = assets["embeddinggemma-2-GGUF/embeddinggemma-2-Q8_0.gguf"]
+          assert backbone["role"] == "text_backbone"
+          assert backbone["size"] == 309855456
+          assert backbone["sha256"] == "2188ac1deca4b77dffefd603c2776a9d76d9d74ec01841392982ebb840b09135"
+          assert len(backbone["chunks"]) == 7
+          assert sum(c["size"] for c in backbone["chunks"]) == backbone["size"]
+
+          mmproj = assets["embeddinggemma-2-GGUF/mmproj-embeddinggemma-2-Q8_0.gguf"]
+          assert mmproj["role"] == "multimodal_projector"
+          assert mmproj["size"] == 554821056
+          assert mmproj["sha256"] == "0531309472a6bc6f4b146c3736eee7795ec9db1903c25490d3c937490cef6dd8"
+          assert len(mmproj["chunks"]) == 12
+          assert sum(c["size"] for c in mmproj["chunks"]) == mmproj["size"]
+
+          # Verify zero drift between models/manifest.json and download_model.py / shard_model.py.
+          dl_manifest = download_model.load_manifest(manifest_path)
+          sh_manifest = shard_model.load_manifest(manifest_path)
+          assert dl_manifest.source_repo == manifest["source_repo"]
+          assert sh_manifest.source_repo == manifest["source_repo"]
+          assert [(a.rel_filename, a.size, a.sha256) for a in dl_manifest.assets] == [
+              (a["filename"], a["size"], a["sha256"]) for a in manifest["assets"]
+          ]
+          assert [(a.rel_filename, a.size, a.sha256) for a in sh_manifest.assets] == [
+              (a["filename"], a["size"], a["sha256"]) for a in manifest["assets"]
+          ]
+
+          # Deterministic synthetic roundtrip verification of scripts/shard_model.py.
+          with tempfile.TemporaryDirectory(prefix="cortext-shard-check-") as tmp:
+              tmp_path = Path(tmp)
+              src = tmp_path / "src"
+              sharded = tmp_path / "sharded"
+              reassembled = tmp_path / "reassembled"
+              src.mkdir()
+
+              payload_a = bytes((i * 31 + 7) % 256 for i in range(90_000))
+              payload_b = bytes((i * 37 + 13) % 256 for i in range(110_000))
+              (src / "embeddinggemma-2-Q8_0.gguf").write_bytes(payload_a)
+              (src / "mmproj-embeddinggemma-2-Q8_0.gguf").write_bytes(payload_b)
+
+              subprocess.run(
+                  [
+                      sys.executable,
+                      "scripts/shard_model.py",
+                      "--source-dir",
+                      str(src),
+                      "--output",
+                      str(sharded),
+                      "--chunk-size",
+                      "32768",
+                      "--version",
+                      manifest["cortext_version"],
+                      "--skip-verify",
+                  ],
+                  check=True,
+              )
+              subprocess.run(
+                  [
+                      sys.executable,
+                      "scripts/shard_model.py",
+                      "--reassemble",
+                      str(reassembled),
+                      "--manifest",
+                      str(sharded / "manifest.json"),
+                  ],
+                  check=True,
+              )
+
+              got_a = (reassembled / "embeddinggemma-2-GGUF" / "embeddinggemma-2-Q8_0.gguf").read_bytes()
+              got_b = (reassembled / "embeddinggemma-2-GGUF" / "mmproj-embeddinggemma-2-Q8_0.gguf").read_bytes()
+              assert got_a == payload_a, "text backbone roundtrip mismatch"
+              assert got_b == payload_b, "mmproj roundtrip mismatch"
+              assert hashlib.sha256(got_a).hexdigest() == hashlib.sha256(payload_a).hexdigest()
+              assert hashlib.sha256(got_b).hexdigest() == hashlib.sha256(payload_b).hexdigest()
+
+          print("model-manifest-check OK")
+          PY

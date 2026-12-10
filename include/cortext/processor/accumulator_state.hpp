@@ -15,14 +15,13 @@ namespace cortext
  */
 struct SignalRecord
 {
-  Eigen::VectorXf embedding;              ///< Signal embedding (256d)
+  Eigen::VectorXf embedding;              ///< Signal embedding
   uint64_t timestamp = 0;                 ///< Signal arrival time (ms since epoch)
   std::string modality;                   ///< "text" | "audio" | "image"
   std::string mime;                       ///< MIME type
   std::vector<unsigned char> blob_id;     ///< objstore hash (may be empty)
   std::vector<unsigned char> payload;     ///< Raw payload held until write acceptance
   std::string text_payload;               ///< Transient text cache for active WM
-  std::vector<unsigned char> li_codes;    ///< Serialized late-interaction codes (may be empty)
   double score = 0.0;                     ///< Composite score
   int serial_position = 0;                ///< Order within memory (0-based)
 };
@@ -36,7 +35,7 @@ struct SignalRecord
 struct AccumulatorState
 {
   int64_t episode_id = 0;       ///< FK to episodes table (v2 schema)
-  Eigen::VectorXf mu_acc;       ///< Running mean embedding (256d)
+  Eigen::VectorXf mu_acc;       ///< Running mean embedding
   Eigen::VectorXf c_t;          ///< Temporal context vector (slow drift)
   double drift_acc = 0.0;       ///< Accumulated drift within group (D_acc)
   double s_sum = 0.0;           ///< Sum of signal scores in group

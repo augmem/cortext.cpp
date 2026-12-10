@@ -2,8 +2,10 @@
 #include "cortext/telemetry/telemetry.hpp"
 #include "schema_internal.hpp"
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <vector>
@@ -83,12 +85,20 @@ ApplySingleMigrationInTransaction (Store &store, const Migration &m)
 /// @brief The schema of migrations 0..kBaselineVersion, created directly.
 ///
 /// Each statement here yields the same sqlite_schema entry the legacy chain
-/// leaves behind (tests/schema_baseline.test.cpp compares them exactly).
-/// Column order follows the chain: columns added by ALTER TABLE come last.
-const std::vector<std::string> &
-BaselineStatements ()
+/// leaves behind (tests/schema_baseline.test.cpp compares them exactly) when
+/// embedding_dim == 256. Column order follows the chain: columns added by
+/// ALTER TABLE come last.
+std::vector<std::string>
+BaselineStatements (int embedding_dim)
 {
-  static const std::vector<std::string> statements = {
+  if (embedding_dim <= 0)
+    {
+      throw std::invalid_argument (
+          "BaselineStatements requires embedding_dim > 0");
+    }
+  const std::string dim_str = std::to_string (embedding_dim);
+  const std::string vec_chunk_opt = ", chunk_size=128";
+  return {
       // ------------------------------------------------------------------
       // Object store payloads (sqlite-objstore) and episodes
       // ------------------------------------------------------------------
@@ -215,15 +225,13 @@ BaselineStatements ()
       // ------------------------------------------------------------------
       "CREATE VIRTUAL TABLE embeddings USING vec0("
       "embedding_id INTEGER PRIMARY KEY,"
-      "embedding float[256],"
-      "+created_at integer"
-      ")",
+      "embedding float[" + dim_str + "],"
+      "+created_at integer" + vec_chunk_opt + ")",
       "CREATE VIRTUAL TABLE current_memory_embeddings USING vec0("
       "memory_id INTEGER PRIMARY KEY,"
-      "embedding float[256],"
+      "embedding float[" + dim_str + "],"
       "+embedding_id INTEGER,"
-      "+created_at INTEGER"
-      ")",
+      "+created_at INTEGER" + vec_chunk_opt + ")",
 
       // ------------------------------------------------------------------
       // Long-term graph memory edges
@@ -467,25 +475,8 @@ BaselineStatements ()
       "LIMIT 128",
 
       // ------------------------------------------------------------------
-      // Keyword index over LONG_TERM memory text (FTS5, contentless).
-      // rowid = memory_id; text stays in the object store.
-      // ------------------------------------------------------------------
-      "CREATE VIRTUAL TABLE memory_text_fts USING fts5("
-      "  text, content='', contentless_delete=1,"
-      "  tokenize='porter unicode61 remove_diacritics 2')",
-      "CREATE TRIGGER memories_text_fts_delete "
-      "AFTER DELETE ON memories WHEN old.kind = 'LONG_TERM' "
-      "BEGIN DELETE FROM memory_text_fts WHERE rowid = old.memory_id; "
-      "END",
-      // Upgraded stores queue one-time C++ backfills here
-      // (memory_text_index_internal::RunPendingBackfill). A fresh store
-      // holds no memories, so it queues none.
-      "CREATE TABLE cortext_pending_backfills ("
-      "  name TEXT PRIMARY KEY)",
-
-      // ------------------------------------------------------------------
-      // Shared-space vectors and late-interaction reranker codes per
-      // stored signal payload, keyed by content id (objstore BLAKE3 id).
+      // Shared-space vectors per stored signal payload, keyed by content id
+      // (objstore BLAKE3 id).
       // ------------------------------------------------------------------
       "CREATE TABLE memory_signal_vectors ("
       "  blob_id BLOB PRIMARY KEY,"
@@ -498,31 +489,19 @@ BaselineStatements ()
       "BEGIN DELETE FROM memory_signal_vectors "
       "WHERE blob_id = old.blob_id AND NOT EXISTS ("
       "  SELECT 1 FROM signals WHERE blob_id = old.blob_id); END",
-      // Codes live in their own rowid table so vector reads do not pull
-      // them (models/aist_late_interaction.hpp Serialize format).
-      "CREATE TABLE memory_signal_li_codes ("
-      "  blob_id BLOB NOT NULL UNIQUE,"
-      "  codes BLOB NOT NULL)",
-      "CREATE TRIGGER signals_li_codes_delete "
-      "AFTER DELETE ON signals WHEN old.blob_id IS NOT NULL "
-      "BEGIN DELETE FROM memory_signal_li_codes "
-      "WHERE blob_id = old.blob_id AND NOT EXISTS ("
-      "  SELECT 1 FROM signals WHERE blob_id = old.blob_id); END",
 
       // ------------------------------------------------------------------
-      // Standing set: stored signals that state a lasting directive
-      // (operations/standing_memory_internal.hpp). terms: word stems.
+      // Standing set: stored signals that state a lasting directive in the
+      // unified embedding space (operations/standing_memory_internal.hpp).
       // ------------------------------------------------------------------
       "CREATE TABLE standing_signals ("
       "  signal_id INTEGER PRIMARY KEY,"
-      "  start_ts INTEGER NOT NULL,"
-      "  terms TEXT NOT NULL DEFAULT '')",
+      "  start_ts INTEGER NOT NULL)",
       "CREATE TRIGGER signals_standing_delete "
       "AFTER DELETE ON signals "
       "BEGIN DELETE FROM standing_signals "
       "WHERE signal_id = old.signal_id; END",
   };
-  return statements;
 }
 
 /// @brief Migrations newer than the baseline.
@@ -554,9 +533,10 @@ IsEmptyStore (Store &store, const std::set<int64_t> &applied_ids)
 /// applied, so the ledger matches a store that ran the chain.
 void
 ApplyBaselineInTransaction (Store &store,
-                            const std::vector<Migration> &legacy)
+                            const std::vector<Migration> &legacy,
+                            int embedding_dim)
 {
-  for (const auto &sql : BaselineStatements ())
+  for (const auto &sql : BaselineStatements (embedding_dim))
     {
       try
         {
@@ -589,9 +569,96 @@ enum class SchemaPath
   kLegacyChain,
 };
 
-void
-ApplyMigrationsThrough (Store &store, int64_t maximum_id, SchemaPath path)
+std::optional<int>
+ExtractVec0FloatDim (const std::string &ddl)
 {
+  std::string lower = ddl;
+  for (char &ch : lower)
+    {
+      ch = static_cast<char> (std::tolower (static_cast<unsigned char> (ch)));
+    }
+  const std::size_t pos = lower.find ("float[");
+  if (pos == std::string::npos)
+    {
+      return std::nullopt;
+    }
+  const std::size_t start = pos + 6;
+  const std::size_t close = lower.find (']', start);
+  if (close == std::string::npos || close == start)
+    {
+      return std::nullopt;
+    }
+  for (std::size_t i = start; i < close; ++i)
+    {
+      if (lower[i] < '0' || lower[i] > '9')
+        {
+          return std::nullopt;
+        }
+    }
+  try
+    {
+      return std::stoi (lower.substr (start, close - start));
+    }
+  catch (const std::exception &)
+    {
+      return std::nullopt;
+    }
+}
+
+void
+VerifyVec0TableDimensionsInTransaction (Store &store, int embedding_dim)
+{
+  const auto rows = store.Execute (
+      "SELECT name, sql FROM sqlite_schema "
+      "WHERE type = 'table' AND name IN ('embeddings', "
+      "'current_memory_embeddings')");
+  for (const auto &row : rows)
+    {
+      const auto name_it = row.find ("name");
+      const auto sql_it = row.find ("sql");
+      if (name_it == row.end () || !name_it->second.has_value ()
+          || name_it->second.type () != typeid (std::string))
+        {
+          throw std::runtime_error (
+              "ApplyMigrations: corrupt sqlite_schema row for vec0 table");
+        }
+      const auto table_name = std::any_cast<std::string> (name_it->second);
+      if (sql_it == row.end () || !sql_it->second.has_value ()
+          || sql_it->second.type () != typeid (std::string))
+        {
+          throw std::runtime_error (
+              "ApplyMigrations: existing vec0 table '" + table_name
+              + "' has no parseable DDL");
+        }
+      const auto ddl = std::any_cast<std::string> (sql_it->second);
+      const auto existing_dim = ExtractVec0FloatDim (ddl);
+      if (!existing_dim)
+        {
+          throw std::runtime_error (
+              "ApplyMigrations: existing vec0 table '" + table_name
+              + "' does not declare a parseable float[N] dimension");
+        }
+      if (*existing_dim != embedding_dim)
+        {
+          throw std::runtime_error (
+              "ApplyMigrations: existing vec0 table '" + table_name
+              + "' has float[" + std::to_string (*existing_dim)
+              + "] but requested embedding_dim is "
+              + std::to_string (embedding_dim));
+        }
+    }
+}
+
+void
+ApplyMigrationsThrough (
+    Store &store, int64_t maximum_id, SchemaPath path, int embedding_dim = 512,
+    const std::function<void (Store &)> &post_migrate_hook = {})
+{
+  if (embedding_dim <= 0)
+    {
+      throw std::invalid_argument (
+          "ApplyMigrations requires embedding_dim > 0");
+    }
   // Migrations must own the write lock before reading the applied set. Use
   // direct SQL so this does not depend on the configurable default transaction
   // mode used by normal processing transactions.
@@ -608,6 +675,7 @@ ApplyMigrationsThrough (Store &store, int64_t maximum_id, SchemaPath path)
           ")");
 
       std::set<int64_t> applied_ids = GetAppliedMigrations (store);
+      VerifyVec0TableDimensionsInTransaction (store, embedding_dim);
       auto migrations = schema_internal::LegacyMigrations ();
       std::sort (migrations.begin (), migrations.end (),
                  [] (const Migration &a, const Migration &b) {
@@ -618,7 +686,7 @@ ApplyMigrationsThrough (Store &store, int64_t maximum_id, SchemaPath path)
           && maximum_id >= kBaselineVersion
           && IsEmptyStore (store, applied_ids))
         {
-          ApplyBaselineInTransaction (store, migrations);
+          ApplyBaselineInTransaction (store, migrations, embedding_dim);
           for (const auto &m : migrations)
             applied_ids.insert (m.id);
         }
@@ -635,25 +703,11 @@ ApplyMigrationsThrough (Store &store, int64_t maximum_id, SchemaPath path)
           ApplySingleMigrationInTransaction (store, m);
         }
 
-      const auto memory_text_fts = store.Execute (
-          "SELECT 1 FROM sqlite_master "
-          "WHERE type = 'table' AND name = 'memory_text_fts' LIMIT 1");
-      if (!memory_text_fts.empty ())
+      VerifyVec0TableDimensionsInTransaction (store, embedding_dim);
+
+      if (post_migrate_hook)
         {
-          // Connection-local helpers for keyword queries: a scratch FTS5
-          // table with the index's tokenizer maps query words to index terms,
-          // and vocabularies give those terms' document frequencies
-          // (memory_text_index_internal::Search).
-          store.Execute (
-              "CREATE VIRTUAL TABLE IF NOT EXISTS temp.memory_query_terms "
-              "USING fts5(text, content='',"
-              "  tokenize='porter unicode61 remove_diacritics 2')");
-          store.Execute (
-              "CREATE VIRTUAL TABLE IF NOT EXISTS temp.memory_query_term_stems "
-              "USING fts5vocab(temp, memory_query_terms, 'instance')");
-          store.Execute (
-              "CREATE VIRTUAL TABLE IF NOT EXISTS temp.memory_text_vocab "
-              "USING fts5vocab(main, memory_text_fts, 'row')");
+          post_migrate_hook (store);
         }
 
       store.Execute ("COMMIT");
@@ -687,20 +741,22 @@ DebugGetAppliedMigrationIdsForTest (Store &store)
 void
 DebugApplyCoreMigrationsThroughForTest (Store &store, int64_t maximum_id)
 {
-  ApplyMigrationsThrough (store, maximum_id, SchemaPath::kBaselineWhenEmpty);
+  const int dim = maximum_id < kBaselineVersion ? 256 : 512;
+  ApplyMigrationsThrough (store, maximum_id, SchemaPath::kBaselineWhenEmpty,
+                          dim);
 }
 
 void
 DebugApplyLegacyMigrationChainThroughForTest (Store &store,
                                               int64_t maximum_id)
 {
-  ApplyMigrationsThrough (store, maximum_id, SchemaPath::kLegacyChain);
+  ApplyMigrationsThrough (store, maximum_id, SchemaPath::kLegacyChain, 256);
 }
 
 std::vector<std::string>
 DebugBaselineStatementsForTest ()
 {
-  return BaselineStatements ();
+  return BaselineStatements (512);
 }
 #endif
 
@@ -749,10 +805,20 @@ ColumnExists (Store &store, const std::string &table_name,
 }
 
 void
-ApplyMigrations (Store &store)
+ApplyMigrations (Store &store, int embedding_dim)
 {
   ApplyMigrationsThrough (store, std::numeric_limits<int64_t>::max (),
-                          SchemaPath::kBaselineWhenEmpty);
+                          SchemaPath::kBaselineWhenEmpty, embedding_dim);
+}
+
+void
+ApplyMigrationsWithPostHook (
+    Store &store, int embedding_dim,
+    const std::function<void (Store &)> &post_migrate_hook)
+{
+  ApplyMigrationsThrough (store, std::numeric_limits<int64_t>::max (),
+                          SchemaPath::kBaselineWhenEmpty, embedding_dim,
+                          post_migrate_hook);
 }
 
 } // namespace cortext::store

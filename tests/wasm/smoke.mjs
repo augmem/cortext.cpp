@@ -1,11 +1,18 @@
-// Node smoke test of the browser WebAssembly bundle through the demo glue
+// Node smoke harness retained for the upcoming EmbeddingGemma-2 browser
+// WebAssembly follow-up (augmem/cortext.wasm v3.0) through the demo glue
 // (examples/web/cortext-wasm.js).
 //
-// Usage: node tests/wasm/smoke.mjs <dist-dir>
+// Status: requires an EmbeddingGemma-2-enabled Emscripten build; not runnable
+// on native-only v3.0.0 (native C++/C/Python/Go/TS/Dart are the v3.0.0
+// shipping targets).
+//
+// Future usage (once cortext.wasm v3.0 Emscripten support lands):
+//   node tests/wasm/smoke.mjs <dist-dir>
 //   <dist-dir> holds cortext.js, cortext.wasm and cortext.data, built with
-//   ./build-wasm.sh -DCORTEXT_WASM_PRELOAD_MODEL_ASSETS_DIR=<models> where
-//   <models> has AIST-87M-GGUF/AIST-87M_q8_0.gguf, AIST-87M-GGUF/AIST-87M-LI.gguf
-//   and mdbr-leaf-ir/vocab.txt (scripts/download_aist_model.py writes them).
+//   -DCORTEXT_WASM_PRELOAD_MODEL_ASSETS_DIR=<models> where <models> contains
+//   embeddinggemma-2-GGUF/embeddinggemma-2-Q8_0.gguf and
+//   embeddinggemma-2-GGUF/mmproj-embeddinggemma-2-Q8_0.gguf
+//   (scripts/download_model.py fetches them).
 //
 // Covers an in-memory and a file database: store open, text, text with
 // caller media, image, embedImage, standing memory, per-content timestamps,

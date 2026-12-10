@@ -37,7 +37,10 @@ ScrubCortextEnvironment ()
       const std::string value (*entry);
       const auto equals = value.find ('=');
       const std::string name = value.substr (0, equals);
-      if (name.rfind ("CORTEXT_", 0) == 0)
+      if (name.rfind ("CORTEXT_", 0) == 0
+          && name != "CORTEXT_GEMMA2_MODEL_PATH"
+          && name != "CORTEXT_GEMMA2_MMPROJ_PATH"
+          && name != "CORTEXT_MODEL_DIR")
         {
           names.push_back (name);
         }

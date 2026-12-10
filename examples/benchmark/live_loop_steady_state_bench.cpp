@@ -37,7 +37,7 @@ std::unique_ptr<IOperation> BuildRootOperationSet (bool probe_mode);
 namespace
 {
 
-constexpr int kEmbeddingDim = 256;
+constexpr int kEmbeddingDim = 512;
 constexpr int kTopicCount = 16;
 constexpr int kTopicRunLength = 25;
 constexpr int kDefaultSignalCount = 4000;
@@ -154,7 +154,7 @@ main (int argc, char **argv)
 
   auto store = std::shared_ptr<cortext::Store> (
       cortext::SQLiteStore::Create (":memory:"));
-  cortext::store::ApplyMigrations (*store);
+  cortext::store::ApplyMigrations (*store, kEmbeddingDim);
 
   BenchEncoder encoder;
   auto clock = std::make_shared<FixedClock> ();

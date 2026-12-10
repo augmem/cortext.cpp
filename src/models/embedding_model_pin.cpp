@@ -2,6 +2,8 @@
 
 #include <objstore/blake3.h>
 
+#include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <stdexcept>
 #include <vector>
@@ -52,17 +54,47 @@ HashFileBlake3Hex16 (const std::filesystem::path &path)
   return hex;
 }
 
+std::string
+NormalizePromptModeForPin (const std::string &prompt_mode)
+{
+  std::string lower = prompt_mode;
+  std::transform (lower.begin (), lower.end (), lower.begin (),
+                  [] (unsigned char ch) {
+                    return static_cast<char> (std::tolower (ch));
+                  });
+  if (lower.empty () || lower == "asymmetric" || lower == "default")
+    {
+      return "asymmetric";
+    }
+  if (lower == "doc" || lower == "document" || lower == "doc_only")
+    {
+      return "doc";
+    }
+  if (lower == "raw" || lower == "none")
+    {
+      return "raw";
+    }
+  return lower;
+}
+
 } // namespace
 
 std::string
 ComputeEmbeddingModelPin (const std::string &backend_name,
-                                  const std::filesystem::path &model_path,
-                                  int dim)
+                          const std::filesystem::path &model_path, int dim,
+                          const std::string &prompt_mode,
+                          const std::filesystem::path &mmproj_path)
 {
   const std::string hash = model_path.empty ()
                                ? "none"
                                : HashFileBlake3Hex16 (model_path);
-  return backend_name + ":b3-" + hash + ":dim" + std::to_string (dim);
+  const std::string normalized_pm = NormalizePromptModeForPin (prompt_mode);
+  const std::string mmproj_part
+      = mmproj_path.empty ()
+            ? "mmproj=none"
+            : ("mmproj=b3-" + HashFileBlake3Hex16 (mmproj_path));
+  return backend_name + ":b3-" + hash + ":dim" + std::to_string (dim)
+         + ":pm=" + normalized_pm + ":" + mmproj_part;
 }
 
 } // namespace cortext::models

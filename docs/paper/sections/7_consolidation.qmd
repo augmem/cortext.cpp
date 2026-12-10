@@ -1,6 +1,12 @@
 # Consolidation as Route Maintenance {#sec-consolidation}
 
-`Consolidate()` is now a maintenance call. It seals and recenters the sparse retrieval route on a maintenance-only transaction path beside the normal signal pipeline. Clustering consolidation is gone: shallow replay into `ASSOCIATION` centroids and the typed-edge graph build were removed in the 2026-10 engine ablation (see "Clustering Consolidation (Removed)" below). Earlier hard cuts had already removed the generative consolidation stack.
+`Consolidate()` is now a maintenance call. It seals and recenters the sparse
+retrieval route and refreshes the closed-form Regularized ZCA Whitening
+operator (@sec-zca) on a maintenance-only transaction path beside the normal
+signal pipeline. Clustering consolidation is gone: shallow replay into
+`ASSOCIATION` centroids and the typed-edge graph build were removed in the
+2026-10 engine ablation (see "Clustering Consolidation (Removed)" below).
+Earlier hard cuts had already removed the generative consolidation stack.
 
 ## Complementary Learning Systems Split
 
@@ -11,7 +17,10 @@ for the product:
   source payloads, embeddings, timestamps, and graph metadata.
 * **Bounded live state:** working memory supports immediate
   continuity without scanning the whole store.
-* **Slow maintenance:** explicit `Consolidate()` calls, made during observed throughput troughs, seal the incremental sparse-route epoch and recenter its activation entry.
+* **Slow maintenance:** explicit `Consolidate()` calls, made during observed
+  throughput troughs, seal the incremental sparse-route epoch, recenter its
+  activation entry, and refresh the ZCA whitening operator over resident
+  vectors.
 
 The engine no longer keeps a slow durable graph tier. Its clustering produced no measurable quality gain (see below).
 
@@ -164,4 +173,7 @@ fields, and replay reports no longer emit the removed debug metrics.
 
 ## Latency Discipline
 
-Maintenance work is the sparse-route seal (bounded by the dirty epoch delta) and one recenter. It does not scale with the number of stored memories, source text length or multimodal payload size.
+Maintenance work is the sparse-route seal (bounded by the dirty epoch delta),
+one recenter, and an $O(1)$ ZCA whitening refresh over at most 8,192
+stride-sampled resident vectors. It does not scale with the number of stored
+memories, source text length or multimodal payload size.

@@ -183,7 +183,8 @@ ComputeMetrics::Execute (OperationContext &context, Transaction &tx) const
   double a01 = -1.0;
   double viol01 = -1.0;
   const bool has_centroids = p_ctx.centroids.has_value ();
-  if (p_ctx.centroids.has_value () && x.size () == 256)
+  if (p_ctx.centroids.has_value () && x.size () > 0
+      && x.size () == p_ctx.centroids->affect.valence_positive.size ())
     {
       v_signed = static_cast<double> (p_ctx.centroids->affect.ComputeValence (x)); // [-1,1]
       valence = core::Clamp (constants::kOneHalf

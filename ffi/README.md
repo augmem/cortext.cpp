@@ -60,7 +60,11 @@ packet described in the top-level README (`retrieved_memory`,
 `standing_memory`, per-memory `modality` including `"mixed"`, and
 `content[]` entries with their own `mimetype` and `timestamp`).
 
-The AIST model and its late-interaction reranker (`AIST-87M-LI.gguf`) resolve
-as for any engine build: linked into an embed-on library, or from
-`CORTEXT_AIST_MODEL_PATH` with the reranker beside it or at
-`CORTEXT_LI_MODEL_PATH`.
+The `v3.0.0` EmbeddingGemma-2 Q8_0 weights (`embeddinggemma-2-Q8_0.gguf` and
+optional multimodal projector `mmproj-embeddinggemma-2-Q8_0.gguf`) are external
+GGUF files resolved as for any native engine build: from
+`CORTEXT_GEMMA2_MODEL_PATH` (and optional `CORTEXT_GEMMA2_MMPROJ_PATH`, or
+auto-detected beside the text backbone), or under `CORTEXT_MODEL_DIR` /
+`models/embeddinggemma-2-GGUF/`. Fetch verified weights locally with
+`python3 scripts/download_model.py` or reassemble the 48 MiB shards from
+`cortext-assets-3.0.0.tar.gz` via `python3 scripts/shard_model.py --reassemble`.

@@ -2,27 +2,31 @@
 
 Cortext turns a stream of signals (text turns, audio chunks, images) into a
 SQLite store, and turns a later query into a small, budgeted packet of
-evidence. No language model runs on either path. The only learned components
-are the frozen AIST-87M multimodal encoder and a 0.1M-parameter
-late-interaction reranker over the encoder's per-position features. This
-section gives the whole pipeline in one place. The sections after it specify
-each stage.
+evidence. No language model runs on either path, and `v3.0.0` removes the
+trained late-interaction reranker, FTS5 lexical sidecar, per-modality
+cross-modal index, and English-regex standing detector. The **only** learned
+component in the runtime is the frozen **EmbeddingGemma-2 Q8_0** multimodal
+encoder (`llama.cpp v1.1.0`, `libllama` + `libmtmd` + `libggml`, 512-dim MRL
+default). This section gives the whole `v3.0.0` pipeline in one place. The
+sections after it specify each stage.
 
 ## Write Path
 
 ```text
-signal (any modality)
-  -> AIST embedding (256-d shared space) + per-position features
+signal (any modality: text, audio, image)
+  -> EmbeddingGemma-2 Q8_0 (512-d MRL default; 128/256/512/768 configurable;
+     asymmetric task prefix on text ONLY, zero prefix on standalone image/audio;
+     dynamic n_ctx 512 -> 8192; lazy mmproj load on first image/audio)
   -> per-source accumulator: running centroid, drift, coherence, surprisal
+  -> unified 768d->MRL affect/emotion projection
   -> online boundary segmentation (Bayesian change-point posterior)
   -> on a boundary: store the closed unit
        memories row (representative embedding e_rep)
        signals rows + object-store payloads (BLAKE3 content ids)
-       memory_signal_vectors: one shared-space vector per stored payload
-       memory_signal_li_codes: up to 16 int8 late-interaction codes per text or image payload
-       memory_text_fts: FTS5 keyword index over long-term text
-       standing_signals: lasting directives
+       memory_signal_vectors: one shared-space vector per stored member signal
+       standing_signals: embedding-space standing directives (modality-agnostic)
        supersedes edges to similar older memories
+       incremental store-wide mean mu_hat update (0.42 us)
   -> working-memory admission (bounded slot set)
 ```
 
@@ -38,46 +42,50 @@ signal (any modality)
    (@sec-write-pacing). Retention policies choose who closes units: `Natural`
    leaves it to the segmenter, `Durable` closes one per call, `Boundary`
    forces the edge only, and `Ephemeral` stores nothing.
-3. **A stored unit is indexed at three granularities.** The unit has one
-   pooled vector. Each of its member signals keeps its own shared-space
-   vector. Each member payload also keeps late-interaction codes. Its text
-   enters the keyword index.
+3. **A stored unit is indexed at two granularities in one unified space.** The
+   unit has one pooled vector (`e_rep`), and each member signal keeps its own
+   shared-space vector (`memory_signal_vectors`). Both reside in the same
+   EmbeddingGemma-2 MRL space (`vec0` `chunk_size=128`), with no lexical FTS5
+   sidecar or per-position reranker codes.
 
 ## Read Path
 
 ```text
 Ephemeral query (any modality; optional reference time T, as_of)
-  -> dense unit seeds        (sparse route or exact; family collapse)
-  -> member seeds            (best member cosine, max with unit cosine)
-  -> keyword seeds           (FTS5 BM25, text queries)
-  -> cross-modal seeds       (per-modality z-gated lists)
-  -> temporal seeds          (nearest to T, when T is set)
-  -> reciprocal-rank fusion  (k = 60)
+  -> EmbeddingGemma-2 Q8_0 query vector (query prefix on text ONLY)
+  -> ensure lazy ZCA operator W = (C + eps_eff * I)^(-1/2) over resident LTM + members
+  -> exact adjoint Stage-1 ANN query: q_ann = norm(P W^2 (r_1(q) - mu_r1))
+  -> dense unit seeds        (sparse HNSW route or exact over raw vectors; family collapse)
+  -> member seeds            (best member score over resident int8 member vectors)
+  -> Stage-2 exact ZCA batched GEMM rescore (top-64 unit + top-64 member candidates, ~1.1 ms)
+  -> temporal seeds          (nearest to T, when T is set; fused via RRF k = 60)
   -> neighbour deferral
-  -> late-interaction MaxSim rerank of the top 64
   -> cut to the output size (11 at neutral knobs)
-  -> hydration: contiguity, superseded predecessors, superseding successors,
-                standing block, per-blob timestamps
+  -> standing block          (top-5 embedding-space directives in unified space)
+  -> batched HydrateContext: contiguity, multimodal superseded predecessors and
+                             superseding successors (AttachedContent), BLAKE3
+                             BlobLruCache (64 MiB), per-blob timestamps
   -> evidence fitting to the caller's byte budget
 ```
 
-Retrieval (@sec-retrieval) is multi-granularity and hybrid. Dense seeds score
-whole units. Member seeds rescue a unit whose pooled vector sits between its
-members. BM25 catches rare names and numbers. Cross-modal lists correct for
-the modality gap, and the temporal channel answers "around then" queries.
-Hydration (@sec-hydration) then rebuilds what a person would recall around
-each hit: the adjacent turns, the earlier version of an updated fact, the
-newer restatement, and the standing directives. Finally it fits the packet to
-the reader's budget.
+Retrieval (@sec-retrieval) is purely geometric and modality-agnostic. Store-wide
+Rank-1 anisotropy projection ($P = I - \beta \hat{\mu}\hat{\mu}^\top$,
+$\beta = 0.70$) and closed-form Regularized ZCA Whitening remove the narrow-cone
+anisotropy and cross-modal hubness of dense embeddings without retraining or
+rebuilding HNSW indexes. Member seeds rescue units whose pooled vector sits
+between their members. The optional temporal channel answers "around then"
+queries. Hydration (@sec-hydration) then rebuilds what a person would recall
+around each hit across text, image, and audio payloads, and fits the packet to
+the reader's byte budget.
 
 ## Where the Three Knobs Still Act
 
 Focus, Sensitivity and Stability (F, S, T) began as the core of the
 architecture. Every rate, threshold and decay was derived from them, and a
-homeostatic threshold controller gated persistence. In v5 they are a
-macro-control surface over a calibrated default profile. The defaults
-(F = S = T = 0.5) are the evaluated operating point. The knobs still change
-behavior through closed-form maps:
+homeostatic threshold controller gated persistence. In `v3.0.0` (continuing
+from `v2.0.0`/v5) they are a macro-control surface over a calibrated default
+profile. The defaults (F = S = T = 0.5) are the evaluated operating point. The
+knobs still change behavior through closed-form maps:
 
 | Stage | Knob-derived quantities |
 |---|---|
@@ -90,11 +98,13 @@ behavior through closed-form maps:
 | sparse route | capacities $C$, $B$, $A$ (@sec-optimization) |
 | maintenance hints | throughput trough fraction and escalation (@sec-consolidation) |
 
-The v5 recall machinery is not knob-derived. Its constants were set by
-ablation and hill-climbing on long-horizon evaluations:
+The `v3.0.0` recall geometry and hydration parameters are not knob-derived.
+Their defaults were calibrated by zero-shot ablation on multi-modal evaluations:
 
-* RRF k = 60 and the channel limits;
-* the late-interaction depth of 64;
+* Rank-1 anisotropy projection $\beta = 0.70$;
+* ZCA adaptive regularization $\varepsilon_0 = 0.05$, $c = 15.0$, power $p = 0.50$,
+  Stage-1 candidate floor 64, covariance stride-sample cap 8,192;
+* temporal-channel RRF $k = 60$ and weight 0.5;
 * the contiguity, supersession and standing budgets;
 * the 480-byte media charge.
 
@@ -152,7 +162,19 @@ stored. Every removal left packets byte-identical:
   `sequential_edges_enabled` configuration flags;
 * ten always-default `Context::Memory` metric fields.
 
-Each was either inert at the default knobs, leaving packets byte-identical, or
-measurably harmful once made to fire. Later sections keep a short record of
-each removed mechanism where it used to live, so a reader can see what was
-tried. None of them describes current behavior.
+The `v3.0.0` modality-agnostic cutover
+then removed every modality-specific, lexical, or trained-reranker subsystem
+from the `v2.0.0` engine:
+
+* the AIST-87M GGUF encoder and split 256-dim text/audio affect centroids;
+* the trained 0.1M-parameter late-interaction reranker (`AIST-87M-LI.gguf`)
+  and `memory_signal_li_codes`;
+* the FTS5 lexical sidecar (`memory_text_fts` / `memory_text_index_internal`)
+  and `cortext_bm25_topk`;
+* the per-modality cross-modal z-score index (`cross_modal_index_internal`);
+* the English-regex standing-directive detector (`standing_memory_internal.cpp`).
+
+Each was replaced by pure embedding-space operations over EmbeddingGemma-2
+(@sec-retrieval). Later sections keep a short record of each removed mechanism
+where it used to live, so a reader can see what was tried. None of them
+describes current behavior.

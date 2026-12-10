@@ -25,10 +25,11 @@ ranking. Affect still modulates interrupt gating.
 Note: Retrieval seeds from LONG_TERM memories only and traverses no edges.
 The only edge type the runtime writes is `supersedes`, which hydration reads
 in both directions. Other edge types in this diagram are legacy rows from
-removed consolidation and graph-expansion paths. The diagram predates the v5
-tables `memory_text_fts`, `memory_signal_vectors`, `standing_signals` and
-`memory_signal_li_codes` (migrations 49-54); see the paper's retrieval
-section.
+removed consolidation and graph-expansion paths. The diagram emphasizes core
+relational tables; `v3.0.0` stores dynamic-dimension (default 512d MRL)
+EmbeddingGemma-2 vectors (`vec0` `chunk_size=128`) plus `memory_signal_vectors`
+and `standing_signals` (and removed the `v2.0.0` `memory_text_fts` and
+`memory_signal_li_codes` tables); see the paper's retrieval section.
 
 ```{mermaid}
 erDiagram
@@ -59,7 +60,7 @@ erDiagram
         int start_ts "timestamp (ms)"
         int end_ts "timestamp (ms), IDX partial NULL"
         text boundary_type "drift|explicit|inactivity|capacity"
-        blob centroid "256d aggregate vector"
+        blob centroid "d-dim aggregate vector (512d default)"
         int created_at "timestamp (ms)"
     }
 
@@ -139,7 +140,7 @@ erDiagram
     %% Embeddings: Vector representations (sqlite-vec virtual table)
     EMBEDDINGS {
         int embedding_id PK "rowid"
-        blob embedding "float[256] - sqlite-vec"
+        blob embedding "float[d] (512d default) - sqlite-vec chunk_size=128"
         int created_at "timestamp (ms)"
     }
 
@@ -208,20 +209,20 @@ erDiagram
     ACCUMULATORS {
         text source_id PK "per-signal accumulator"
         int episode_id FK "current episode, IDX"
-        blob mu_acc "256d running mean"
+        blob mu_acc "d-dim running mean (512d default)"
         real drift_acc "WITHIN-UNIT drift accumulator (resets on reset_accumulator). Adds drift_mag_t times the bounded F/S/T drift gain"
         real s_sum "score sum"
         real s_max "max score"
         int n "count of signals in current unit"
-        blob e_peak "256d peak embedding"
+        blob e_peak "d-dim peak embedding (512d default)"
         real emo_max "max emotion_intensity_t within current unit"
         real arousal_sum "sum of arousal_t within current unit"
         blob acc_signals_window "ring buffer of recent embeddings for coherence (<= win_coh(T))"
         real drift_accum "PER-STREAM cumulative drift used only for interrupt refractory; does NOT reset on unit boundaries. Updated each step: drift_accum += cosine_dist(x_t, x_{t-1})"
         real drift_at_last_interrupt "PER-STREAM snapshot of drift_accum taken on interrupt; refractory drift since last interrupt is Δ = drift_accum - drift_at_last_interrupt"
         real drift_acc_pacing "streaming pacing accumulator (per stream)"
-        blob x_last_check "embedding at last trigger_check (per stream; 256d)"
-        blob prev_x "previous accumulator centroid for this stream (per stream; 256d)"
+        blob x_last_check "embedding at last trigger_check (per stream; d-dim)"
+        blob prev_x "previous accumulator centroid for this stream (per stream; d-dim)"
         blob c_t "temporal context state (Section 3.1.4)"
         int t_start "memory start timestamp (ms)"
         int last_write_ts "for write refractory (ms)"

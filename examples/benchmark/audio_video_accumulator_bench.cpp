@@ -40,7 +40,7 @@ namespace
 {
 
 constexpr int kSampleRate = 16000;
-constexpr int kEmbeddingDim = 256;
+constexpr int kEmbeddingDim = 512;
 
 class BenchEncoder final : public cortext::Encoder
 {

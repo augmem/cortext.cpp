@@ -14,22 +14,6 @@
 using namespace cortext;
 using namespace cortext::operations;
 
-namespace
-{
-static void
-SeedMemory (Store &store, long long id)
-{
-  const auto now_ts = cortext::testing::NowMs ();
-  store.Execute (
-      "INSERT OR REPLACE INTO memories("
-      "memory_id, embedding_id, source_id, kind, start_ts, n_signals, modality, "
-      "s_max, s_avg, strength, drift_mag, created_at) "
-      "VALUES(?, ?, 'test', 'LONG_TERM', ?, 1, 'text', 0.5, 0.5, "
-      "1.0, 0.0, ?)",
-      { id, id, now_ts, now_ts });
-}
-} // namespace
-
 // Removed DummyStore because SignalProcessor now runs migrations which require a functional store
 // (or at least one that returns a valid Transaction object).
 

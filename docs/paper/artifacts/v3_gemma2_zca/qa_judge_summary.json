@@ -1,0 +1,277 @@
+{
+  "model": "gpt-6.1-sol",
+  "reasoning_effort": "low",
+  "backend": "codex_cli_oauth_only",
+  "api_keys_used": false,
+  "benchmarks": {
+    "locomo": {
+      "expected_n": 1540,
+      "answered_n": 1540,
+      "judged_n": 1540,
+      "missing_n": 0,
+      "correct": 1389,
+      "accuracy_pct": 90.19,
+      "categories": {
+        "multi_hop": {
+          "cat": "1",
+          "n": 282,
+          "correct": 261,
+          "accuracy_pct": 92.55
+        },
+        "temporal": {
+          "cat": "2",
+          "n": 321,
+          "correct": 281,
+          "accuracy_pct": 87.54
+        },
+        "open_domain": {
+          "cat": "3",
+          "n": 96,
+          "correct": 62,
+          "accuracy_pct": 64.58
+        },
+        "single_hop": {
+          "cat": "4",
+          "n": 841,
+          "correct": 785,
+          "accuracy_pct": 93.34
+        }
+      },
+      "recall_latency_ms": {
+        "n": 1540,
+        "p50": 19.45,
+        "p95": 25.0,
+        "mean": 19.8
+      },
+      "val20_batch_validation": {
+        "n": 20,
+        "agree": 20,
+        "agreement_rate": 1.0,
+        "passed_95pct": true,
+        "diffs": []
+      }
+    },
+    "memlens_mm": {
+      "expected_n": 108,
+      "answered_n": 108,
+      "judged_n": 108,
+      "missing_n": 0,
+      "all_108": {
+        "n": 108,
+        "correct": 61,
+        "accuracy_pct": 56.48
+      },
+      "answerable_98": {
+        "n": 98,
+        "correct": 51,
+        "accuracy_pct": 52.04
+      },
+      "image_evidence_90": {
+        "n": 90,
+        "correct": 48,
+        "accuracy_pct": 53.33
+      },
+      "text_control_8": {
+        "n": 8,
+        "correct": 3,
+        "accuracy_pct": 37.5
+      },
+      "refusal_10": {
+        "n": 10,
+        "correct": 10,
+        "accuracy_pct": 100.0
+      },
+      "by_question_type": {
+        "memlens/answer_refusal": {
+          "n": 10,
+          "correct": 10,
+          "accuracy_pct": 100.0
+        },
+        "memlens/information_extraction": {
+          "n": 28,
+          "correct": 12,
+          "accuracy_pct": 42.86
+        },
+        "memlens/knowledge_update": {
+          "n": 18,
+          "correct": 9,
+          "accuracy_pct": 50.0
+        },
+        "memlens/multi_session_reasoning": {
+          "n": 28,
+          "correct": 16,
+          "accuracy_pct": 57.14
+        },
+        "memlens/temporal_reasoning": {
+          "n": 24,
+          "correct": 14,
+          "accuracy_pct": 58.33
+        }
+      },
+      "images_attached": {
+        "total": 648,
+        "min": 1,
+        "max": 9,
+        "mean": 6.0
+      },
+      "recall_latency_ms": {
+        "n": 108,
+        "p50": 83.35,
+        "p95": 90.31,
+        "mean": 83.27
+      },
+      "image_evidence_gold_image_attached": {
+        "attached": 71,
+        "total": 90,
+        "pct": 78.89,
+        "acc_when_attached_pct": 56.34,
+        "acc_when_missed_pct": 42.11
+      }
+    },
+    "beam100k_amb": {
+      "expected_n": 400,
+      "answered_n": 400,
+      "judged_questions_n": 400,
+      "missing_n": 0,
+      "judged_nuggets_n": 1051,
+      "score_pct": 75.4,
+      "macro_pct": 75.41,
+      "categories": {
+        "abstention": {
+          "n": 40,
+          "score_pct": 60.0
+        },
+        "contradiction_resolution": {
+          "n": 40,
+          "score_pct": 64.38
+        },
+        "event_ordering": {
+          "n": 40,
+          "score_pct": 69.4
+        },
+        "information_extraction": {
+          "n": 40,
+          "score_pct": 90.42
+        },
+        "instruction_following": {
+          "n": 40,
+          "score_pct": 90.0
+        },
+        "knowledge_update": {
+          "n": 40,
+          "score_pct": 74.38
+        },
+        "multi_session_reasoning": {
+          "n": 40,
+          "score_pct": 70.93
+        },
+        "preference_following": {
+          "n": 40,
+          "score_pct": 95.0
+        },
+        "summarization": {
+          "n": 40,
+          "score_pct": 64.54
+        },
+        "temporal_reasoning": {
+          "n": 40,
+          "score_pct": 75.0
+        }
+      },
+      "recall_latency_ms": {
+        "n": 400,
+        "p50": 23.75,
+        "p95": 77.94,
+        "mean": 27.08
+      },
+      "val20_batch_validation": {
+        "n": 20,
+        "exact_agree": 20,
+        "agree_rate": 1.0,
+        "mean_single": 0.8,
+        "mean_batch": 0.8,
+        "diffs": []
+      }
+    }
+  },
+  "telemetry": {
+    "stages": [
+      {
+        "stage": "locomo_answer",
+        "ts": "2026-12-09T19:08:05Z",
+        "calls_attempted": 1542,
+        "calls_succeeded": 1540,
+        "retries": 2,
+        "rate_limit_hits": 0,
+        "failures": 0,
+        "tokens_total": 24392014,
+        "fallback_single_judge": 0
+      },
+      {
+        "stage": "locomo_val20",
+        "ts": "2026-12-09T19:08:50Z",
+        "calls_attempted": 22,
+        "calls_succeeded": 22,
+        "retries": 0,
+        "rate_limit_hits": 0,
+        "failures": 0,
+        "tokens_total": 41043,
+        "fallback_single_judge": 0
+      },
+      {
+        "stage": "locomo_judge",
+        "ts": "2026-12-09T19:12:16Z",
+        "calls_attempted": 152,
+        "calls_succeeded": 152,
+        "retries": 0,
+        "rate_limit_hits": 0,
+        "failures": 0,
+        "tokens_total": 625309,
+        "fallback_single_judge": 0
+      },
+      {
+        "stage": "memlens_mm",
+        "ts": "2026-12-09T19:15:19Z",
+        "calls_attempted": 216,
+        "calls_succeeded": 216,
+        "retries": 0,
+        "rate_limit_hits": 0,
+        "failures": 0,
+        "tokens_total": 3100281,
+        "fallback_single_judge": 0
+      },
+      {
+        "stage": "beam100k_answer",
+        "ts": "2026-12-09T19:24:35Z",
+        "calls_attempted": 400,
+        "calls_succeeded": 400,
+        "retries": 0,
+        "rate_limit_hits": 0,
+        "failures": 0,
+        "tokens_total": 31385327,
+        "fallback_single_judge": 0
+      },
+      {
+        "stage": "beam100k_judge",
+        "ts": "2026-12-09T19:29:02Z",
+        "calls_attempted": 106,
+        "calls_succeeded": 106,
+        "retries": 0,
+        "rate_limit_hits": 0,
+        "failures": 0,
+        "tokens_total": 991249,
+        "fallback_single_judge": 0
+      }
+    ],
+    "total_calls_attempted": 2438,
+    "total_calls_succeeded": 2436,
+    "total_retries": 2,
+    "total_rate_limit_hits": 0,
+    "total_failures": 0,
+    "total_fallback_single_judge": 0,
+    "total_tokens": 60535223,
+    "beam100k_val20_extra_calls": 22,
+    "grand_total_calls_attempted": 2460,
+    "grand_total_calls_succeeded": 2458
+  }
+}

@@ -8,16 +8,15 @@
 #include "cortext/models/embedding_model_pin.hpp"
 #include "cortext/internal/replay_ingress.hpp"
 #include "encoder/text_encoder_factory.hpp"
-#include "models/aist_late_interaction.hpp"
-#include "models/aist_semantic_cache_internal.hpp"
 #include "operations/constructive_recall_internal.hpp"
+#include "operations/modality_agnostic_config_internal.hpp"
 #include "operations/retrieval_trace_state.hpp"
+#include "operations/zca_whitening_internal.hpp"
 #include "operations/signal_record_rollback_internal.hpp"
 #include "operations/sparse_retrieval_knobs_internal.hpp"
 #include "contiguity_internal.hpp"
 #include "data_time_clock_internal.hpp"
 #include "experimental_env.hpp"
-#include "store/memory_text_index_internal.hpp"
 #include "signal_filter.hpp"
 #include "streaming_text_probe.hpp"
 
@@ -25,6 +24,7 @@
 #include "cortext/processor/operation_set.hpp"
 #include "cortext/signal.hpp"
 #include "cortext/store/object_store.hpp"
+#include "cortext/store/schema.hpp"
 #include "cortext/store/sqlite_store.hpp"
 #include "cortext/store/utils.hpp"
 #include "cortext/telemetry/telemetry.hpp"
@@ -44,13 +44,16 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <iterator>
 #include <limits>
+#include <list>
 #include <filesystem>
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <stdexcept>
@@ -104,6 +107,9 @@ SourceBlobsDisabled ()
 }
 
 #if !defined(CORTEXT_DISABLE_IMAGE)
+constexpr int kMaxImageDim = 16384;
+constexpr std::size_t kMaxImagePixels = 64u * 1024u * 1024u;
+
 std::string
 RawImageMime (int width, int height, int channels)
 {
@@ -115,18 +121,36 @@ RawImageMime (int width, int height, int channels)
 std::size_t
 RawImageBytes (int width, int height, int channels)
 {
-  return static_cast<std::size_t> (width) * static_cast<std::size_t> (height)
-         * static_cast<std::size_t> (channels);
+  if (width <= 0 || height <= 0 || width > kMaxImageDim || height > kMaxImageDim
+      || (channels != 1 && channels != 3 && channels != 4))
+    {
+      throw std::invalid_argument (
+          "Invalid image dimensions or channels (channels must be 1, 3, or 4)");
+    }
+  const std::size_t pixels
+      = static_cast<std::size_t> (width) * static_cast<std::size_t> (height);
+  const std::size_t ch = static_cast<std::size_t> (channels);
+  if (pixels > kMaxImagePixels
+      || pixels > std::numeric_limits<std::size_t>::max () / ch)
+    {
+      throw std::invalid_argument ("Image pixel count exceeds maximum bounds");
+    }
+  return pixels * ch;
 }
 #endif
 
 #if !defined(CORTEXT_DISABLE_AUDIO)
 void
-ValidateAudioInput (const float *pcm)
+ValidateAudioInput (const float *pcm, std::size_t num_samples)
 {
   if (pcm == nullptr)
     {
       throw std::invalid_argument ("pcm must not be NULL");
+    }
+  if (num_samples > std::numeric_limits<std::size_t>::max () / sizeof (float))
+    {
+      throw std::invalid_argument (
+          "num_samples exceeds maximum addressable PCM byte size");
     }
 }
 #endif
@@ -140,11 +164,7 @@ ValidateImageInput (const std::uint8_t *data, int width, int height,
     {
       throw std::invalid_argument ("data must not be NULL");
     }
-  if (width <= 0 || height <= 0 || channels <= 0)
-    {
-      throw std::invalid_argument (
-          "width, height, and channels must be positive");
-    }
+  (void)RawImageBytes (width, height, channels);
 }
 #endif
 
@@ -254,15 +274,22 @@ NormalizeVector (std::vector<float> &v)
 }
 
 std::vector<float>
-RetrievalEmbeddingView (const std::vector<float> &encoded)
+RetrievalEmbeddingView (const std::vector<float> &encoded, int target_dim)
 {
   std::vector<float> out = encoded;
-  if (out.size () > 256)
+  if (target_dim > 0 && out.size () > static_cast<std::size_t> (target_dim))
     {
-      out.resize (256);
+      out.resize (static_cast<std::size_t> (target_dim));
       NormalizeVector (out);
     }
   return out;
+}
+
+EncodeRole
+RoleForRetention (Retention retention)
+{
+  return retention == Retention::Ephemeral ? EncodeRole::Query
+                                           : EncodeRole::Document;
 }
 
 std::vector<float>
@@ -342,14 +369,241 @@ ApplyRetrievalScore (Cortext::Context::Memory &memory,
   memory.relevance = it->second.relevance;
 }
 
-// An object-store read transaction shared by a run of hydrations, so each
-// payload read does not open and commit a transaction of its own. Reads only:
-// the run must not write. object_tx is set when the cortext has an object
-// store, else db_tx is the metadata transaction objects are read through.
+constexpr std::size_t kDefaultBlobCacheBytes = 64u * 1024u * 1024u;
+constexpr std::uint64_t kMaxBlobCacheBytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;
+
+std::size_t
+ResolveBlobCacheBytes ()
+{
+  const char *env = std::getenv ("CORTEXT_BLOB_CACHE_BYTES");
+  if (env == nullptr || *env == '\0')
+    {
+      return kDefaultBlobCacheBytes;
+    }
+  const std::string_view raw (env);
+  for (const char ch : raw)
+    {
+      if (ch < '0' || ch > '9')
+        {
+          throw std::invalid_argument (
+              "Invalid CORTEXT_BLOB_CACHE_BYTES: expected non-negative decimal "
+              "integer in [0, 4294967296]");
+        }
+    }
+  std::size_t consumed = 0;
+  unsigned long long parsed = 0;
+  try
+    {
+      parsed = std::stoull (std::string (raw), &consumed, 10);
+    }
+  catch (const std::exception &)
+    {
+      throw std::invalid_argument (
+          "Invalid CORTEXT_BLOB_CACHE_BYTES: value out of range");
+    }
+  constexpr std::uint64_t effective_max = std::min<std::uint64_t> (
+      kMaxBlobCacheBytes,
+      static_cast<std::uint64_t> (std::numeric_limits<std::size_t>::max ()));
+  if (consumed != raw.size ()
+      || static_cast<std::uint64_t> (parsed) > effective_max)
+    {
+      throw std::invalid_argument (
+          "Invalid CORTEXT_BLOB_CACHE_BYTES: exceeds maximum 4 GiB");
+    }
+  return static_cast<std::size_t> (parsed);
+}
+
+// Byte-bounded LRU cache for immutable content-addressed object-store blobs
+// (keyed by BLAKE3 blob_id). Avoids re-reading large audio/image/text blobs
+// from SQLite objstore_data on every ingest and query hydration.
+//
+// Synchronization contract: `max_bytes_` is immutable after construction;
+// `mutex_` guards `current_bytes_`, `lru_`, and `map_`.
+class BlobLruCache
+{
+public:
+  explicit BlobLruCache (std::size_t max_bytes = kDefaultBlobCacheBytes)
+      : max_bytes_ (max_bytes)
+  {
+  }
+
+  [[nodiscard]] bool
+  Get (const std::vector<unsigned char> &blob_id,
+       std::vector<unsigned char> &out)
+  {
+    if (max_bytes_ == 0 || blob_id.empty ())
+      {
+        return false;
+      }
+    const std::string key (reinterpret_cast<const char *> (blob_id.data ()),
+                           blob_id.size ());
+    std::lock_guard<std::mutex> lock (mutex_);
+    const auto it = map_.find (key);
+    if (it == map_.end ())
+      {
+        return false;
+      }
+    lru_.splice (lru_.begin (), lru_, it->second);
+    out = it->second->payload;
+    return true;
+  }
+
+  void
+  Put (const std::vector<unsigned char> &blob_id,
+       const std::vector<unsigned char> &payload)
+  {
+    if (max_bytes_ == 0 || blob_id.empty () || payload.empty ()
+        || payload.size () > max_bytes_)
+      {
+        return;
+      }
+    const std::string key (reinterpret_cast<const char *> (blob_id.data ()),
+                           blob_id.size ());
+    std::lock_guard<std::mutex> lock (mutex_);
+    const auto it = map_.find (key);
+    if (it != map_.end ())
+      {
+        lru_.splice (lru_.begin (), lru_, it->second);
+        return;
+      }
+    while (payload.size () > max_bytes_ - current_bytes_ && !lru_.empty ())
+      {
+        const std::size_t victim_size = lru_.back ().payload.size ();
+        current_bytes_
+            = (current_bytes_ >= victim_size) ? (current_bytes_ - victim_size)
+                                              : 0;
+        map_.erase (lru_.back ().key);
+        lru_.pop_back ();
+      }
+    lru_.push_front (Entry{ key, payload });
+    try
+      {
+        map_.emplace (lru_.front ().key, lru_.begin ());
+      }
+    catch (...)
+      {
+        lru_.pop_front ();
+        throw;
+      }
+    current_bytes_ += payload.size ();
+  }
+
+  void
+  Clear ()
+  {
+    std::lock_guard<std::mutex> lock (mutex_);
+    map_.clear ();
+    lru_.clear ();
+    current_bytes_ = 0;
+  }
+
+private:
+  struct Entry
+  {
+    std::string key;
+    std::vector<unsigned char> payload;
+  };
+
+  const std::size_t max_bytes_ = kDefaultBlobCacheBytes;
+  std::size_t current_bytes_ = 0;
+  std::list<Entry> lru_;
+  std::unordered_map<std::string, std::list<Entry>::iterator> map_;
+  mutable std::mutex mutex_;
+};
+
+// An object-store read context shared by a run of hydrations, so each payload
+// read serves from the content-addressed LRU cache when warm and lazily opens
+// at most one shared object transaction on cache misses. Reads only: the run
+// must not write.
 struct SharedObjectReads
 {
+  ObjectStore *object_store = nullptr;
+  std::unique_ptr<ObjectTransaction> owned_object_tx;
   ObjectTransaction *object_tx = nullptr;
   Transaction *db_tx = nullptr;
+  BlobLruCache *blob_cache = nullptr;
+  bool tx_failed = false;
+  std::size_t cache_hits = 0;
+  std::size_t cache_misses = 0;
+
+  ~SharedObjectReads ()
+  {
+    Finish ();
+  }
+
+  ObjectTransaction *
+  EnsureObjectTx ()
+  {
+    if (object_tx)
+      {
+        return object_tx;
+      }
+    if (!object_store || tx_failed)
+      {
+        return nullptr;
+      }
+    try
+      {
+        owned_object_tx = object_store->Begin ();
+        object_tx = owned_object_tx.get ();
+        return object_tx;
+      }
+    catch (const std::exception &)
+      {
+        tx_failed = true;
+        owned_object_tx.reset ();
+        object_tx = nullptr;
+        telemetry::LogWarn (
+            "Failed to begin shared object reads",
+            { telemetry::Attribute::String ("component", "cortext"),
+              telemetry::Attribute::String ("error_code",
+                                              "object_tx_begin_failed") });
+        return nullptr;
+      }
+  }
+
+  void
+  Finish () noexcept
+  {
+    if (!owned_object_tx)
+      {
+        return;
+      }
+    try
+      {
+        owned_object_tx->Commit ();
+      }
+    catch (const std::exception &)
+      {
+        try
+          {
+            telemetry::LogWarn (
+                "Failed to end shared object reads",
+                { telemetry::Attribute::String ("component", "cortext"),
+                  telemetry::Attribute::String ("error_code",
+                                                  "object_tx_commit_failed") });
+          }
+        catch (...)
+          {
+          }
+      }
+    catch (...)
+      {
+        try
+          {
+            telemetry::LogWarn (
+                "Failed to end shared object reads",
+                { telemetry::Attribute::String ("component", "cortext"),
+                  telemetry::Attribute::String ("error_code",
+                                                  "unknown_error") });
+          }
+        catch (...)
+          {
+          }
+      }
+    owned_object_tx.reset ();
+    object_tx = nullptr;
+  }
 };
 
 bool
@@ -362,54 +616,69 @@ LoadObjectPayload (Store *store, ObjectStore *object_store,
     {
       return false;
     }
+  if (shared && shared->blob_cache && shared->blob_cache->Get (blob_id, out))
+    {
+      ++shared->cache_hits;
+      return true;
+    }
   try
     {
-      if (shared && (shared->object_tx || shared->db_tx))
+      std::optional<std::vector<unsigned char>> payload;
+      if (shared && (shared->object_tx || shared->db_tx || shared->object_store))
         {
-          auto payload = shared->object_tx
-                             ? shared->object_tx->Get (blob_id)
-                             : GetObject (nullptr, *shared->db_tx, blob_id);
-          if (payload && !payload->empty ())
+          if (shared->db_tx)
             {
-              out = std::move (*payload);
-              return true;
+              payload = GetObject (nullptr, *shared->db_tx, blob_id);
+            }
+          else if (ObjectTransaction *tx = shared->EnsureObjectTx ())
+            {
+              payload = tx->Get (blob_id);
+            }
+          else if (store)
+            {
+              auto tx = store->Begin ();
+              payload = GetObject (nullptr, *tx, blob_id);
+              tx->Commit ();
             }
         }
       else if (object_store)
         {
           auto tx = object_store->Begin ();
-          auto payload = tx->Get (blob_id);
+          payload = tx->Get (blob_id);
           tx->Commit ();
-          if (payload && !payload->empty ())
-            {
-              out = std::move (*payload);
-              return true;
-            }
         }
       else if (store)
         {
           auto tx = store->Begin ();
-          auto payload = GetObject (nullptr, *tx, blob_id);
+          payload = GetObject (nullptr, *tx, blob_id);
           tx->Commit ();
-          if (payload && !payload->empty ())
+        }
+
+      if (payload && !payload->empty ())
+        {
+          if (shared && shared->blob_cache)
             {
-              out = std::move (*payload);
-              return true;
+              ++shared->cache_misses;
+              shared->blob_cache->Put (blob_id, *payload);
             }
+          out = std::move (*payload);
+          return true;
         }
     }
-  catch (const std::exception &e)
+  catch (const std::exception &)
     {
       telemetry::LogWarn (
           "Failed to load objstore payload",
           { telemetry::Attribute::String ("component", "cortext"),
-            telemetry::Attribute::String ("error", e.what ()) });
+            telemetry::Attribute::String ("error_code",
+                                          "objstore_read_failed") });
     }
   catch (...)
     {
       telemetry::LogWarn (
           "Failed to load objstore payload (unknown error)",
-          { telemetry::Attribute::String ("component", "cortext") });
+          { telemetry::Attribute::String ("component", "cortext"),
+            telemetry::Attribute::String ("error_code", "unknown_error") });
     }
   return false;
 }
@@ -580,20 +849,20 @@ LoadSignalBlobs (Store *store, long long memory_id,
                              matched_timestamps.end ());
       return !out.empty ();
     }
-  catch (const std::exception &e)
+  catch (const std::exception &)
     {
       telemetry::LogWarn (
           "Failed to load signal blobs",
           { telemetry::Attribute::String ("component", "cortext"),
-            telemetry::Attribute::Int64 ("memory_id", memory_id),
-            telemetry::Attribute::String ("error", e.what ()) });
+            telemetry::Attribute::String ("error_code",
+                                          "signal_blob_load_failed") });
     }
   catch (...)
     {
       telemetry::LogWarn (
           "Failed to load signal blobs (unknown error)",
           { telemetry::Attribute::String ("component", "cortext"),
-            telemetry::Attribute::Int64 ("memory_id", memory_id) });
+            telemetry::Attribute::String ("error_code", "unknown_error") });
     }
   return false;
 }
@@ -625,6 +894,200 @@ LoadContentBlob (Store *store, ObjectStore *object_store,
   return false;
 }
 
+constexpr const char *kHydrateMemorySelectPrefix =
+    "SELECT "
+    "  m.memory_id, m.modality, m.source_id, m.start_ts, m.end_ts, "
+    "  m.created_at, "
+    "  m.n_signals, m.s_max, m.s_avg, "
+    "  m.blob_id, "
+    "  COALESCE(m.retrieved_count, 0) AS retrieved_count, "
+    "  COALESCE(m.used_count, 0) AS used_count, "
+    "  (SELECT mr.blob_id FROM memory_reconstructions mr "
+    "   WHERE mr.memory_id = m.memory_id "
+    "   ORDER BY mr.reconstruction_id DESC LIMIT 1) "
+    "     AS reconstruction_blob_id, "
+    "  COALESCE("
+    "    (SELECT s.mime FROM signals s WHERE s.memory_id = m.memory_id "
+    "       AND s.modality = m.modality "
+    "     ORDER BY s.serial_position LIMIT 1), "
+    "    (SELECT s.mime FROM signals s WHERE s.memory_id = m.memory_id "
+    "     ORDER BY s.serial_position LIMIT 1)"
+    "  ) AS signal_mime, "
+    "  COALESCE("
+    "    (SELECT s.timestamp FROM signals s "
+    "     WHERE s.memory_id = m.memory_id AND s.modality = m.modality "
+    "     ORDER BY s.serial_position LIMIT 1), "
+    "    (SELECT s.timestamp FROM signals s WHERE s.memory_id = m.memory_id "
+    "     ORDER BY s.serial_position LIMIT 1)"
+    "  ) AS signal_ts "
+    "FROM memories m ";
+
+void
+HydrateMemoryFromRow (Store *store, ObjectStore *object_store,
+                      const std::map<std::string, std::any> &row,
+                      Cortext::Context::Memory &m,
+                      int max_fallback_signal_blobs,
+                      std::size_t *loaded_fallback_signal_blobs,
+                      SharedObjectReads *shared = nullptr)
+{
+  auto get_s = [&row] (const char *k) -> std::string {
+    auto it = row.find (k);
+    if (it == row.end () || !it->second.has_value ())
+      return {};
+    if (it->second.type () == typeid (std::string))
+      return std::any_cast<std::string> (it->second);
+    return {};
+  };
+
+  auto get_ll = [&row] (const char *k) -> long long {
+    auto it = row.find (k);
+    if (it == row.end () || !it->second.has_value ())
+      return 0LL;
+    if (it->second.type () == typeid (long long))
+      return std::any_cast<long long> (it->second);
+    if (it->second.type () == typeid (int))
+      return static_cast<long long> (std::any_cast<int> (it->second));
+    return 0LL;
+  };
+
+  auto get_blob = [&row] (const char *k) {
+    auto it = row.find (k);
+    if (it == row.end () || !it->second.has_value ())
+      return std::vector<unsigned char> ();
+    return store::BlobFromAny (it->second);
+  };
+
+  // Populate memory metadata from the unified memories table.
+  const long long memory_id = get_ll ("memory_id");
+  m.id = memory_id;
+  m.modality = get_s ("modality");
+  m.mimetype = get_s ("signal_mime");  // Get from first signal
+  m.source_id = get_s ("source_id");
+  const long long end_ts = get_ll ("end_ts");
+  const long long start_ts = get_ll ("start_ts");
+  const long long created_at = get_ll ("created_at");
+  const long long timestamp
+      = end_ts > 0 ? end_ts : (start_ts > 0 ? start_ts : created_at);
+  m.timestamp = static_cast<std::uint64_t> (timestamp);
+  // A memory-level blob (a reconstruction, or the memory's content
+  // joined from its signals) carries the time of the signal it
+  // starts with, the one signal_mime comes from.
+  const auto memory_blob_ts
+      = static_cast<std::uint64_t> (std::max (0LL, get_ll ("signal_ts")));
+
+  if (!operations::constructive_recall::Disabled ())
+    {
+      const auto reconstruction_blob_id = get_blob ("reconstruction_blob_id");
+      if (!reconstruction_blob_id.empty ())
+        {
+          std::vector<unsigned char> payload;
+          if (LoadObjectPayload (store, object_store, reconstruction_blob_id,
+                                 payload, shared)
+              && PayloadMatchesMemorySurface (
+                  m.modality, m.mimetype, m.modality, m.mimetype, payload))
+            {
+              m.content.push_back (std::move (payload));
+              m.content_mimetypes.push_back (m.mimetype);
+              m.content_timestamps.push_back (memory_blob_ts);
+            }
+        }
+    }
+
+  if (m.content.empty ())
+    {
+      const auto blob_id = get_blob ("blob_id");
+      LoadContentBlob (store, object_store, blob_id, m.modality, m.mimetype,
+                       memory_blob_ts, m.content, m.content_mimetypes,
+                       m.content_timestamps, shared);
+    }
+
+  if (m.content.empty ())
+    {
+      // Fall back to per-signal blobs when no memory-level blob is present.
+      LoadSignalBlobs (store, memory_id, object_store, m.modality, m.mimetype,
+                       max_fallback_signal_blobs,
+                       loaded_fallback_signal_blobs, m.content,
+                       m.content_mimetypes, m.content_timestamps, shared);
+    }
+
+  // Usage counters are stored directly on the memories table.
+  m.retrieved_count = get_ll ("retrieved_count");
+  m.used_count = get_ll ("used_count");
+}
+
+std::unordered_map<long long, std::map<std::string, std::any>>
+LoadMemoryMetadataRows (Store *store, const std::vector<long long> &memory_ids)
+{
+  std::unordered_map<long long, std::map<std::string, std::any>> out;
+  if (!store || memory_ids.empty ())
+    {
+      return out;
+    }
+  std::vector<long long> unique_ids;
+  unique_ids.reserve (memory_ids.size ());
+  std::unordered_set<long long> seen;
+  seen.reserve (memory_ids.size ());
+  for (const long long id : memory_ids)
+    {
+      if (id > 0 && seen.insert (id).second)
+        {
+          unique_ids.push_back (id);
+        }
+    }
+  if (unique_ids.empty ())
+    {
+      return out;
+    }
+
+  constexpr std::size_t kBatchSize = 256;
+  out.reserve (unique_ids.size ());
+  try
+    {
+      for (std::size_t start = 0; start < unique_ids.size ();
+           start += kBatchSize)
+        {
+          const std::size_t end
+              = std::min (unique_ids.size (), start + kBatchSize);
+          std::string placeholders;
+          std::vector<std::any> params;
+          params.reserve (end - start);
+          for (std::size_t i = start; i < end; ++i)
+            {
+              if (!placeholders.empty ())
+                {
+                  placeholders += ",";
+                }
+              placeholders += "?";
+              params.emplace_back (unique_ids[i]);
+            }
+          auto rows = store->Execute (
+              std::string (kHydrateMemorySelectPrefix)
+                  + "WHERE m.memory_id IN (" + placeholders + ")",
+              params);
+          for (auto &row : rows)
+            {
+              const auto id_it = row.find ("memory_id");
+              if (id_it != row.end () && id_it->second.has_value ())
+                {
+                  if (const auto mid = store::AnyToLongLong (id_it->second))
+                    {
+                      out.emplace (*mid, std::move (row));
+                    }
+                }
+            }
+        }
+    }
+  catch (const std::exception &)
+    {
+      telemetry::LogWarn (
+          "Failed to batch-load memory metadata",
+          { telemetry::Attribute::String ("component", "cortext"),
+            telemetry::Attribute::String ("error_code",
+                                            "batch_metadata_load_failed") });
+    }
+  return out;
+}
+
 void
 HydrateMemory (Store *store, ObjectStore *object_store, long long id,
                Cortext::Context::Memory &m,
@@ -636,147 +1099,29 @@ HydrateMemory (Store *store, ObjectStore *object_store, long long id,
     return;
   try
     {
-      // v2: Query uses unified memories table
-      // Mimetype is at the signal level - get from first signal
       auto rows = store->Execute (
-          "SELECT "
-          "  m.memory_id, m.modality, m.source_id, m.start_ts, m.end_ts, "
-          "  m.created_at, "
-          "  m.n_signals, m.s_max, m.s_avg, "
-          "  m.blob_id, "
-          "  COALESCE(m.retrieved_count, 0) AS retrieved_count, "
-          "  COALESCE(m.used_count, 0) AS used_count, "
-          "  COALESCE("
-          "    (SELECT s.mime FROM signals s WHERE s.memory_id = m.memory_id "
-          "       AND s.modality = m.modality "
-          "     ORDER BY s.serial_position LIMIT 1), "
-          "    (SELECT s.mime FROM signals s WHERE s.memory_id = m.memory_id "
-          "     ORDER BY s.serial_position LIMIT 1)"
-          "  ) AS signal_mime, "
-          "  COALESCE("
-          "    (SELECT s.timestamp FROM signals s "
-          "     WHERE s.memory_id = m.memory_id AND s.modality = m.modality "
-          "     ORDER BY s.serial_position LIMIT 1), "
-          "    (SELECT s.timestamp FROM signals s WHERE s.memory_id = m.memory_id "
-          "     ORDER BY s.serial_position LIMIT 1)"
-          "  ) AS signal_ts "
-          "FROM memories m "
-          "WHERE m.memory_id = ?",
+          std::string (kHydrateMemorySelectPrefix) + "WHERE m.memory_id = ?",
           { id });
-
       if (!rows.empty ())
         {
-          const auto &row = rows[0];
-
-          auto get_s = [&row] (const char *k) -> std::string {
-            auto it = row.find (k);
-            if (it == row.end () || !it->second.has_value ())
-              return {};
-            if (it->second.type () == typeid (std::string))
-              return std::any_cast<std::string> (it->second);
-            return {};
-          };
-
-          auto get_ll = [&row] (const char *k) -> long long {
-            auto it = row.find (k);
-            if (it == row.end () || !it->second.has_value ())
-              return 0LL;
-            if (it->second.type () == typeid (long long))
-              return std::any_cast<long long> (it->second);
-            if (it->second.type () == typeid (int))
-              return static_cast<long long> (std::any_cast<int> (it->second));
-            return 0LL;
-          };
-
-          [[maybe_unused]] auto get_dbl = [&row] (const char *k, double def = 0.0) -> double {
-            auto it = row.find (k);
-            if (it == row.end () || !it->second.has_value ())
-              return def;
-            return store::AnyToDouble (it->second, def);
-          };
-
-          [[maybe_unused]] auto get_blob = [&row] (const char *k) {
-            auto it = row.find (k);
-            if (it == row.end () || !it->second.has_value ())
-              return std::vector<unsigned char> ();
-            return store::BlobFromAny (it->second);
-          };
-
-          // v2: Populate from unified memories table
-          const long long memory_id = get_ll ("memory_id");
-          m.id = memory_id;
-          m.modality = get_s ("modality");
-          m.mimetype = get_s ("signal_mime");  // Get from first signal
-          m.source_id = get_s ("source_id");
-          const long long end_ts = get_ll ("end_ts");
-          const long long start_ts = get_ll ("start_ts");
-          const long long created_at = get_ll ("created_at");
-          const long long timestamp
-              = end_ts > 0 ? end_ts
-                           : (start_ts > 0 ? start_ts : created_at);
-          m.timestamp = static_cast<std::uint64_t> (timestamp);
-          // A memory-level blob (a reconstruction, or the memory's content
-          // joined from its signals) carries the time of the signal it
-          // starts with, the one signal_mime comes from.
-          const auto memory_blob_ts = static_cast<std::uint64_t> (
-              std::max (0LL, get_ll ("signal_ts")));
-
-          const auto reconstruction
-              = operations::constructive_recall::LoadLatestReconstruction (
-                  store, memory_id);
-          if (reconstruction.has_value () && !reconstruction->blob_id.empty ())
-            {
-              std::vector<unsigned char> payload;
-              if (LoadObjectPayload (store, object_store,
-                                     reconstruction->blob_id, payload,
-                                     shared)
-                  && PayloadMatchesMemorySurface (
-                      m.modality, m.mimetype, m.modality, m.mimetype, payload))
-                {
-                  m.content.push_back (std::move (payload));
-                  m.content_mimetypes.push_back (m.mimetype);
-                  m.content_timestamps.push_back (memory_blob_ts);
-                }
-            }
-
-          if (m.content.empty ())
-            {
-              const auto blob_id = get_blob ("blob_id");
-              LoadContentBlob (store, object_store, blob_id, m.modality,
-                               m.mimetype, memory_blob_ts, m.content,
-                               m.content_mimetypes, m.content_timestamps,
-                               shared);
-            }
-
-          if (m.content.empty ())
-            {
-              // v2 fallback: old databases may only have signal-level blobs.
-              LoadSignalBlobs (store, memory_id, object_store, m.modality,
-                               m.mimetype, max_fallback_signal_blobs,
-                               loaded_fallback_signal_blobs,
-                               m.content, m.content_mimetypes,
-                               m.content_timestamps, shared);
-            }
-
-          // v2: Counts are inline on memories table
-          m.retrieved_count = get_ll ("retrieved_count");
-          m.used_count = get_ll ("used_count");
+          HydrateMemoryFromRow (store, object_store, rows[0], m,
+                                max_fallback_signal_blobs,
+                                loaded_fallback_signal_blobs, shared);
         }
     }
-  catch (const std::exception &e)
+  catch (const std::exception &)
     {
       telemetry::LogWarn (
           "Failed to hydrate memory",
           { telemetry::Attribute::String ("component", "cortext"),
-            telemetry::Attribute::Int64 ("memory_id", id),
-            telemetry::Attribute::String ("error", e.what ()) });
+            telemetry::Attribute::String ("error_code", "hydration_failed") });
     }
   catch (...)
     {
       telemetry::LogWarn (
           "Failed to hydrate memory (unknown error)",
           { telemetry::Attribute::String ("component", "cortext"),
-            telemetry::Attribute::Int64 ("memory_id", id) });
+            telemetry::Attribute::String ("error_code", "unknown_error") });
     }
 }
 
@@ -837,9 +1182,17 @@ IsTextMime (const std::string &mimetype)
   return mimetype.empty () || mimetype.rfind ("text/", 0) == 0;
 }
 
+bool
+IsTextBlob (const std::string &mimetype, const std::string &modality)
+{
+  return mimetype.empty ()
+             ? (modality.empty () || modality == "text")
+             : mimetype.rfind ("text/", 0) == 0;
+}
+
 // True when the memory carries text among its content (a text memory, or a
 // mixed memory with text signals); index i of content is text when its MIME
-// type is text/*.
+// type is text/* (or empty on a text memory).
 bool
 HasTextContent (const Cortext::Context::Memory &memory)
 {
@@ -848,7 +1201,7 @@ HasTextContent (const Cortext::Context::Memory &memory)
       const std::string mime = i < memory.content_mimetypes.size ()
                                    ? memory.content_mimetypes[i]
                                    : memory.mimetype;
-      if (!memory.content[i].empty () && IsTextMime (mime))
+      if (!memory.content[i].empty () && IsTextBlob (mime, memory.modality))
         return true;
     }
   return false;
@@ -901,12 +1254,70 @@ ClipTextBlob (const std::vector<unsigned char> &text, std::size_t max_bytes)
   return out;
 }
 
+// Extracts distinct lowercased non-stopword tokens for clipping hydrated text
+// around query terms when an EvidenceBudget is active.
+std::vector<std::string>
+ExtractClipWords (std::string_view text, std::size_t max_terms)
+{
+  static constexpr std::string_view kStopwords[] = {
+    "a",       "about",   "above",   "after",    "again",   "against", "all",
+    "am",      "an",      "and",     "any",      "are",     "as",      "at",
+    "be",      "because", "been",    "before",   "being",   "below",   "between",
+    "both",    "but",     "by",      "can",      "could",   "did",     "do",
+    "does",    "doing",   "down",    "during",   "each",    "few",     "for",
+    "from",    "further", "had",     "has",      "have",    "having",  "he",
+    "her",     "here",    "hers",    "herself",  "him",     "himself", "his",
+    "how",     "i",       "if",      "in",       "into",    "is",      "it",
+    "its",     "itself",  "just",    "me",       "more",    "most",    "my",
+    "myself",  "no",      "nor",     "not",      "now",     "of",      "off",
+    "on",      "once",    "only",    "or",       "other",   "our",     "ours",
+    "out",     "over",    "own",     "same",     "she",     "should",  "so",
+    "some",    "such",    "than",    "that",     "the",     "their",   "theirs",
+    "them",    "then",    "there",   "these",    "they",    "this",    "those",
+    "through", "to",      "too",     "under",    "until",   "up",      "very",
+    "was",     "we",      "were",    "what",     "when",    "where",   "which",
+    "while",   "who",     "whom",    "why",      "will",    "with",    "would",
+    "you",     "your",    "yours",   "yourself", "ll",      "re",      "ve",
+    "don",     "s",       "t",       "d",        "m",
+  };
+  static const std::unordered_set<std::string_view> stop_set (
+      std::begin (kStopwords), std::end (kStopwords));
+  const auto is_word_byte = [] (unsigned char c) {
+    return c >= 0x80 || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+           || (c >= '0' && c <= '9');
+  };
+  std::vector<std::string> words;
+  std::unordered_set<std::string> seen;
+  std::size_t i = 0;
+  while (i < text.size () && words.size () < max_terms)
+    {
+      while (i < text.size ()
+             && !is_word_byte (static_cast<unsigned char> (text[i])))
+        ++i;
+      const std::size_t start = i;
+      while (i < text.size ()
+             && is_word_byte (static_cast<unsigned char> (text[i])))
+        ++i;
+      if (i == start)
+        continue;
+      std::string lower (text.substr (start, i - start));
+      std::transform (lower.begin (), lower.end (), lower.begin (),
+                      [] (unsigned char c) {
+                        return static_cast<char> (
+                            c < 0x80 ? std::tolower (c) : c);
+                      });
+      if (stop_set.count (lower) != 0 || !seen.insert (lower).second)
+        continue;
+      words.push_back (std::move (lower));
+    }
+  return words;
+}
+
 // Terms that pick the clipped window of attached text: the query's
-// keywords (the keyword channel's stopword-filtered words) of 3+ bytes,
-// lowercased and cut to 5 bytes so inflections match ("assemble",
-// "assembly"). Only a query (Ephemeral retention) that carries text has
-// terms; any other query, and every ingest-time hydration, keeps the
-// leading window, so ingest pays nothing for the windowing scan.
+// stopword-filtered words of 3+ bytes, lowercased and cut to 5 bytes so
+// inflections match ("assemble", "assembly"). Only a query (Ephemeral
+// retention) that carries text has terms; any other query, and every
+// ingest-time hydration, keeps the leading window.
 std::vector<std::string>
 ClipTermsOf (const cortext::Signal *query)
 {
@@ -917,7 +1328,7 @@ ClipTermsOf (const cortext::Signal *query)
       reinterpret_cast<const char *> (query->payload->data ()),
       query->payload->size ());
   std::vector<std::string> terms;
-  for (auto &w : store::memory_text_index_internal::QueryWords (text, 32))
+  for (auto &w : ExtractClipWords (text, 32))
     {
       if (w.size () < 3)
         continue;
@@ -1049,6 +1460,30 @@ public:
     std::size_t cost = 0;
   };
 
+  void
+  Prefetch (const std::vector<long long> &memory_ids)
+  {
+    std::vector<long long> missing;
+    missing.reserve (memory_ids.size ());
+    for (const long long id : memory_ids)
+      {
+        if (id > 0 && cache_.find (id) == cache_.end ()
+            && prefetched_rows_.find (id) == prefetched_rows_.end ())
+          {
+            missing.push_back (id);
+          }
+      }
+    if (missing.empty ())
+      {
+        return;
+      }
+    auto rows = LoadMemoryMetadataRows (store_, missing);
+    for (auto &[id, row] : rows)
+      {
+        prefetched_rows_.emplace (id, std::move (row));
+      }
+  }
+
   AttachedParts
   AttachedContent (long long memory_id, std::size_t max_text_bytes)
   {
@@ -1068,9 +1503,9 @@ public:
         const std::string &mime = i < memory.content_mimetypes.size ()
                                       ? memory.content_mimetypes[i]
                                       : memory.mimetype;
-        if (memory.content[i].empty () || IsTextMime (mime))
+        if (memory.content[i].empty () || IsTextBlob (mime, memory.modality))
           continue;
-        parts.cost += max_text_bytes;
+        parts.cost += Cortext::kMediaEvidenceBytes;
         parts.blobs.push_back (memory.content[i]);
         parts.mimetypes.push_back (mime);
         parts.timestamps.push_back (BlobTimestamp (memory, i));
@@ -1100,7 +1535,7 @@ public:
         const std::string &mime = i < memory.content_mimetypes.size ()
                                       ? memory.content_mimetypes[i]
                                       : memory.mimetype;
-        if (blob.empty () || !IsTextMime (mime))
+        if (blob.empty () || !IsTextBlob (mime, memory.modality))
           {
             continue;
           }
@@ -1151,9 +1586,31 @@ private:
       {
         Cortext::Context::Memory memory;
         std::size_t fallback_signal_blobs = 0;
-        HydrateMemory (store_, object_store_, memory_id, memory,
-                       max_fallback_signal_blobs_, &fallback_signal_blobs,
-                       shared_);
+        const auto row_it = prefetched_rows_.find (memory_id);
+        if (row_it != prefetched_rows_.end ())
+          {
+            try
+              {
+                HydrateMemoryFromRow (store_, object_store_, row_it->second,
+                                      memory, max_fallback_signal_blobs_,
+                                      &fallback_signal_blobs, shared_);
+              }
+            catch (const std::exception &)
+              {
+                telemetry::LogWarn (
+                    "Failed to hydrate prefetched memory",
+                    { telemetry::Attribute::String ("component", "cortext"),
+                      telemetry::Attribute::String ("error_code",
+                                                      "hydration_failed") });
+              }
+            prefetched_rows_.erase (row_it);
+          }
+        else
+          {
+            HydrateMemory (store_, object_store_, memory_id, memory,
+                           max_fallback_signal_blobs_, &fallback_signal_blobs,
+                           shared_);
+          }
         Hydrated hydrated;
         hydrated.modality = std::move (memory.modality);
         hydrated.mimetype = std::move (memory.mimetype);
@@ -1178,6 +1635,7 @@ private:
   std::size_t *loaded_fallback_signal_blobs_;
   std::vector<std::string> clip_terms_;
   std::unordered_map<long long, Hydrated> cache_;
+  std::unordered_map<long long, std::map<std::string, std::any>> prefetched_rows_;
 };
 
 // Standing block budget (Context::standing_memory): directive signals are
@@ -1191,7 +1649,8 @@ constexpr std::size_t kStandingPacketBytes = 2048;
 // payload is missing.
 std::size_t
 LoadStandingSignal (Store *store, ObjectStore *object_store,
-                    long long signal_id, Cortext::Context::Memory &memory)
+                    long long signal_id, Cortext::Context::Memory &memory,
+                    SharedObjectReads *shared = nullptr)
 {
   if (!store || signal_id <= 0)
     return 0;
@@ -1208,7 +1667,8 @@ LoadStandingSignal (Store *store, ObjectStore *object_store,
         return 0;
       std::vector<unsigned char> payload;
       if (!LoadObjectPayload (store, object_store,
-                              store::BlobFromAny (blob->second), payload)
+                              store::BlobFromAny (blob->second), payload,
+                              shared)
           || payload.empty ())
         return 0;
       std::string mimetype = RowString (rows[0], "mime");
@@ -1225,12 +1685,12 @@ LoadStandingSignal (Store *store, ObjectStore *object_store,
           std::max (0LL, RowLongLong (rows[0], "timestamp"))));
       return cost;
     }
-  catch (const std::exception &e)
+  catch (const std::exception &)
     {
       telemetry::LogWarn (
           "Failed to load standing signal",
           { telemetry::Attribute::String ("component", "cortext"),
-            telemetry::Attribute::String ("error", e.what ()) });
+            telemetry::Attribute::String ("error_code", "hydration_failed") });
       return 0;
     }
 }
@@ -1307,12 +1767,14 @@ struct EvidenceFit
 // Cost: query-time only, and only for packets over the budget: one indexed
 // signal read for the retrieved memories plus their members' payloads.
 EvidenceFit
-FitEvidenceToBudget (Store *store, ObjectStore *object_store,
-                     SharedObjectReads *shared,
-                     std::vector<Cortext::Context::Memory> &memories,
-                     const std::vector<OwnContent> &own,
-                     std::size_t standing_bytes,
-                     const Eigen::VectorXf *query, std::size_t budget)
+FitEvidenceToBudget (
+    Store *store, ObjectStore *object_store, SharedObjectReads *shared,
+    std::vector<Cortext::Context::Memory> &memories,
+    const std::vector<OwnContent> &own, std::size_t standing_bytes,
+    const Eigen::VectorXf *query,
+    const cortext::SignalProcessor::Output::AnisotropyProjection
+        *anisotropy_proj,
+    std::size_t budget)
 {
   EvidenceFit fit;
   std::size_t total = standing_bytes;
@@ -1338,7 +1800,8 @@ FitEvidenceToBudget (Store *store, ObjectStore *object_store,
   };
   std::unordered_map<long long, std::vector<Member> > members;
   const float query_norm = query ? query->norm () : 0.0f;
-  if (store && query && query->size () > 0 && query_norm > 0.0f)
+  if (store && query && query->size () > 0 && std::isfinite (query_norm)
+      && query_norm > 0.0f)
     {
       std::string ids;
       std::vector<std::any> params;
@@ -1365,6 +1828,49 @@ FitEvidenceToBudget (Store *store, ObjectStore *object_store,
                     "ORDER BY s.memory_id, s.serial_position, s.signal_id",
                     params);
           const int dim = static_cast<int> (query->size ());
+          // Mirror active ZCA whitening or Rank-1 anisotropy projection (if any)
+          // passed directly from SignalProcessor::Output without touching
+          // thread-local diagnostic state or mutating `query` / `Context::embedding`.
+          operations::zca_whitening_internal::QueryProjection zca_query;
+          const bool use_zca
+              = anisotropy_proj != nullptr
+                && anisotropy_proj->zca_state != nullptr
+                && operations::zca_whitening_internal::BuildQueryProjection (
+                    anisotropy_proj->zca_state, *query, zca_query);
+          bool use_centered = false;
+          Eigen::VectorXf mu_hat;
+          Eigen::VectorXf q_proj;
+          double beta_d = 0.0;
+          double q_proj_dot_mu = 0.0;
+          double beta_quad = 0.0;
+          if (!use_zca && anisotropy_proj != nullptr
+              && std::isfinite (anisotropy_proj->beta)
+              && anisotropy_proj->beta > 0.0f
+              && static_cast<int> (anisotropy_proj->mu_hat.size ()) == dim)
+            {
+              mu_hat = Eigen::Map<const Eigen::VectorXf> (
+                  anisotropy_proj->mu_hat.data (), dim);
+              beta_d = std::clamp (static_cast<double> (anisotropy_proj->beta),
+                                   0.0, 1.0);
+              const float q_dot_mu = mu_hat.dot (*query);
+              Eigen::VectorXf q_prime
+                  = *query - static_cast<float> (beta_d) * q_dot_mu * mu_hat;
+              const float q_prime_norm = q_prime.norm ();
+              if (std::isfinite (q_prime_norm) && q_prime_norm > 1e-6f)
+                {
+                  q_proj = q_prime / q_prime_norm;
+                  q_proj_dot_mu = static_cast<double> (q_proj.dot (mu_hat));
+                  beta_quad = beta_d * (2.0 - beta_d);
+                  use_centered = std::isfinite (q_proj_dot_mu);
+                }
+            }
+          struct PendingZcaMember
+          {
+            long long memory_id = 0;
+            std::size_t member_index = 0;
+            Eigen::VectorXf vec;
+          };
+          std::vector<PendingZcaMember> pending_zca;
           Eigen::VectorXf vec;
           for (const auto &row : rows)
             {
@@ -1376,28 +1882,79 @@ FitEvidenceToBudget (Store *store, ObjectStore *object_store,
               member.mime = RowString (row, "mime");
               member.timestamp = static_cast<std::uint64_t> (
                   std::max (0LL, RowLongLong (row, "timestamp")));
+              const long long mem_id = RowLongLong (row, "memory_id");
+              bool queue_zca = false;
               if (const auto it = row.find ("embedding");
                   it != row.end () && it->second.has_value ()
                   && core::DecodeFloatBlob (it->second, dim, vec))
                 {
                   const float n = vec.norm ();
-                  if (n > 0.0f)
+                  if (std::isfinite (n) && n > 0.0f && vec.allFinite ())
                     {
-                      member.score = static_cast<double> (
-                          query->dot (vec) / (query_norm * n));
+                      if (use_zca)
+                        {
+                          queue_zca = true;
+                        }
+                      else if (use_centered)
+                        {
+                          const double dot_qv
+                              = static_cast<double> (q_proj.dot (vec));
+                          const double dot_muv
+                              = static_cast<double> (mu_hat.dot (vec));
+                          const double norm_sq
+                              = static_cast<double> (vec.squaredNorm ());
+                          const double num
+                              = dot_qv - beta_d * dot_muv * q_proj_dot_mu;
+                          const double denom_sq
+                              = norm_sq - beta_quad * dot_muv * dot_muv;
+                          const double score
+                              = (std::isfinite (denom_sq) && denom_sq > 1e-12
+                                 && std::isfinite (num))
+                                    ? (num / std::sqrt (denom_sq))
+                                    : 0.0;
+                          member.score = std::isfinite (score) ? score : 0.0;
+                        }
+                      else
+                        {
+                          const double score
+                              = static_cast<double> (query->dot (vec))
+                                / (static_cast<double> (query_norm)
+                                   * static_cast<double> (n));
+                          member.score = std::isfinite (score) ? score : 0.0;
+                        }
                       member.has_vector = true;
                     }
                 }
-              members[RowLongLong (row, "memory_id")].push_back (
-                  std::move (member));
+              auto &mem_list = members[mem_id];
+              const std::size_t member_index = mem_list.size ();
+              mem_list.push_back (std::move (member));
+              if (queue_zca)
+                {
+                  pending_zca.push_back ({ mem_id, member_index, vec });
+                }
+            }
+          if (use_zca && !pending_zca.empty ())
+            {
+              Eigen::MatrixXf cols (
+                  dim, static_cast<Eigen::Index> (pending_zca.size ()));
+              for (std::size_t j = 0; j < pending_zca.size (); ++j)
+                cols.col (static_cast<Eigen::Index> (j)) = pending_zca[j].vec;
+              std::vector<double> scores;
+              operations::zca_whitening_internal::ScoreColumns (zca_query, cols,
+                                                                scores);
+              for (std::size_t j = 0; j < pending_zca.size (); ++j)
+                members[pending_zca[j].memory_id][pending_zca[j].member_index]
+                    .score
+                    = scores[j];
             }
         }
-      catch (const std::exception &e)
+      catch (const std::exception &)
         {
           telemetry::LogWarn (
               "Failed to read retrieved memory members",
               { telemetry::Attribute::String ("component", "cortext"),
-                telemetry::Attribute::String ("error", e.what ()) });
+                telemetry::Attribute::String ("error_code",
+                                              "member_load_failed") });
           members.clear ();
         }
     }
@@ -1806,13 +2363,13 @@ LoadAnchorRows (Store *store,
         out[RowLongLong (row, "memory_id")]
             = { RowString (row, "kind"), RowLongLong (row, "start_ts") };
     }
-  catch (const std::exception &e)
+  catch (const std::exception &)
     {
       out.clear ();
       telemetry::LogWarn (
           "Failed to load retrieved anchor rows",
           { telemetry::Attribute::String ("component", "cortext"),
-            telemetry::Attribute::String ("error", e.what ()) });
+            telemetry::Attribute::String ("error_code", "query_failed") });
     }
   return out;
 }
@@ -1961,6 +2518,20 @@ AttachContiguousTurns (Store *store,
         }
       // Lag 1, in rank order. Forward association is stronger than
       // backward: the successor (the reply) is attached first.
+      {
+        std::vector<long long> lag1_ids;
+        lag1_ids.reserve (walks.size () * 2);
+        for (const auto &walk : walks)
+          {
+            if (walk.successor.memory_id > 0
+                && excluded_ids.count (walk.successor.memory_id) == 0)
+              lag1_ids.push_back (walk.successor.memory_id);
+            if (walk.predecessor.memory_id > 0
+                && excluded_ids.count (walk.predecessor.memory_id) == 0)
+              lag1_ids.push_back (walk.predecessor.memory_id);
+          }
+        hydrations.Prefetch (lag1_ids);
+      }
       std::size_t walked = 0;
       for (auto &walk : walks)
         {
@@ -1975,6 +2546,24 @@ AttachContiguousTurns (Store *store,
         }
       // Lag 2 with what is left of the budget: contiguity decays with
       // distance, so the second turn out comes after every first one.
+      if (budget > 0)
+        {
+          std::vector<long long> lag2_ids;
+          lag2_ids.reserve (walked * 2);
+          for (std::size_t w = 0; w < walked; ++w)
+            {
+              const auto &walk = walks[w];
+              if (walk.successor.position_id > 0
+                  && walk.successor_lag2.memory_id > 0
+                  && excluded_ids.count (walk.successor_lag2.memory_id) == 0)
+                lag2_ids.push_back (walk.successor_lag2.memory_id);
+              if (walk.predecessor.position_id > 0
+                  && walk.predecessor_lag2.memory_id > 0
+                  && excluded_ids.count (walk.predecessor_lag2.memory_id) == 0)
+                lag2_ids.push_back (walk.predecessor_lag2.memory_id);
+            }
+          hydrations.Prefetch (lag2_ids);
+        }
       for (std::size_t w = 0; w < walked; ++w)
         {
           const auto &walk = walks[w];
@@ -1986,12 +2575,12 @@ AttachContiguousTurns (Store *store,
             attach_adjacent (walk, walk.predecessor_lag2, false);
         }
     }
-  catch (const std::exception &e)
+  catch (const std::exception &)
     {
       telemetry::LogWarn (
           "Failed to attach contiguous turns",
           { telemetry::Attribute::String ("component", "cortext"),
-            telemetry::Attribute::String ("error", e.what ()) });
+            telemetry::Attribute::String ("error_code", "attach_failed") });
     }
   return attached;
 }
@@ -2027,9 +2616,9 @@ struct SupersededTarget
   long long memory_id = 0;
 };
 
-// The `per_anchor` strongest LONG_TERM text targets of the 'supersedes'
-// edges out of each anchor (by weight, then newest target), in one statement
-// over idx_associations_source.
+// The `per_anchor` strongest LONG_TERM targets of the 'supersedes' edges
+// out of each anchor (by weight, then newest target), across all modalities,
+// in one statement over idx_associations_source.
 std::unordered_map<long long, std::vector<SupersededTarget> >
 LoadSupersededTargets (Store *store, const std::vector<long long> &anchor_ids,
                        long long per_anchor, std::optional<long long> as_of_ts)
@@ -2065,8 +2654,7 @@ LoadSupersededTargets (Store *store, const std::vector<long long> &anchor_ids,
       "      JOIN memories m ON m.memory_id = a.target_memory_id "
       "      WHERE a.source_memory_id IN (" + placeholders + ") "
       "        AND a.edge_type = 'supersedes' "
-      "        AND m.kind = 'LONG_TERM' "
-      "        AND m.modality IN ('text', 'mixed')"
+      "        AND m.kind = 'LONG_TERM'"
       + std::string (as_of_ts ? " AND m.start_ts <= ?" : "") + ") r "
       "WHERE r.edge_rank <= ? "
       "ORDER BY r.anchor_id, r.edge_rank",
@@ -2111,7 +2699,6 @@ AttachSupersededPredecessors (
         {
           const auto &anchor = retrieved[i];
           if (anchor.id <= 0
-              || !HasTextContent (anchor)
               || !HasHydratedContent (anchor)
               || anchor_rows.find (anchor.id) == anchor_rows.end ())
             {
@@ -2126,6 +2713,19 @@ AttachSupersededPredecessors (
       // Over-fetch so already-packeted targets do not starve the anchor.
       const auto targets = LoadSupersededTargets (
           store, anchor_ids, kSupersededRecallPerAnchor * 2, as_of_ts);
+      {
+        std::vector<long long> prefetch_ids;
+        for (const auto &[aid, tlist] : targets)
+          {
+            (void)aid;
+            for (const auto &t : tlist)
+              {
+                if (t.memory_id > 0 && excluded_ids.count (t.memory_id) == 0)
+                  prefetch_ids.push_back (t.memory_id);
+              }
+          }
+        hydrations.Prefetch (prefetch_ids);
+      }
       for (const std::size_t i : anchor_indexes)
         {
           if (budget == 0)
@@ -2138,8 +2738,7 @@ AttachSupersededPredecessors (
             {
               continue;
             }
-          std::vector<std::vector<unsigned char> > recalled;
-          std::vector<std::uint64_t> recalled_timestamps;
+          std::vector<AttachmentHydrations::AttachedParts> recalled;
           for (const auto &target : anchor_targets->second)
             {
               if (static_cast<long long> (recalled.size ())
@@ -2152,38 +2751,61 @@ AttachSupersededPredecessors (
                 {
                   continue;
                 }
-              std::uint64_t text_timestamp = 0;
-              auto text = hydrations.AttachedText (
-                  target_id, kSupersededRecallMaxBytes, &text_timestamp);
-              if (text.empty () || text.size () > budget)
+              auto parts = hydrations.AttachedContent (
+                  target_id, kSupersededRecallMaxBytes);
+              if (parts.blobs.empty () || parts.cost > budget)
                 {
                   continue;
                 }
-              budget -= text.size ();
-              recalled.push_back (std::move (text));
-              recalled_timestamps.push_back (text_timestamp);
+              budget -= parts.cost;
+              recalled.push_back (std::move (parts));
+            }
+          if (recalled.empty ())
+            {
+              continue;
             }
           // Strongest edge first in rank, but oldest-to-newest in the packet:
-          // the recalled predecessors precede the anchor's own content.
+          // the recalled predecessors precede the anchor's own content while
+          // preserving each predecessor's internal blob order.
           AlignContentMimetypes (anchor);
-          anchor.content_mimetypes.insert (anchor.content_mimetypes.begin (),
-                                           recalled.size (), "text/plain");
+          std::vector<std::vector<unsigned char> > prefix_blobs;
+          std::vector<std::string> prefix_mimetypes;
+          std::vector<std::uint64_t> prefix_timestamps;
+          for (auto it = recalled.rbegin (); it != recalled.rend (); ++it)
+            {
+              prefix_blobs.insert (
+                  prefix_blobs.end (),
+                  std::make_move_iterator (it->blobs.begin ()),
+                  std::make_move_iterator (it->blobs.end ()));
+              prefix_mimetypes.insert (
+                  prefix_mimetypes.end (),
+                  std::make_move_iterator (it->mimetypes.begin ()),
+                  std::make_move_iterator (it->mimetypes.end ()));
+              prefix_timestamps.insert (prefix_timestamps.end (),
+                                        it->timestamps.begin (),
+                                        it->timestamps.end ());
+            }
+          const std::size_t count = prefix_blobs.size ();
           anchor.content.insert (
               anchor.content.begin (),
-              std::make_move_iterator (recalled.rbegin ()),
-              std::make_move_iterator (recalled.rend ()));
+              std::make_move_iterator (prefix_blobs.begin ()),
+              std::make_move_iterator (prefix_blobs.end ()));
+          anchor.content_mimetypes.insert (
+              anchor.content_mimetypes.begin (),
+              std::make_move_iterator (prefix_mimetypes.begin ()),
+              std::make_move_iterator (prefix_mimetypes.end ()));
           anchor.content_timestamps.insert (anchor.content_timestamps.begin (),
-                                            recalled_timestamps.rbegin (),
-                                            recalled_timestamps.rend ());
-          attached += recalled.size ();
+                                            prefix_timestamps.begin (),
+                                            prefix_timestamps.end ());
+          attached += count;
         }
     }
-  catch (const std::exception &e)
+  catch (const std::exception &)
     {
       telemetry::LogWarn (
           "Failed to attach superseded predecessors",
           { telemetry::Attribute::String ("component", "cortext"),
-            telemetry::Attribute::String ("error", e.what ()) });
+            telemetry::Attribute::String ("error_code", "attach_failed") });
     }
   return attached;
 }
@@ -2192,10 +2814,10 @@ AttachSupersededPredecessors (
 // that a later memory restates ('supersedes' edge from the later memory). An
 // answer needs the latest version, which often ranks below the older one
 // (the question is phrased like the first statement). For each of the top
-// retrieved memories, its newest superseding memory is hydrated as an extra
-// content blob placed after the anchor's own content, so the packet reads
-// oldest to newest; clipped and under a per-context byte budget. One indexed
-// lookup on idx_associations_target for all anchors.
+// retrieved memories, its newest superseding memory is hydrated as extra
+// content blobs placed after the anchor's own content, so the packet reads
+// oldest to newest; text is clipped and all modalities share a per-context
+// byte budget. One indexed lookup on idx_associations_target for all anchors.
 constexpr std::size_t kSupersedingRecallAnchorLimit = 11;
 constexpr std::size_t kSupersedingRecallMaxBytes = 512;
 constexpr std::size_t kSupersedingRecallContextBudgetBytes = 4096;
@@ -2226,7 +2848,7 @@ AttachSupersedingSuccessors (Store *store,
       for (std::size_t i = 0; i < anchors; ++i)
         {
           const auto &anchor = retrieved[i];
-          if (anchor.id <= 0 || !HasTextContent (anchor)
+          if (anchor.id <= 0
               || !HasHydratedContent (anchor)
               || anchor_rows.find (anchor.id) == anchor_rows.end ())
             continue;
@@ -2258,16 +2880,21 @@ AttachSupersedingSuccessors (Store *store,
           "      JOIN memories m ON m.memory_id = a.source_memory_id "
           "      WHERE a.target_memory_id IN (" + placeholders + ") "
           "        AND a.edge_type = 'supersedes' "
-          "        AND m.kind = 'LONG_TERM' "
-          "        AND m.modality IN ('text', 'mixed')"
+          "        AND m.kind = 'LONG_TERM'"
           + std::string (as_of_ts ? " AND m.start_ts <= ?" : "") + ") r "
           "WHERE r.edge_rank <= 2 "
           "ORDER BY r.anchor_id, r.edge_rank",
           params);
       std::unordered_map<long long, std::vector<long long> > successors;
+      std::vector<long long> prefetch_ids;
       for (const auto &row : rows)
-        successors[RowLongLong (row, "anchor_id")].push_back (
-            RowLongLong (row, "memory_id"));
+        {
+          const long long sid = RowLongLong (row, "memory_id");
+          successors[RowLongLong (row, "anchor_id")].push_back (sid);
+          if (sid > 0 && excluded_ids.count (sid) == 0)
+            prefetch_ids.push_back (sid);
+        }
+      hydrations.Prefetch (prefetch_ids);
       for (const std::size_t i : anchor_indexes)
         {
           if (budget == 0)
@@ -2280,27 +2907,35 @@ AttachSupersedingSuccessors (Store *store,
             {
               if (successor_id <= 0 || !excluded_ids.insert (successor_id).second)
                 continue;
-              std::uint64_t text_timestamp = 0;
-              auto text = hydrations.AttachedText (
-                  successor_id, kSupersedingRecallMaxBytes, &text_timestamp);
-              if (text.empty () || text.size () > budget)
+              auto parts = hydrations.AttachedContent (
+                  successor_id, kSupersedingRecallMaxBytes);
+              if (parts.blobs.empty () || parts.cost > budget)
                 continue;
-              budget -= text.size ();
+              budget -= parts.cost;
               AlignContentMimetypes (anchor);
-              anchor.content_mimetypes.push_back ("text/plain");
-              anchor.content_timestamps.push_back (text_timestamp);
-              anchor.content.push_back (std::move (text));
-              ++attached;
+              const std::size_t count = parts.blobs.size ();
+              anchor.content.insert (
+                  anchor.content.end (),
+                  std::make_move_iterator (parts.blobs.begin ()),
+                  std::make_move_iterator (parts.blobs.end ()));
+              anchor.content_mimetypes.insert (
+                  anchor.content_mimetypes.end (),
+                  std::make_move_iterator (parts.mimetypes.begin ()),
+                  std::make_move_iterator (parts.mimetypes.end ()));
+              anchor.content_timestamps.insert (
+                  anchor.content_timestamps.end (), parts.timestamps.begin (),
+                  parts.timestamps.end ());
+              attached += count;
               break;
             }
         }
     }
-  catch (const std::exception &e)
+  catch (const std::exception &)
     {
       telemetry::LogWarn (
           "Failed to attach superseding successors",
           { telemetry::Attribute::String ("component", "cortext"),
-            telemetry::Attribute::String ("error", e.what ()) });
+            telemetry::Attribute::String ("error_code", "attach_failed") });
     }
   return attached;
 }
@@ -2309,7 +2944,8 @@ void
 HydrateWorkingMemoryFromDB (Store *store, ObjectStore *object_store,
                             std::vector<Cortext::Context::Memory> &out,
                             int max_fallback_signal_blobs,
-                            std::size_t *loaded_fallback_signal_blobs)
+                            std::size_t *loaded_fallback_signal_blobs,
+                            SharedObjectReads *shared = nullptr)
 {
   if (!store)
     return;
@@ -2410,39 +3046,40 @@ HydrateWorkingMemoryFromDB (Store *store, ObjectStore *object_store,
           if (!LoadContentBlob (store, object_store, reconstruction_blob_id,
                                 m.modality, m.mimetype, memory_blob_ts,
                                 m.content, m.content_mimetypes,
-                                m.content_timestamps))
+                                m.content_timestamps, shared))
             {
               LoadContentBlob (store, object_store, get_blob ("blob_id"),
                                m.modality, m.mimetype, memory_blob_ts,
                                m.content, m.content_mimetypes,
-                               m.content_timestamps);
+                               m.content_timestamps, shared);
             }
           if (m.content.empty ())
             {
-              // v2 fallback: old databases may only have signal-level blobs.
+              // Fall back to per-signal blobs when no memory-level blob is present.
               LoadSignalBlobs (store, m.id, object_store, m.modality,
                                m.mimetype, max_fallback_signal_blobs,
                                loaded_fallback_signal_blobs,
                                m.content, m.content_mimetypes,
-                               m.content_timestamps);
+                               m.content_timestamps, shared);
             }
           StripSourceBlobsIfDisabled (m);
 
           out.push_back (std::move (m));
         }
     }
-  catch (const std::exception &e)
+  catch (const std::exception &)
     {
       telemetry::LogWarn (
           "Failed to hydrate working memory",
           { telemetry::Attribute::String ("component", "cortext"),
-            telemetry::Attribute::String ("error", e.what ()) });
+            telemetry::Attribute::String ("error_code", "hydration_failed") });
     }
   catch (...)
     {
       telemetry::LogWarn (
           "Failed to hydrate working memory (unknown error)",
-          { telemetry::Attribute::String ("component", "cortext") });
+          { telemetry::Attribute::String ("component", "cortext"),
+            telemetry::Attribute::String ("error_code", "unknown_error") });
     }
 }
 
@@ -2575,32 +3212,43 @@ BuildRootOperationSet (bool probe_mode)
 namespace
 {
 
-/// Enforce the embedding-model pin: a database that already contains
-/// embeddings must carry the fingerprint of the encoder that produced them,
-/// and it must match the active encoder. See models/embedding_model_pin.hpp.
+/// Enforce the embedding-model pin inside an active `BEGIN IMMEDIATE`
+/// transaction: a database that already contains embeddings must carry the
+/// fingerprint of the encoder that produced them, and it must match the active
+/// encoder. See models/embedding_model_pin.hpp.
 void
-VerifyEmbeddingModel (cortext::Store &store, const std::string &active)
+VerifyEmbeddingModelInTransaction (cortext::Store &store,
+                                   const std::string &active)
 {
   store.Execute ("CREATE TABLE IF NOT EXISTS cortext_embedding_model_pin ("
                  "  id INTEGER PRIMARY KEY CHECK (id = 1),"
                  "  fingerprint TEXT NOT NULL"
                  ")",
                  {});
-  auto rows = store.Execute (
-      "SELECT fingerprint FROM cortext_embedding_model_pin WHERE id = 1", {});
-  if (!rows.empty ())
+  auto read_stored = [&] () -> std::optional<std::string> {
+    auto rows = store.Execute (
+        "SELECT fingerprint FROM cortext_embedding_model_pin WHERE id = 1",
+        {});
+    if (rows.empty ())
+      {
+        return std::nullopt;
+      }
+    auto it = rows[0].find ("fingerprint");
+    if (it != rows[0].end () && it->second.type () == typeid (std::string))
+      {
+        return std::any_cast<std::string> (it->second);
+      }
+    return std::string ();
+  };
+
+  if (auto stored = read_stored ())
     {
-      std::string stored;
-      auto it = rows[0].find ("fingerprint");
-      if (it != rows[0].end () && it->second.type () == typeid (std::string))
-        {
-          stored = std::any_cast<std::string> (it->second);
-        }
-      if (stored != active)
+      if (*stored != active)
         {
           throw std::runtime_error (
-              "embedding-model pin mismatch: database vectors were produced by '"
-              + stored + "' but the active encoder is '" + active
+              "embedding-model pin mismatch: database vectors were "
+              "produced by '"
+              + *stored + "' but the active encoder is '" + active
               + "'. Precomputed embeddings are not comparable across "
                 "encoder spaces; re-ingest with the active encoder or "
                 "restore the original model.");
@@ -2609,7 +3257,7 @@ VerifyEmbeddingModel (cortext::Store &store, const std::string &active)
     }
 
   long long existing = 0;
-  try
+  if (cortext::store::TableExists (store, "embeddings"))
     {
       auto count_rows
           = store.Execute ("SELECT COUNT(*) AS n FROM embeddings", {});
@@ -2629,10 +3277,6 @@ VerifyEmbeddingModel (cortext::Store &store, const std::string &active)
             }
         }
     }
-  catch (const std::exception &)
-    {
-      // Fresh database without the embeddings table yet.
-    }
   if (existing > 0)
     {
       throw std::runtime_error (
@@ -2643,9 +3287,23 @@ VerifyEmbeddingModel (cortext::Store &store, const std::string &active)
             "compared against '"
           + active + "'. Re-ingest the data with the active encoder.");
     }
+
   store.Execute (
-      "INSERT INTO cortext_embedding_model_pin (id, fingerprint) VALUES (1, ?)",
+      "INSERT OR IGNORE INTO cortext_embedding_model_pin "
+      "(id, fingerprint) VALUES (1, ?)",
       { active });
+  const auto final_stored = read_stored ();
+  if (!final_stored || *final_stored != active)
+    {
+      throw std::runtime_error (
+          "embedding-model pin mismatch: database vectors were produced "
+          "by '"
+          + final_stored.value_or ("") + "' but the active encoder is '"
+          + active
+          + "'. Precomputed embeddings are not comparable across "
+            "encoder spaces; re-ingest with the active encoder or "
+            "restore the original model.");
+    }
 }
 
 } // namespace
@@ -2664,91 +3322,37 @@ struct Cortext::Impl
   std::unique_ptr<cortext::SignalProcessor> processor;
 
   std::string embedding_model_pin;
-  /// Learned late-interaction reranker (required with the AIST encoder).
-  std::unique_ptr<internal::LateInteractionModel> late_interaction;
+  cortext::SignalProcessor::Config::RetrievalGeometryConfig retrieval_geometry;
+  /// Byte-bounded content-addressed LRU cache for immutable object-store blobs.
+  BlobLruCache blob_cache{ ResolveBlobCacheBytes () };
 
-  /// @brief Encodes a signal and builds its late-interaction set (query set
-  /// for Ephemeral signals, stored codes otherwise) from the encoder's
-  /// position features.
+  std::vector<float>
+  RetrievalEmbedding (const std::vector<float> &encoded) const
+  {
+    const int target_dim = encoder ? encoder->EmbeddingDim () : 512;
+    return RetrievalEmbeddingView (encoded, target_dim);
+  }
+
   void
   EncodeTextSignal (const std::string &text, Retention retention,
-                    std::vector<float> &v, LateInteractionSet &li)
+                    std::vector<float> &v)
   {
-    // A repeated query reuses its query set; the encoder's own semantic
-    // cache then serves the embedding, as it did before position features.
-    if (retention == Retention::Ephemeral)
-      {
-        if (const std::vector<float> *hit = query_set_cache.Find (text))
-          {
-            UnpackQuerySet (*hit, li);
-            encoder->EncodeText (text, v);
-            return;
-          }
-      }
-    EncoderPositions positions;
-    encoder->EncodeTextPositions (text, v, positions);
-    li = BuildLateInteraction (positions, retention);
-    if (retention == Retention::Ephemeral)
-      {
-        query_set_cache.Put (text, PackQuerySet (li));
-      }
-  }
-
-  /// Query sets of recent text queries, packed as
-  /// [count, dim, values (count x dim), gate (count)], byte-bounded LRU.
-  internal::AistSemanticCache query_set_cache;
-
-  static std::vector<float>
-  PackQuerySet (const LateInteractionSet &set)
-  {
-    std::vector<float> out;
-    out.reserve (2 + set.values.size () + set.gate.size ());
-    out.push_back (static_cast<float> (set.count));
-    out.push_back (static_cast<float> (set.dim));
-    out.insert (out.end (), set.values.begin (), set.values.end ());
-    out.insert (out.end (), set.gate.begin (), set.gate.end ());
-    return out;
-  }
-
-  static void
-  UnpackQuerySet (const std::vector<float> &packed, LateInteractionSet &set)
-  {
-    set = {};
-    set.count = static_cast<int> (packed[0]);
-    set.dim = static_cast<int> (packed[1]);
-    const auto n = static_cast<std::ptrdiff_t> (set.count) * set.dim;
-    set.values.assign (packed.begin () + 2, packed.begin () + 2 + n);
-    set.gate.assign (packed.begin () + 2 + n, packed.end ());
+    encoder->EncodeText (text, v, RoleForRetention (retention));
   }
 
   void
   EncodeImageSignal (const std::uint8_t *data, int width, int height,
-                     int channels, Retention retention, std::vector<float> &v,
-                     LateInteractionSet &li)
+                     int channels, Retention retention, std::vector<float> &v)
   {
-    EncoderPositions positions;
-    encoder->EncodeImagePositions (data, width, height, channels, v,
-                                   positions);
-    li = BuildLateInteraction (positions, retention);
+    encoder->EncodeImage (data, width, height, channels, v,
+                          RoleForRetention (retention));
   }
 
   void
   EncodeAudioSignal (const float *pcm, std::size_t num_samples,
-                     Retention retention, std::vector<float> &v,
-                     LateInteractionSet &li)
+                     Retention retention, std::vector<float> &v)
   {
-    EncoderPositions positions;
-    encoder->EncodeAudioPositions (pcm, num_samples, v, positions);
-    li = BuildLateInteraction (positions, retention);
-  }
-
-  LateInteractionSet
-  BuildLateInteraction (const EncoderPositions &positions,
-                        Retention retention) const
-  {
-    return retention == Retention::Ephemeral
-               ? late_interaction->QuerySet (positions)
-               : late_interaction->MemorySet (positions);
+    encoder->EncodeAudio (pcm, num_samples, v, RoleForRetention (retention));
   }
 
   Impl (const Config &c, std::shared_ptr<cortext::Store> supplied_store,
@@ -2771,27 +3375,25 @@ struct Cortext::Impl
       }
 
     auto text_encoder = internal::CreatePreferredTextEncoder ();
-    // Pin every precomputed vector to the encoder that produced it. The
-    // runtime similarity space is the 256-d Matryoshka slice (see the vec0
-    // schema in store/schema.cpp); comparing vectors across encoder spaces
-    // is silently wrong, so mismatches are fatal rather than degraded.
+    const int embedding_dim = text_encoder.encoder->EmbeddingDim ();
+    // Compute the embedding-model pin and resolve boundary retrieval geometry
+    // BEFORE mutating the store.
     embedding_model_pin = models::ComputeEmbeddingModelPin (
-        text_encoder.backend_name, text_encoder.resolved_path, 256);
-    VerifyEmbeddingModel (*store, embedding_model_pin);
+        text_encoder.backend_name, text_encoder.resolved_path, embedding_dim,
+        text_encoder.prompt_mode, text_encoder.resolved_mmproj_path);
+    retrieval_geometry
+        = operations::modality_agnostic_internal::
+              ResolveRetrievalGeometryConfig ({});
+    // Execute schema migrations, vec0 dimensionality verification, and
+    // embedding-model pin enforcement in ONE atomic BEGIN IMMEDIATE
+    // transaction so a dimension or pin mismatch rolls back cleanly without
+    // leaving mutated schema or pin state behind.
+    cortext::store::ApplyMigrationsWithPostHook (
+        *store, embedding_dim,
+        [this] (cortext::Store &tx_store) {
+          VerifyEmbeddingModelInTransaction (tx_store, embedding_model_pin);
+        });
     encoder = std::move (text_encoder.encoder);
-    // The late-interaction reranker ships with the AIST model (Git shards
-    // linked into the library) and is required with it, like the encoder.
-    const auto li_path = internal::ResolveLateInteractionModelPath (
-        text_encoder.resolved_path);
-    if (!li_path)
-      {
-        throw std::runtime_error (
-            "AIST late-interaction reranker (AIST-87M-LI.gguf) not found beside "
-            + text_encoder.resolved_path.string ()
-            + " and not linked into this build; set CORTEXT_LI_MODEL_PATH "
-              "to its .gguf file");
-      }
-    late_interaction = internal::LateInteractionModel::Load (*li_path);
 
     root_operations = BuildRootOperationSet (false);
     processor = std::make_unique<cortext::SignalProcessor> (
@@ -2821,11 +3423,11 @@ struct Cortext::Impl
               }
           }
       }
-    catch (const std::exception &e)
+    catch (const std::exception &)
       {
-        telemetry::LogWarn ("cortext.clock.stored_time_unavailable",
-                            { telemetry::Attribute::String ("error",
-                                                            e.what ()) });
+        telemetry::LogWarn (
+            "cortext.clock.stored_time_unavailable",
+            { telemetry::Attribute::String ("error_code", "query_failed") });
         return;
       }
     if (const auto lag = clock->LagMillis (); lag > 0)
@@ -2868,9 +3470,9 @@ struct Cortext::Impl
     pcfg.sensitivity = cfg.sensitivity;
     pcfg.stability = cfg.stability;
     pcfg.affect_interrupt = cfg.affect_interrupt;
+    pcfg.retrieval_geometry = retrieval_geometry;
     pcfg.encoder = encoder.get ();
     pcfg.clock = clock;
-    pcfg.late_interaction = late_interaction.get ();
 
     return pcfg;
   }
@@ -2886,6 +3488,7 @@ struct Cortext::Impl
   void
   ResetProcessor ()
   {
+    blob_cache.Clear ();
     auto next_root = BuildRootOperationSet (false);
     auto next_processor = std::make_unique<cortext::SignalProcessor> (
         MakeProcessorConfig (), store, std::move (next_root), object_store);
@@ -2906,7 +3509,7 @@ struct Cortext::Impl
     const auto encoded = ToStdVector (embedding);
 
     cortext::Signal s;
-    s.embedding = ToEigen (RetrievalEmbeddingView (encoded));
+    s.embedding = ToEigen (RetrievalEmbedding (encoded));
     s.timestamp = timestamp != 0 ? timestamp : NowMillis ();
     s.source_id = source_id;
     s.retention = retention;
@@ -2942,7 +3545,7 @@ struct Cortext::Impl
   {
     const auto encoded = ToStdVector (embedding);
     cortext::Signal s;
-    s.embedding = ToEigen (RetrievalEmbeddingView (encoded));
+    s.embedding = ToEigen (RetrievalEmbedding (encoded));
     s.timestamp = timestamp;
     s.source_id = source_id;
     s.force_consolidation = force_consolidation;
@@ -3058,12 +3661,17 @@ struct Cortext::Impl
 	            cfg.focus, cfg.sensitivity, cfg.stability);
 	    std::size_t loaded_fallback_signal_blobs = 0;
 
+	    SharedObjectReads shared_reads;
+	    shared_reads.object_store = object_store.get ();
+	    shared_reads.blob_cache = &blob_cache;
+
 	    if (hydrate_working_memory)
 	      {
 	        HydrateWorkingMemoryFromDB (store.get (), object_store.get (),
 	                                    result.working_memory,
 	                                    max_fallback_signal_blobs,
-	                                    &loaded_fallback_signal_blobs);
+	                                    &loaded_fallback_signal_blobs,
+	                                    &shared_reads);
 	      }
 	    result.output.operation_ms["Cortext.fallback_hydration_signal_limit"]
 	        = static_cast<double> (max_fallback_signal_blobs);
@@ -3072,6 +3680,17 @@ struct Cortext::Impl
 
     if (!hydrate_retrieved_memory)
       {
+        shared_reads.Finish ();
+        result.output.operation_ms["Cortext.blob_cache_hits"]
+            = static_cast<double> (shared_reads.cache_hits);
+        result.output.operation_ms["Cortext.blob_cache_misses"]
+            = static_cast<double> (shared_reads.cache_misses);
+        if (shared_reads.cache_hits > 0)
+          telemetry::AddCounter ("cortext.hydrate.blob_cache_hits_total",
+                                 shared_reads.cache_hits);
+        if (shared_reads.cache_misses > 0)
+          telemetry::AddCounter ("cortext.hydrate.blob_cache_misses_total",
+                                 shared_reads.cache_misses);
         return result;
       }
 
@@ -3142,12 +3761,19 @@ struct Cortext::Impl
       }
     for (const long long candidate_id : out.candidate_memory_ids)
       {
+        if (candidate_id <= 0
+            || seen_ordered_memory_ids.count (candidate_id) != 0)
+          {
+            continue;
+          }
         const long long memory_id = resolve_candidate_memory_id (candidate_id);
         if (memory_id > 0 && seen_ordered_memory_ids.insert (memory_id).second)
           {
             ordered_candidate_memory_ids.push_back (memory_id);
           }
       }
+    const auto candidate_rows
+        = LoadMemoryMetadataRows (store.get (), ordered_candidate_memory_ids);
     for (const long long memory_id : ordered_candidate_memory_ids)
       {
         if (memory_id <= 0
@@ -3157,9 +3783,26 @@ struct Cortext::Impl
           }
         Cortext::Context::Memory m;
         m.id = memory_id;
-        HydrateMemory (store.get (), object_store.get (), memory_id, m,
-                       max_fallback_signal_blobs,
-                       &loaded_fallback_signal_blobs);
+        const auto row_it = candidate_rows.find (memory_id);
+        if (row_it != candidate_rows.end ())
+          {
+            try
+              {
+                HydrateMemoryFromRow (store.get (), object_store.get (),
+                                      row_it->second, m,
+                                      max_fallback_signal_blobs,
+                                      &loaded_fallback_signal_blobs,
+                                      &shared_reads);
+              }
+            catch (const std::exception &)
+              {
+                telemetry::LogWarn (
+                    "Failed to hydrate memory",
+                    { telemetry::Attribute::String ("component", "cortext"),
+                      telemetry::Attribute::String ("error_code",
+                                                      "hydration_failed") });
+              }
+          }
         ApplyRetrievalScore (m, ranked_by_memory_id);
         // Retrieved memories without hydrated content are skipped; nothing
         // writes the derived_from / has_label routes that used to resolve
@@ -3172,29 +3815,8 @@ struct Cortext::Impl
           }
       }
 
-    // The attachment steps only read: one object-store transaction serves
-    // all their payload reads instead of one transaction per read.
-    std::unique_ptr<ObjectTransaction> attachment_object_tx;
-    SharedObjectReads attachment_reads;
-    if (!SourceBlobsDisabled () && object_store)
-      {
-        try
-          {
-            attachment_object_tx = object_store->Begin ();
-            attachment_reads.object_tx = attachment_object_tx.get ();
-          }
-        catch (const std::exception &e)
-          {
-            attachment_object_tx.reset ();
-            attachment_reads = {};
-            telemetry::LogWarn (
-                "Failed to begin attachment object reads",
-                { telemetry::Attribute::String ("component", "cortext"),
-                  telemetry::Attribute::String ("error", e.what ()) });
-          }
-      }
     AttachmentHydrations attachment_hydrations (
-        store.get (), object_store.get (), &attachment_reads,
+        store.get (), object_store.get (), &shared_reads,
         max_fallback_signal_blobs, &loaded_fallback_signal_blobs,
         ClipTermsOf (query_signal));
     // The evidence budget fit (FitEvidenceToBudget) runs once the packet is
@@ -3255,7 +3877,8 @@ struct Cortext::Impl
         Cortext::Context::Memory directive;
         directive.id = pick.memory_id;
         const auto cost = LoadStandingSignal (store.get (), object_store.get (),
-                                              pick.signal_id, directive);
+                                              pick.signal_id, directive,
+                                              &shared_reads);
         if (cost == 0)
           continue;
         if ((evidence_budget || !result.standing_memory.empty ())
@@ -3283,7 +3906,7 @@ struct Cortext::Impl
         m.id = pick.memory_id;
         HydrateMemory (store.get (), object_store.get (), pick.memory_id, m,
                        max_fallback_signal_blobs,
-                       &loaded_fallback_signal_blobs);
+                       &loaded_fallback_signal_blobs, &shared_reads);
         if (!HasHydratedContent (m))
           continue;
         m.content = std::move (directive.content);
@@ -3298,9 +3921,9 @@ struct Cortext::Impl
     if (evidence_budget)
       {
         const auto fit = FitEvidenceToBudget (
-            store.get (), object_store.get (), &attachment_reads,
+            store.get (), object_store.get (), &shared_reads,
             result.retrieved_memory, own_content, standing_bytes,
-            query_embedding, *evidence_budget);
+            query_embedding, &out.anisotropy_projection, *evidence_budget);
         result.output.operation_ms["Cortext.evidence_bytes"]
             = static_cast<double> (fit.bytes);
         result.output.operation_ms["Cortext.evidence_member_cap"]
@@ -3317,20 +3940,17 @@ struct Cortext::Impl
         telemetry::AddCounter ("cortext.evidence_budget.memories_dropped_total",
                                fit.dropped);
       }
-    if (attachment_object_tx)
-      {
-        try
-          {
-            attachment_object_tx->Commit ();
-          }
-        catch (const std::exception &e)
-          {
-            telemetry::LogWarn (
-                "Failed to end attachment object reads",
-                { telemetry::Attribute::String ("component", "cortext"),
-                  telemetry::Attribute::String ("error", e.what ()) });
-          }
-      }
+    shared_reads.Finish ();
+    result.output.operation_ms["Cortext.blob_cache_hits"]
+        = static_cast<double> (shared_reads.cache_hits);
+    result.output.operation_ms["Cortext.blob_cache_misses"]
+        = static_cast<double> (shared_reads.cache_misses);
+    if (shared_reads.cache_hits > 0)
+      telemetry::AddCounter ("cortext.hydrate.blob_cache_hits_total",
+                             shared_reads.cache_hits);
+    if (shared_reads.cache_misses > 0)
+      telemetry::AddCounter ("cortext.hydrate.blob_cache_misses_total",
+                             shared_reads.cache_misses);
     result.output.operation_ms["Cortext.fallback_hydration_signal_rows"]
         = static_cast<double> (loaded_fallback_signal_blobs);
     return result;
@@ -3478,8 +4098,7 @@ Cortext::ProcessText (const std::string &text, const std::string &source_id,
     }
   std::vector<float> v;
   telemetry::ScopedSpan encode_span ("cortext.encode");
-  LateInteractionSet li;
-  impl_->EncodeTextSignal (text, retention, v, li);
+  impl_->EncodeTextSignal (text, retention, v);
   encode_span.SetStatusOk ();
   const auto encode_end = std::chrono::steady_clock::now ();
 
@@ -3487,11 +4106,10 @@ Cortext::ProcessText (const std::string &text, const std::string &source_id,
   // carries bytes, else the text itself. Text stays the encoded input.
   const auto process_start = std::chrono::steady_clock::now ();
   cortext::Signal s;
-  s.embedding = ToEigen (RetrievalEmbeddingView (v));
+  s.embedding = ToEigen (impl_->RetrievalEmbedding (v));
   s.timestamp = impl_->NowMillis ();
   s.source_id = source_id;
   s.retention = retention;
-  s.late_interaction = std::move (li);
   s.modality = "text";
   ApplyStoredMedia (s, media, text.data (), text.size (), "text/plain");
 
@@ -3537,19 +4155,17 @@ Cortext::ProcessTextAt (const std::string &text, const std::string &source_id,
     }
   std::vector<float> v;
   telemetry::ScopedSpan encode_span ("cortext.encode");
-  LateInteractionSet li;
-  impl_->EncodeTextSignal (text, retention, v, li);
+  impl_->EncodeTextSignal (text, retention, v);
   encode_span.SetStatusOk ();
   const auto encode_end = std::chrono::steady_clock::now ();
 
   // Build signal with payload for MemoryStorage
   const auto process_start = std::chrono::steady_clock::now ();
   cortext::Signal s;
-  s.embedding = ToEigen (RetrievalEmbeddingView (v));
+  s.embedding = ToEigen (impl_->RetrievalEmbedding (v));
   s.timestamp = timestamp;
   s.source_id = source_id;
   s.retention = retention;
-  s.late_interaction = std::move (li);
   s.payload = std::vector<unsigned char> (text.begin (), text.end ());
   s.modality = "text";
   s.mimetype = "text/plain";
@@ -3593,7 +4209,7 @@ Cortext::ProcessAudio (const float *pcm, std::size_t num_samples,
   (void)retention;
   ThrowAudioSupportDisabled ();
 #else
-  ValidateAudioInput (pcm);
+  ValidateAudioInput (pcm, num_samples);
   telemetry::ScopedSpan span ("cortext.api.process_audio");
   const auto total_start = std::chrono::steady_clock::now ();
   const auto filter_decision
@@ -3609,19 +4225,17 @@ Cortext::ProcessAudio (const float *pcm, std::size_t num_samples,
     }
   std::vector<float> v;
   telemetry::ScopedSpan encode_span ("cortext.encode");
-  LateInteractionSet li;
-  impl_->EncodeAudioSignal (pcm, num_samples, retention, v, li);
+  impl_->EncodeAudioSignal (pcm, num_samples, retention, v);
   encode_span.SetStatusOk ();
   const auto encode_end = std::chrono::steady_clock::now ();
 
   // Build signal with payload for MemoryStorage
   const auto process_start = std::chrono::steady_clock::now ();
   cortext::Signal s;
-  s.embedding = ToEigen (RetrievalEmbeddingView (v));
+  s.embedding = ToEigen (impl_->RetrievalEmbedding (v));
   s.timestamp = impl_->NowMillis ();
   s.source_id = source_id;
   s.retention = retention;
-  s.late_interaction = std::move (li);
   s.modality = "audio";
   ApplyStoredMedia (s, Media{}, pcm, num_samples * sizeof (float),
                     MakeAudioMimePcmF32 ());
@@ -3670,7 +4284,7 @@ Cortext::ProcessAudio (const float *pcm, std::size_t num_samples,
   (void)retention;
   ThrowAudioSupportDisabled ();
 #else
-  ValidateAudioInput (pcm);
+  ValidateAudioInput (pcm, num_samples);
   ValidateMedia (media);
   telemetry::ScopedSpan span ("cortext.api.process_audio");
   const auto total_start = std::chrono::steady_clock::now ();
@@ -3687,18 +4301,16 @@ Cortext::ProcessAudio (const float *pcm, std::size_t num_samples,
     }
   std::vector<float> v;
   telemetry::ScopedSpan encode_span ("cortext.encode");
-  LateInteractionSet li;
-  impl_->EncodeAudioSignal (pcm, num_samples, retention, v, li);
+  impl_->EncodeAudioSignal (pcm, num_samples, retention, v);
   encode_span.SetStatusOk ();
   const auto encode_end = std::chrono::steady_clock::now ();
 
   const auto process_start = std::chrono::steady_clock::now ();
   cortext::Signal s;
-  s.embedding = ToEigen (RetrievalEmbeddingView (v));
+  s.embedding = ToEigen (impl_->RetrievalEmbedding (v));
   s.timestamp = impl_->NowMillis ();
   s.source_id = source_id;
   s.retention = retention;
-  s.late_interaction = std::move (li);
   s.modality = "audio";
   ApplyStoredMedia (s, media, pcm, num_samples * sizeof (float),
                     MakeAudioMimePcmF32 ());
@@ -3761,19 +4373,17 @@ Cortext::ProcessImage (const std::uint8_t *data, int width, int height,
     }
   std::vector<float> v;
   telemetry::ScopedSpan encode_span ("cortext.encode");
-  LateInteractionSet li;
-  impl_->EncodeImageSignal (data, width, height, channels, retention, v, li);
+  impl_->EncodeImageSignal (data, width, height, channels, retention, v);
   encode_span.SetStatusOk ();
   const auto encode_end = std::chrono::steady_clock::now ();
 
   // Build signal with payload for MemoryStorage
   const auto process_start = std::chrono::steady_clock::now ();
   cortext::Signal s;
-  s.embedding = ToEigen (RetrievalEmbeddingView (v));
+  s.embedding = ToEigen (impl_->RetrievalEmbedding (v));
   s.timestamp = impl_->NowMillis ();
   s.source_id = source_id;
   s.retention = retention;
-  s.late_interaction = std::move (li);
   s.modality = "image";
   ApplyStoredMedia (s, Media{}, data, RawImageBytes (width, height, channels),
                     RawImageMime (width, height, channels));
@@ -3839,18 +4449,16 @@ Cortext::ProcessImage (const std::uint8_t *data, int width, int height,
     }
   std::vector<float> v;
   telemetry::ScopedSpan encode_span ("cortext.encode");
-  LateInteractionSet li;
-  impl_->EncodeImageSignal (data, width, height, channels, retention, v, li);
+  impl_->EncodeImageSignal (data, width, height, channels, retention, v);
   encode_span.SetStatusOk ();
   const auto encode_end = std::chrono::steady_clock::now ();
 
   const auto process_start = std::chrono::steady_clock::now ();
   cortext::Signal s;
-  s.embedding = ToEigen (RetrievalEmbeddingView (v));
+  s.embedding = ToEigen (impl_->RetrievalEmbedding (v));
   s.timestamp = impl_->NowMillis ();
   s.source_id = source_id;
   s.retention = retention;
-  s.late_interaction = std::move (li);
   s.modality = "image";
   ApplyStoredMedia (s, media, data, RawImageBytes (width, height, channels),
                     RawImageMime (width, height, channels));
@@ -3909,7 +4517,7 @@ Cortext::EmbedAudio (const float *pcm, std::size_t num_samples) const
   (void)num_samples;
   ThrowAudioSupportDisabled ();
 #else
-  ValidateAudioInput (pcm);
+  ValidateAudioInput (pcm, num_samples);
   std::vector<float> embedding;
   telemetry::ScopedSpan span ("cortext.api.embed_audio");
   impl_->encoder->EncodeAudio (pcm, num_samples, embedding);
@@ -3968,18 +4576,16 @@ internal::ReplayIngress::ProcessTextAt (Cortext &cortext,
     }
   std::vector<float> v;
   telemetry::ScopedSpan encode_span ("cortext.encode");
-  LateInteractionSet li;
-  cortext.impl_->EncodeTextSignal (text, retention, v, li);
+  cortext.impl_->EncodeTextSignal (text, retention, v);
   encode_span.SetStatusOk ();
   const auto encode_end = std::chrono::steady_clock::now ();
 
   const auto process_start = std::chrono::steady_clock::now ();
   cortext::Signal s;
-  s.embedding = ToEigen (RetrievalEmbeddingView (v));
+  s.embedding = ToEigen (cortext.impl_->RetrievalEmbedding (v));
   s.timestamp = timestamp != 0 ? timestamp : cortext.impl_->NowMillis ();
   s.source_id = source_id;
   s.retention = retention;
-  s.late_interaction = std::move (li);
   s.payload = std::vector<unsigned char> (text.begin (), text.end ());
   s.modality = "text";
   s.mimetype = "text/plain";
@@ -4028,7 +4634,7 @@ internal::ReplayIngress::ProcessAudioAt (Cortext &cortext, const float *pcm,
   (void)retention;
   ThrowAudioSupportDisabled ();
 #else
-  ValidateAudioInput (pcm);
+  ValidateAudioInput (pcm, num_samples);
   telemetry::ScopedSpan span ("cortext.internal.replay.process_audio_at");
   const auto total_start = std::chrono::steady_clock::now ();
   const auto filter_decision
@@ -4040,18 +4646,16 @@ internal::ReplayIngress::ProcessAudioAt (Cortext &cortext, const float *pcm,
     }
   std::vector<float> v;
   telemetry::ScopedSpan encode_span ("cortext.encode");
-  LateInteractionSet li;
-  cortext.impl_->EncodeAudioSignal (pcm, num_samples, retention, v, li);
+  cortext.impl_->EncodeAudioSignal (pcm, num_samples, retention, v);
   encode_span.SetStatusOk ();
   const auto encode_end = std::chrono::steady_clock::now ();
 
   const auto process_start = std::chrono::steady_clock::now ();
   cortext::Signal s;
-  s.embedding = ToEigen (RetrievalEmbeddingView (v));
+  s.embedding = ToEigen (cortext.impl_->RetrievalEmbedding (v));
   s.timestamp = timestamp != 0 ? timestamp : cortext.impl_->NowMillis ();
   s.source_id = source_id;
   s.retention = retention;
-  s.late_interaction = std::move (li);
   const std::size_t byte_len = num_samples * sizeof (float);
   s.payload = std::vector<unsigned char> (byte_len);
   std::memcpy (s.payload->data (), pcm, byte_len);
@@ -4116,18 +4720,16 @@ internal::ReplayIngress::ProcessImageAt (Cortext &cortext,
     }
   std::vector<float> v;
   telemetry::ScopedSpan encode_span ("cortext.encode");
-  LateInteractionSet li;
-  cortext.impl_->EncodeImageSignal (data, width, height, channels, retention, v, li);
+  cortext.impl_->EncodeImageSignal (data, width, height, channels, retention, v);
   encode_span.SetStatusOk ();
   const auto encode_end = std::chrono::steady_clock::now ();
 
   const auto process_start = std::chrono::steady_clock::now ();
   cortext::Signal s;
-  s.embedding = ToEigen (RetrievalEmbeddingView (v));
+  s.embedding = ToEigen (cortext.impl_->RetrievalEmbedding (v));
   s.timestamp = timestamp != 0 ? timestamp : cortext.impl_->NowMillis ();
   s.source_id = source_id;
   s.retention = retention;
-  s.late_interaction = std::move (li);
   const std::size_t byte_len
       = static_cast<std::size_t> (width) * static_cast<std::size_t> (height)
         * static_cast<std::size_t> (channels);
@@ -4213,6 +4815,15 @@ Cortext::Reset ()
       return;
     }
   telemetry::ScopedSpan span ("cortext.api.reset");
+  operations::retrieval_trace::ClearLastAnisotropyProjection ();
+  operations::retrieval_trace::ClearLastStandingPicks ();
+  operations::retrieval_trace::ClearLastSelectedEmbeddingOrder ();
+  operations::retrieval_trace::ClearLastRankedCandidates ();
+  operations::retrieval_trace::ClearLastSeedCandidates ();
+  operations::retrieval_trace::ClearLastExactSeedCandidates ();
+  operations::retrieval_trace::ClearLastRejectedCandidates ();
+  operations::retrieval_trace::ClearLastEvidencePackets ();
+  operations::retrieval_trace::ClearLastRetrievalSummary ();
   impl_->ResetProcessor ();
   span.SetStatusOk ();
 }
@@ -4321,7 +4932,7 @@ struct StreamingTextProbeSession::Impl
       }
 
     cortext::Signal signal;
-    signal.embedding = ToEigen (RetrievalEmbeddingView (embedding));
+    signal.embedding = ToEigen (cortext->impl_->RetrievalEmbedding (embedding));
     signal.timestamp = timestamp != 0 ? timestamp
                                       : cortext->impl_->NowMillis ();
     signal.source_id = source_id;

@@ -67,9 +67,17 @@ keeps every source with an open unit and at most 256 closed sources, evicting
 the least recently active closed ones; an evicted source restarts from fresh
 state exactly as it would after an engine restart. Hosts that mint one
 `source_id` per turn or per call therefore hold constant per-source memory
-instead of ~4.5 KB per id. The AIST text encoder's repeat-text cache is a
-256 KiB byte-bounded LRU for the same reason: benchmark streams repeat fewer
-than 0.6% of their texts, so an unbounded map grew with every ingested turn.
+instead of ~4.5 KB per id. In `v3.0.0`, the unified **EmbeddingGemma-2 Q8_0**
+encoder (`include/cortext/models/embeddinggemma2_encoder.hpp`,
+`src/models/embeddinggemma2_encoder.cpp`) runs natively in-process through
+`llama.cpp v1.1.0` (`libllama` + `libmtmd` + `libggml`, with embedded Metal GPU
+on macOS), starts at `n_ctx = 512` and auto-expands in power-of-2 buckets up to
+`8192`, caps vision soft tokens at `image_max_tokens = 70` by default, and
+lazily loads `mmproj-embeddinggemma-2-Q8_0.gguf` on the first image or audio
+signal. Payload hydration uses batched `HydrateContext` SQL reads, generalized
+multimodal `AttachedContent` for supersession attachments, and a 64 MiB bounded
+BLAKE3 `BlobLruCache` (`src/cortext.cpp`). `sqlite-vec` `vec0` tables are
+configured with dynamic dimensions (default 512d MRL) and `chunk_size=128`.
 
 SQLite parameters are checked at bind time, including exact statement/argument
 counts, so `SQLITE_TOOBIG`, `SQLITE_RANGE`, and allocation failures cannot be
@@ -123,7 +131,7 @@ current supersession/seed surfaces, rollback snapshots, and borrowed
 supersession candidates) holds an 8-byte handle to an immutable float32 row
 instead of its own copy. Rows are content-addressed bitwise and
 reference-counted, so the retrieval-surface, historical, and current entries of
-one memory share a single 1 KiB row, a reconstruction is a new row
+one memory share a single $4d$-byte row (2 KiB at $d = 512$), a reconstruction is a new row
 (copy-on-write), and a rollback snapshot copies handles rather than vectors.
 Stored embedding rows are append-only in SQLite (inserted and deleted, never
 updated), which is what makes content addressing exact. Rows sit in 64-byte
@@ -233,8 +241,9 @@ informal approximation.
 The replacement evaluation seam is an explicit private live-surface mutation
 trace. It is disabled by default and enabled only by the replay harness. After
 each successful process event it records ordered long-term surface upserts and
-removals as memory identity, embedding identity, and the 256-dimensional
-post-encoding vector; consolidation-phase mutations are recorded separately
+removals as memory identity, embedding identity, and the $d$-dimensional
+post-encoding vector ($d = 512$ default in `v3.0.0`; 256-dimensional in the
+historical `v2.0.0` capture); consolidation-phase mutations are recorded separately
 after the process phase. Normal execution neither stores nor copies these
 vectors. The trace carries no routing branch for `source_id` or modality, and
 its raw vectors remain private. A paired capture-off/capture-on replay must
@@ -264,9 +273,9 @@ The sparse route is wired into the existing
 ingestion API. SQLite-backed routing is the normal internal path, with a private
 rollback switch retained for experiments. Natural and Durable update the same
 current-memory surface and Durable adds only its post-commit SQLite checkpoint
-barrier. Routing consumes only the 256-dimensional post-encoding vector and
-memory identity, so modality and the opaque `source_id` never select graph
-structure, capacity, or rank behavior.
+barrier. Routing consumes only the $d$-dimensional post-encoding vector
+($d = 512$ default in `v3.0.0`) and memory identity, so modality and the opaque
+`source_id` never select graph structure, capacity, or rank behavior.
 
 Every operational work limit is derived from the three public knobs. After
 clamping $F$, $S$, and $T$ independently to $[0,1]$, the candidate capacity and
@@ -475,8 +484,8 @@ written by the prior implementation before removal-overlap clearing existed.
 Within one activation query, the row-addressed route stores each persisted
 node's exact query distance beside that query's local node view. Higher-level
 descent, level-zero expansion, best-set maintenance, and the final exact
-activation rerank reuse that value instead of recomputing the same 256-element
-distance. The canonical cache is query-local and bounded by the same $9C$ maximum
+activation rerank reuse that value instead of recomputing the same $d$-element
+distance ($d = 512$ default in `v3.0.0`). The canonical cache is query-local and bounded by the same $9C$ maximum
 fetched-node ceiling; snapshot materialization is separately bounded by $A$,
 and both are discarded after the call. Pending updated embeddings use a
 separate distance evaluation from their older persisted row, so an identity
@@ -659,7 +668,8 @@ probes can inspect retrieval without mutating the durable store.
 Consolidation is explicit. The runtime does not schedule it automatically and
 does not expose mode variants. Callers invoke `Consolidate()` or inject a
 signal with `force_consolidation=true`; the signal dispatcher then runs no
-operations, and the processor seals and recenters the sparse retrieval route.
+operations, and the processor seals and recenters the sparse retrieval route
+and refreshes the closed-form Regularized ZCA Whitening operator (@sec-zca).
 Clustering consolidation was removed in the 2026-10 engine ablation
 (@sec-consolidation). The normal core, storage, retrieval, feedback, episode,
 object-store, working-memory, signal-counter, and rate-observation paths are not
@@ -671,34 +681,25 @@ point and topology footprint (@sec-emotional-consolidation).
 
 ## Retrieval Implementation
 
-@sec-retrieval and @sec-hydration specify the v5 retrieval and hydration
-algorithms. This section records implementation detail and stage
-measurements behind them.
+@sec-retrieval and @sec-hydration specify the current `v3.0.0` retrieval and
+hydration algorithms. In `v3.0.0`, ephemeral retrieval executes:
 
-Read-only (ephemeral) text queries add a lexical seed channel to the vector
-seeds. Each stored long-term text memory is indexed in a contentless SQLite
-FTS5 table (`memory_text_fts`, rowid = memory id, porter-stemmed
-`unicode61` tokens) inside the savepoint that writes the memory, so the index
-commits, rolls back, and is deleted with it; the text itself stays in the
-object store. A query ORs its non-stopword words (at most 16, each a quoted
-FTS5 string), dropping words whose index term occurs in more than
-$\max(64, 0.05N)$ of the $N$ memories: such terms carry little BM25 weight,
-and their posting lists dominated query time on a 22.6k-turn store (FTS5 time
-per query fell from about 14 ms to 2 ms). A connection-local scratch FTS5
-table with the index's tokenizer maps query words to index terms, and an
-`fts5vocab` table supplies their document frequencies. The query takes the 20
-best `bm25()` hits that pass the same seed
-eligibility as vector seeds (long-term, vector-seed eligible, written before
-the exclusion time). Vector seed ranks and lexical ranks are fused by
-reciprocal rank, $\sum 1/(60 + r)$, which orders the output; the semantic
-score of every candidate is unchanged. The channel targets turns that share a
-query's rare words (names, numbers) but sit far down the vector ranking: on
-the 250-case packet-sufficiency evaluation, gold-turn recall in the packet
-rose from 0.60 to 0.79 and judged sufficiency rose by 0.13 (train) and
-0.22 (test); on the 48 LongMemEval-M haystacks (about 4.9k turns each) packet
-recall rose from 0.41 to 0.67 and judged sufficiency from 0.53 to 0.82, with
-query p95 and ingest time within 2% of the vector-only engine. Ingest-time retrieval stays vector-only;
-lexical seeds there cost per-turn time without improving recall.
+1. **Incremental Rank-1 mean tracking** (`0.42 us` per stored vector, 2 KB RAM
+   at $d = 512$) and **lazy closed-form ZCA operator maintenance**
+   (`src/operations/zca_whitening_internal.cpp`, ~1 MB $W$ matrix, stride-sampled
+   up to 8,192 resident LTM + member vectors with zero SQL reads).
+2. **Exact adjoint Stage-1 candidate generation** over untouched raw vectors
+   in the resident surface/HNSW route and int8 member index, followed by **one
+   batched GEMM Stage-2 rescore** (`ScoreColumns`, ~1.1 ms) over the bounded
+   top-64 unit and top-64 member candidates.
+3. **Optional reference-time seed channel** (`src/operations/temporal_seed_internal.cpp`)
+   fused by RRF ($k = 60$, weight 0.5) when `RetrievalTime` is set.
+4. **Modality-agnostic embedding-space standing directives**
+   (`src/operations/gemma2_standing_prototypes.cpp`, 768d->MRL ridge
+   prototypes, capacity 256, top-5 block within 2 KiB) ranked purely in the
+   unified embedding space.
+5. **Batched multimodal hydration** (`HydrateContext`, `AttachedContent`, 64 MiB
+   BLAKE3 `BlobLruCache`) and evidence fitting.
 
 A query may carry a reference time $T$ (`Cortext::RetrievalTime`), in the
 past or the future, as signal metadata compared with stored memory times,
@@ -711,7 +712,7 @@ range scans over partial indexes on long-term `start_ts` and `end_ts`
 (schema migration 55), each limited to $2K + 4$ rows, find them in
 $O(\log N + K)$. The list joins the reciprocal-rank fusion with weight
 $0.5$, $0.5/(60 + r)$, so a memory found only by time ranks after every
-dense seed, while a dense or keyword seed near $T$ rises; the channel adds
+dense seed, while a dense seed near $T$ rises; the channel adds
 candidates and removes none. Only the query's still-open write unit stays
 excluded. With `as_of`, every seed path and the attached later turns and
 restatements also exclude memories that start after $T$, an as-of view of
@@ -721,90 +722,30 @@ to 1783 of 1979 questions (17 gained, 1 lost), with query p50 0.07 to
 0.17 ms higher and p95 within the spread between run orders; it bounds the
 mechanism, not a benchmark score.
 
-Queries rerank the head of the fused candidate pool with a learned
-late-interaction model over the frozen AIST encoder
-(`models/AIST-87M-GGUF/AIST-87M-LI.gguf`, 102,469 weights or 0.10M parameters,
-`src/models/aist_late_interaction.cpp`; training in `tools/reranker`). Every
-item, in any modality, becomes a set of unit vectors in one 64-d space. The
-first source is its AIST position features: text token hidden states and
-12x12 image patches, each tower with its own linear map. The second is its
-stored 256-d retrieval vector, through one map shared by all modalities. A
-stored signal keeps 16 spherical k-means codes of its positions as int8
-(table `memory_signal_li_codes`, schema migration 54, a 1,028-byte blob per stored
-payload). A query keeps all of its positions, each with a learned gate weight.
-A member scores the gate-weighted mean over query vectors of the best cosine
-to its own vectors (MaxSim); a memory scores a soft maximum over its first
-eight members plus a rank prior. The model is distilled from a text
-cross-encoder (MiniLM-L6) with listwise KL. A listwise loss on gold memories
-is added. Image members get soft labels through their captions and hard labels
-through MemLens gold, so cross-modal pairs are trained directly.
-
-The rerank runs on the top 64 candidates after neighbour deferral and before
-the output cut. Deferring the neighbours of the reranked picks instead lowered
-Eval1 packet recall from 0.938 to 0.892. Some memories have no member with
-codes: towers without a trained map (audio) and signals stored before the
-model. These keep their slots, and the coded memories reorder among the
-remaining ones; a lone global vector cannot compete with a code set. A query
-without position vectors keeps the engine order.
-
-Packet gold-turn recall rose on every set. Eval1 rose from 0.846 to 0.938;
-its conversations held out from training rose from 0.878 to 0.955. On
-LongMemEval-S, S rose from 0.808 to 0.992 and M from 0.770 to 0.894. On
-MemLens, text gold rose from 0.415 to 0.575 and image gold from 0.344 to
-0.396. On BEAM at a 34,800-byte budget, recall at 100K / 1M / 10M rose from
-0.615 / 0.413 / 0.274 to 0.696 / 0.518 / 0.369; 100K and 10M were never
-trained on.
-
-Judged packet sufficiency was near ceiling. Eval1 went from 0.955 to 0.973
-and the MemLens image rubric from 0.852 to 0.878. On BEAM end to end, the
-judged score at 100K / 1M / 10M moved from 0.816 / 0.778 / 0.667 to
-0.843 / 0.799 / 0.699. DolphinBench passed 0.812 against 0.788 (600 tests),
-with abstention flat to slightly lower.
-
-The rerank step costs 1 to 3 ms per query. Query p95 stayed within 1.02x to
-1.14x of the engine without it at 10K to 443K memories. Its codes added 11%
-to Eval1 store size.
-
 Standing memories are a small query-independent channel for lasting
 directives and preferences ("Always include version numbers when I ask about
-libraries", "From now on, answer in French"). Membership is a property of the
-stored signal that states the directive (table `standing_signals`, schema
-migration 53, which replaced the memory-level set of migration 51), set when
-its memory is written: under Natural retention a directive is one turn of a
-grouped memory several kilobytes long, which a memory-level check never
-admits. Today's only detector is a pattern check over a signal's text (at most
-480 bytes, a clause opening with *always*, *never*,
-*from now on*, *going forward*, *whenever I*, *I prefer* and similar,
-optionally after *please*). The set keeps the newest 256 members; stores
-written before migration 53 fill it once on open. Every query ranks the members
-written before it within the set, fusing cosine to the query (the signal's own
-stored vector) with a BM25
-rank by reciprocal rank. The BM25 runs over word stems (first six bytes of
-each non-stopword word) stored with each member, with document frequencies
-from the set itself: store-wide frequencies would discount the topic words
-that tell directives apart, and the store's FTS5 index cannot be restricted to
-the set cheaply (a full posting-list scan cost about 20 ms per query on a 10M
-store). The best five, within 2 KiB, form a standing block of their own ahead
-of the retrieved memories (`Context::standing_memory`), each entry holding only
-the directive signals of one memory, never its whole memory or neighbours. The
-block takes no retrieved slot: a consumer that cuts the retrieved list at k
-keeps the same k retrieved memories (LongMemEval-M gold recall at k = 11 fell by
-0.087 while standing items took ranked slots, and by 0.024 [-0.071, 0.000]
-with the block). Query p95 at 100K / 1M / 10M stays within
-0.98 / 0.96 / 1.14 of the engine without the channel. A directive is stated once and must shape answers long after it
-falls out of query similarity: on BEAM the share of instruction-following
-gold turns (the instruction and its acknowledgement) in the 8k-token packet
-was 0.44 / 0.26 / 0.00 at 100K / 1M / 10M tokens before, and 0.86 / 0.81 /
-0.44 after (PR #28, standing block b5447e25 against the engine without it);
-gold-turn share in that packet rose by 0.070 / 0.075 / 0.053 overall, with no
-other category losing more than 0.01.
+libraries", "From now on, answer in French", or their spoken-audio and
+multimodal equivalents). Membership is a property of the stored signal that
+states the directive (table `standing_signals`, retaining the newest 256
+members), evaluated at write time directly in EmbeddingGemma-2's unified
+embedding space via calibrated 768d->MRL ridge prototypes
+(`src/operations/gemma2_standing_prototypes.cpp`; 1.00% real-chat
+false-positive rate and `+0.353` spoken-audio margin) without
+language-specific regexes or lexical indexes. Every query ranks the eligible
+standing signals written before it purely by cosine similarity in the unified
+embedding space. The best five, within 2 KiB, form a standing block of their
+own ahead of the retrieved memories (`Context::standing_memory`), each entry
+holding only the directive signals of one memory, never its whole memory or
+neighbours. The block takes zero retrieved slots: a consumer that cuts the
+retrieved list at $k$ keeps the same $k$ retrieved anchors.
 
 Knowledge updates also reach the packet from the newer side. A query phrased
 like a fact's first statement retrieves that older version, while the latest
 restatement, which links to it with a `supersedes` edge, ranks below it. For
-each of the eleven best-ranked memories, packet hydration therefore appends the
-newest superseding memory's text (at most 512 bytes) after the anchor's own
-content, so the packet reads oldest to newest; at most 4 KiB per packet, in
+each of the eleven best-ranked memories, packet hydration therefore attaches
+the newest superseding memory's content (`AttachedContent`, generalized across
+text and multimodal payloads, capped at 512 bytes for text) after the anchor's
+own content, so the packet reads oldest to newest; at most 4 KiB per packet, in
 one indexed lookup on the edge target for all anchors. On BEAM this added
 0.005 gold-turn share at each scale and 0.023 [0.010, 0.036] to the
 Haiku-answered 10M score.
@@ -1130,3 +1071,51 @@ corpus. Further asymptotic gains require an approved change to candidate
 semantics, consolidation/tiering/eviction semantics, storage/index backend, or
 public state ownership. They do not depend on hidden decoder calls, and the
 current result must not be described as flat storage or flat throughput.
+
+## OpenTelemetry Cardinality Analysis {#sec-otel-cardinality}
+
+`v3.0.0` emits opt-out OpenTelemetry spans, counters, histograms, and structured
+logs through `include/cortext/telemetry/telemetry.hpp` (no-op by default when no
+SDK provider is registered). Every signal added or modified across the `v3.0.0`
+encoder, whitening, retrieval, and hydration paths is audited to keep time-series
+and attribute cardinality strictly $O(1)$ with respect to store size, signal
+count, `source_id` diversity, and payload content:
+
+| Subsystem | Signal | Kind | Bounded Attributes / Observations | Max Series Cardinality |
+|---|---|---|---|---:|
+| `EmbeddingGemma2Encoder` | `cortext.encoder.encode` | Span | `cortext.encoder.backend`, `cortext.encoder.modality`, `cortext.encoder.role`, `cortext.encoder.dim` | 48 |
+| `EmbeddingGemma2Encoder` | `cortext.encoder.gemma2.ctx_expansions_total` | Counter | none | 1 |
+| `EmbeddingGemma2Encoder` | `cortext.encoder.gemma2.{initialized,ctx_expanded,mmproj_loaded}` | Log (`Info`) | `cortext.encoder.backend`, `cortext.encoder.dim`, `cortext.encoder.native_dim`, `cortext.encoder.prev_n_ctx` / `cortext.encoder.n_ctx` (5 power-of-2 buckets), `cortext.encoder.mmproj_loaded`, `cortext.encoder.supports_vision`, `cortext.encoder.supports_audio`, `cortext.encoder.image_token_budget` (`{"default", "model_default", "custom"}`) | bounded enum |
+| `InitializeEmbeddedCentroids` | `cortext.initialize_embedded_centroids` | Log (`Debug`) | `has_centroids`, `backend` (`{"EmbeddingGemma-2", "custom"}`), `dim` (`{128, 256, 512, 768, "other"}`), `centroid_count` | 20 |
+| `ZcaWhitening` | `cortext.retrieval.zca_rebuilds_total` | Counter | none | 1 |
+| `ZcaWhitening` | `cortext.retrieval.zca.rebuild_failed` | Counter | `reason` (`{"non_finite_eps", "eigensolver_failed", "non_finite_matrix"}`) | 3 |
+| `ZcaWhitening` | `cortext.retrieval.zca_eps_eff` | Histogram | value observation ($\varepsilon_{\text{eff}}$), no label attributes | 1 |
+| `GraphAugmentedRetrieveCandidates` | `cortext.retrieval.anisotropy_proj_queries_total` | Counter | none | 1 |
+| `GraphAugmentedRetrieveCandidates` | `cortext.retrieval.zca_queries_total` | Counter | none | 1 |
+| `GraphAugmentedRetrieveCandidates` | `cortext.retrieval.reference_time_queries_total`, `cortext.retrieval.as_of_queries_total` | Counter | none | 1 each |
+| `GraphAugmentedRetrieveCandidates` | `cortext.graph_retrieval` | Log (`Debug`) | `cortext.retrieval.rank1_active`, `cortext.retrieval.zca_active`, `cortext.retrieval.zca_mode` (`{"zca", "rank1", "raw"}`), plus per-event counts | 3 mode states |
+| `GraphAugmentedRetrieveCandidates` | `cortext.graph_retrieval.*_unavailable` | Log (`Warn`/`Debug`) | `error_code` (bounded enum; zero raw `e.what()` or `memory_id`) | bounded enum |
+| `Cortext` hydration | `cortext.api.*`, `cortext.encode`, `cortext.hydrate` | Span | bounded API/phase names | fixed |
+| `Cortext` hydration | `cortext.hydrate.blob_cache_{hits,misses}_total` | Counter | none | 1 each |
+| `Cortext` hydration | `cortext.evidence_budget.{fits,memories_trimmed,memories_dropped}_total` | Counter | none | 1 each |
+| `Cortext` hydration | hydration degradation warnings | Log (`Warn`) | `component` (`"cortext"`), `error_code` (bounded enum; zero raw `e.what()` or `memory_id`) | bounded enum |
+
+Each telemetry attribute has an explicitly bounded discrete domain:
+
+* `cortext.encoder.backend` $\in \{\texttt{gemma2}\}$ (1 value); `cortext.initialize_embedded_centroids` `backend` $\in \{\texttt{EmbeddingGemma-2}, \texttt{custom}\}$ (2 values).
+* `cortext.encoder.modality` $\in \{\texttt{text}, \texttt{audio}, \texttt{image}, \texttt{multimodal}\}$ (4 values).
+* `cortext.encoder.role` $\in \{\texttt{document}, \texttt{query}, \texttt{unspecified}\}$ (3 values).
+* `cortext.encoder.dim` $\in \{128, 256, 512, 768\}$ (4 supported Matryoshka dimensions); `cortext.initialize_embedded_centroids` `dim` $\in \{128, 256, 512, 768, \texttt{other}\}$ (5 values).
+* `cortext.encoder.image_token_budget` $\in \{\texttt{default}, \texttt{model\_default}, \texttt{custom}\}$ (3 discrete buckets on `cortext.encoder.gemma2.mmproj_loaded`).
+* `reason` $\in \{\texttt{non\_finite\_eps}, \texttt{eigensolver\_failed}, \texttt{non\_finite\_matrix}\}$ (3 failure modes on `cortext.retrieval.zca.rebuild_failed`).
+* `cortext.retrieval.rank1_active` $\in \{\texttt{false}, \texttt{true}\}$, `cortext.retrieval.zca_active` $\in \{\texttt{false}, \texttt{true}\}$, and `cortext.retrieval.zca_mode` $\in \{\texttt{zca}, \texttt{rank1}, \texttt{raw}\}$ (3 active geometry modes).
+* `error_code`: fixed closed enum of error categories across all retrieval and hydration degradation warnings (never raw `e.what()` exception text and never `memory_id`).
+
+**Cardinality invariants:** zero unbounded entity identifiers (`memory_id`,
+`signal_id`, `source_id`, or BLAKE3 blob keys), zero raw `e.what()` exception
+strings across all retrieval and hydration degradation warnings (every
+degradation warning emits a bounded `error_code`), and zero arbitrary
+continuous floating-point values are emitted as telemetry attributes.
+Continuous scalar quantities (such as $\varepsilon_{\text{eff}}$ in
+`cortext.retrieval.zca_eps_eff`) are recorded strictly as histogram
+observations rather than attribute labels.
