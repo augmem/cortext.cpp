@@ -252,7 +252,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           pattern: cortext-native-*
-          merge-multiple: true
+          merge-multiple: false
           path: imported-natives
 
       - name: Cache EmbeddingGemma-2 Q8_0 models
@@ -277,13 +277,14 @@ jobs:
             echo "error: invalid release version: $RELEASE_VERSION" >&2
             exit 1
           fi
+          ls -lh imported-natives/cortext-native-*
           python3 scripts/build_release_assets.py \
             --version "$RELEASE_VERSION" \
-            --import-native linux-x86_64=imported-natives/linux-x86_64/libcortext.so \
-            --import-native linux-aarch64=imported-natives/linux-aarch64/libcortext.so \
-            --import-native macos-aarch64=imported-natives/macos-aarch64/libcortext.dylib \
-            --import-native macos-x86_64=imported-natives/macos-x86_64/libcortext.dylib \
-            --import-native windows-x86_64=imported-natives/windows-x86_64/cortext.dll \
+            --import-native linux-x86_64=imported-natives/cortext-native-linux-x86_64/libcortext.so \
+            --import-native linux-aarch64=imported-natives/cortext-native-linux-aarch64/libcortext.so \
+            --import-native macos-aarch64=imported-natives/cortext-native-macos-aarch64/libcortext.dylib \
+            --import-native macos-x86_64=imported-natives/cortext-native-macos-x86_64/libcortext.dylib \
+            --import-native windows-x86_64=imported-natives/cortext-native-windows-x86_64/cortext.dll \
             --model-dir models/embeddinggemma-2-GGUF
 
       - name: Validate release asset inventory and chunk reassembly
