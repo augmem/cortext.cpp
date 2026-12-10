@@ -8,6 +8,8 @@
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 #include <cortext/cortext.hpp>
 #include <cortext/data/centroids.hpp>
 #include <cortext/operations/centroids.hpp>
@@ -327,7 +329,7 @@ TEST_CASE ("MemoryStorage operates purely modality-agnostically with no FTS5 or 
 }
 
 TEST_CASE ("Supersession hydration attaches non-text predecessors and successors",
-           "[supersession][modality_agnostic][gemma2][unit]")
+           "[supersession][modality_agnostic][gemma2]")
 {
   auto store = std::shared_ptr<Store> (SQLiteStore::Create (":memory:"));
   Cortext::Config cfg;
@@ -479,7 +481,7 @@ TEST_CASE ("TryUnitMean tracks incremental appends, updates, removals, and inval
 }
 
 TEST_CASE ("Rank-1 anisotropy projection separates anisotropic cone and preserves Context::embedding",
-           "[anisotropy][modality_agnostic][gemma2][unit]")
+           "[anisotropy][modality_agnostic][gemma2]")
 {
   constexpr int kDim = 256;
   auto make_unit = [&] (float c0, int axis, float ca) {
@@ -880,7 +882,7 @@ TEST_CASE ("ZCA whitening operator properties, exact parity, dirty rebuild, and 
 }
 
 TEST_CASE ("ZCA whitening separates correlated background subspace where raw and Rank-1 fail",
-           "[zca][modality_agnostic][gemma2][unit]")
+           "[zca][modality_agnostic][gemma2]")
 {
   namespace zca = cortext::operations::zca_whitening_internal;
   constexpr int kDim = 256;
@@ -1315,7 +1317,7 @@ TEST_CASE ("ApplyMigrationsWithPostHook rolls back schema atomically and fails c
 }
 
 TEST_CASE ("Cortext::Create pin mismatch on older-schema store rolls back both schema and pin atomically",
-           "[schema][gemma2][modality_agnostic][unit]")
+           "[schema][gemma2][modality_agnostic]")
 {
   auto store = std::shared_ptr<Store> (SQLiteStore::Create (":memory:"));
   cortext::store::DebugApplyLegacyMigrationChainThroughForTest (*store, 50);
@@ -1337,7 +1339,9 @@ TEST_CASE ("Cortext::Create pin mismatch on older-schema store rolls back both s
 
   cortext::testing::ScopedEnvVar dim_env ("CORTEXT_EMBEDDING_DIM", "256");
   Cortext::Config cfg;
-  REQUIRE_THROWS_AS (Cortext::Create (cfg, store), std::runtime_error);
+  REQUIRE_THROWS_WITH (
+      Cortext::Create (cfg, store),
+      Catch::Matchers::ContainsSubstring ("embedding-model pin mismatch"));
 
   const auto ids_after
       = cortext::store::DebugGetAppliedMigrationIdsForTest (*store);

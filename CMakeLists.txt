@@ -808,6 +808,16 @@ else()
   target_compile_definitions(cortext PRIVATE CORTEXT_DISABLE_OPENTELEMETRY=1)
 endif()
 
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  # GCC 13/14 emits false-positive -Wmaybe-uninitialized inside Eigen 3.4.0
+  # SelfadjointMatrixVector.h / TriangularMatrixVector.h when instantiating
+  # Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> under -O3.
+  set_source_files_properties(
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/operations/zca_whitening_internal.cpp
+    PROPERTIES COMPILE_OPTIONS "-Wno-maybe-uninitialized"
+  )
+endif()
+
 # Use C++20 features
 target_compile_features(cortext PUBLIC cxx_std_20)
 target_compile_definitions(cortext PUBLIC CORTEXT_VERSION="${PROJECT_VERSION}")
