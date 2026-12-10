@@ -2944,6 +2944,56 @@ TEST_CASE ("Cortext recalls memories across modalities in both directions",
                     "WHERE blob_id IN (SELECT blob_id FROM signals "
                     "WHERE memory_id = ? AND modality = ?)",
                     { v, memory_id, modality });
+    store->Execute ("UPDATE cortext_active_signal_embeddings SET embedding = ? "
+                    "WHERE signal_id IN (SELECT signal_id FROM signals "
+                    "WHERE memory_id = ? AND modality = ?)",
+                    { v, memory_id, modality });
+    const auto current_rows = store->Execute (
+        "SELECT embedding_id, created_at FROM current_memory_embeddings "
+        "WHERE memory_id = ?",
+        { memory_id });
+    REQUIRE (current_rows.size () == 1);
+    const long long current_embedding_id
+        = AnyToLongLong (current_rows[0].at ("embedding_id"));
+    const long long current_created_at
+        = AnyToLongLong (current_rows[0].at ("created_at"));
+
+    std::unordered_set<long long> embedding_ids = { current_embedding_id };
+    const auto embedding_rows = store->Execute (
+        "SELECT DISTINCT embedding_id FROM ("
+        "  SELECT embedding_id FROM memories WHERE memory_id = ? "
+        "  UNION "
+        "  SELECT embedding_id FROM signals "
+        "  WHERE memory_id = ? AND modality = ? "
+        "  UNION "
+        "  SELECT embedding_id FROM memory_reconstructions WHERE memory_id = ?"
+        ") WHERE embedding_id IS NOT NULL",
+        { memory_id, memory_id, modality, memory_id });
+    for (const auto &row : embedding_rows)
+      embedding_ids.insert (AnyToLongLong (row.at ("embedding_id")));
+    for (long long embedding_id : embedding_ids)
+      {
+        const auto existing = store->Execute (
+            "SELECT created_at FROM embeddings WHERE embedding_id = ?",
+            { embedding_id });
+        REQUIRE (existing.size () == 1);
+        const long long created_at
+            = AnyToLongLong (existing[0].at ("created_at"));
+        store->Execute ("DELETE FROM embeddings WHERE embedding_id = ?",
+                        { embedding_id });
+        store->Execute (
+            "INSERT INTO embeddings (embedding_id, embedding, created_at) "
+            "VALUES (?, ?, ?)",
+            { embedding_id, v, created_at });
+      }
+    store->Execute (
+        "DELETE FROM current_memory_embeddings WHERE memory_id = ?",
+        { memory_id });
+    store->Execute (
+        "INSERT INTO current_memory_embeddings ("
+        "  memory_id, embedding, embedding_id, created_at"
+        ") VALUES (?, ?, ?, ?)",
+        { memory_id, v, current_embedding_id, current_created_at });
   };
 
   // Photos (image memories). Their stored vectors stand in for what each
@@ -3011,6 +3061,12 @@ TEST_CASE ("Cortext recalls memories across modalities in both directions",
                                                       8, 3)));
         }
     }
+
+  // Flush and reopen so Cortext reloads retrieval_surface_cache and
+  // member_vector_index from the replaced stand-in vectors in SQLite.
+  ctx->Flush ();
+  ctx.reset ();
+  ctx = cortext::Cortext::Create (cfg, store, clock);
 
   const auto contains = [] (const cortext::Cortext::Context &c, long long id) {
     return std::any_of (c.retrieved_memory.begin (), c.retrieved_memory.end (),
