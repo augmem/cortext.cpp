@@ -120,12 +120,34 @@ else()
 endif()
 set(CMAKE_Fortran_COMPILER "NOTFOUND" CACHE FILEPATH "Disable Fortran while configuring Eigen" FORCE)
 
+# Mark third-party INTERFACE targets' include directories as SYSTEM so compiler
+# warnings inside vendored headers (e.g. Eigen 3.4.0 NEON PacketMath.h under
+# GCC 13/14 -Werror=class-memaccess on linux-aarch64, or MSVC /W4 /WX) do not
+# break cortext or cortext_tests. Resolves ALIAS targets for CMake 3.16+
+# compatibility across both FetchContent and pre-installed imported targets.
+function(_cortext_mark_target_system_includes target_name)
+  if(NOT TARGET "${target_name}")
+    return()
+  endif()
+  get_target_property(_resolved_target "${target_name}" ALIASED_TARGET)
+  if(NOT _resolved_target)
+    set(_resolved_target "${target_name}")
+  endif()
+  get_target_property(_iface_includes "${_resolved_target}" INTERFACE_INCLUDE_DIRECTORIES)
+  if(_iface_includes)
+    set_property(TARGET "${_resolved_target}" APPEND PROPERTY
+      INTERFACE_SYSTEM_INCLUDE_DIRECTORIES ${_iface_includes}
+    )
+  endif()
+endfunction()
+
 FetchContent_Declare(
   eigen
   GIT_REPOSITORY https://gitlab.com/libeigen/eigen.git
   GIT_TAG 3.4.0
 )
 FetchContent_MakeAvailable(eigen)
+_cortext_mark_target_system_includes(Eigen3::Eigen)
 if(_cortext_saved_fortran_compiler STREQUAL "__UNSET__")
   unset(CMAKE_Fortran_COMPILER CACHE)
 else()
@@ -139,6 +161,7 @@ FetchContent_Declare(
   GIT_TAG v3.12.0
 )
 FetchContent_MakeAvailable(nlohmann_json)
+_cortext_mark_target_system_includes(nlohmann_json::nlohmann_json)
 
 # hnswlib provides the private sparse candidate route used by graph retrieval.
 # Keep the exact commit pinned: SQLite and Cortext remain authoritative for
@@ -515,11 +538,13 @@ if(NOT EMSCRIPTEN)
     message(STATUS
       "Cortext: no prebuilt llama.cpp >= v1.1.0 found; fetching llama.cpp v1.1.0 statically via FetchContent")
 
-    # Save variables that llama.cpp mutates or overrides (especially output directories
-    # and BUILD_SHARED_LIBS, which must be forced OFF so libcortext is self-contained).
+    # Save variables that llama.cpp mutates or overrides (especially output directories,
+    # CMAKE_CXX_STANDARD, and BUILD_SHARED_LIBS, which must be forced OFF so libcortext
+    # is self-contained).
     foreach(_saved_var IN ITEMS
       BUILD_SHARED_LIBS
       BUILD_TESTING
+      CMAKE_CXX_STANDARD
       CMAKE_POSITION_INDEPENDENT_CODE
       CMAKE_RUNTIME_OUTPUT_DIRECTORY
       CMAKE_LIBRARY_OUTPUT_DIRECTORY
@@ -545,6 +570,10 @@ if(NOT EMSCRIPTEN)
     set(BUILD_SHARED_LIBS OFF)
     set(BUILD_TESTING OFF CACHE BOOL "Disable tests while configuring llama.cpp" FORCE)
     set(BUILD_TESTING OFF)
+    # llama.cpp v1.1.0 uses u8"..." literals as const char*, which fail under
+    # MSVC /std:c++20 (char8_t). Configure llama_cpp as C++17 and restore C++20
+    # for cortext afterward.
+    set(CMAKE_CXX_STANDARD 17)
     set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
     set(LLAMA_BUILD_COMMON OFF CACHE BOOL "" FORCE)
@@ -579,6 +608,7 @@ if(NOT EMSCRIPTEN)
     foreach(_saved_var IN ITEMS
       BUILD_SHARED_LIBS
       BUILD_TESTING
+      CMAKE_CXX_STANDARD
       CMAKE_POSITION_INDEPENDENT_CODE
       CMAKE_RUNTIME_OUTPUT_DIRECTORY
       CMAKE_LIBRARY_OUTPUT_DIRECTORY
@@ -689,6 +719,12 @@ if(CORTEXT_EMBED_VEC)
         COMPILE_OPTIONS "${CORTEXT_VEC_OPTIONS}"
         COMPILE_DEFINITIONS "${CORTEXT_VEC_DEFS}"
     )
+  elseif(MSVC)
+    set_source_files_properties(
+      ${CMAKE_CURRENT_SOURCE_DIR}/third_party/sqlite-vec/sqlite-vec.c
+      PROPERTIES
+        COMPILE_OPTIONS "/W0;/WX-"
+    )
   endif()
 endif()
 
@@ -756,6 +792,11 @@ if(CORTEXT_EMBED_OBJSTORE)
       ${CORTEXT_OBJSTORE_SRCS}
       PROPERTIES COMPILE_OPTIONS "-w"
     )
+  elseif(MSVC)
+    set_source_files_properties(
+      ${CORTEXT_OBJSTORE_SRCS}
+      PROPERTIES COMPILE_OPTIONS "/W0;/WX-"
+    )
   endif()
 endif()
 
@@ -773,7 +814,7 @@ target_link_libraries(cortext PRIVATE nlohmann_json::nlohmann_json)
 target_include_directories(cortext SYSTEM PRIVATE ${hnswlib_SOURCE_DIR})
 get_target_property(CORTEXT_NLOHMANN_INCLUDE_DIRS nlohmann_json::nlohmann_json INTERFACE_INCLUDE_DIRECTORIES)
 if(CORTEXT_NLOHMANN_INCLUDE_DIRS)
-  target_include_directories(cortext BEFORE PRIVATE ${CORTEXT_NLOHMANN_INCLUDE_DIRS})
+  target_include_directories(cortext SYSTEM BEFORE PRIVATE ${CORTEXT_NLOHMANN_INCLUDE_DIRS})
 endif()
 if(EMSCRIPTEN)
   target_compile_definitions(cortext PRIVATE SQLITE_OMIT_LOAD_EXTENSION=1)
@@ -815,6 +856,14 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
   set_source_files_properties(
     ${CMAKE_CURRENT_SOURCE_DIR}/src/operations/zca_whitening_internal.cpp
     PROPERTIES COMPILE_OPTIONS "-Wno-maybe-uninitialized"
+  )
+elseif(MSVC)
+  # MSVC's back-end optimizer emits C4701 (potentially uninitialized local
+  # variable 'internal_id_replaced') inside third-party hnswlib's hnswalg.h
+  # template instantiation, bypassing front-end /external:W0.
+  set_source_files_properties(
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/operations/sparse_retrieval_route_internal.cpp
+    PROPERTIES COMPILE_OPTIONS "/wd4701"
   )
 endif()
 
@@ -859,7 +908,18 @@ if(EMSCRIPTEN)
     $<IF:$<BOOL:${CORTEXT_WARNINGS_AS_ERRORS}>, -Werror, >
   )
 elseif(MSVC)
-  target_compile_options(cortext PRIVATE /W4 $<IF:$<BOOL:${CORTEXT_WARNINGS_AS_ERRORS}>,/WX,>)
+  target_compile_definitions(cortext PRIVATE
+    _CRT_SECURE_NO_WARNINGS
+    NOMINMAX
+  )
+  target_compile_options(cortext PRIVATE
+    /utf-8
+    /bigobj
+    /external:W0
+    /W4
+    /wd4251
+    $<IF:$<BOOL:${CORTEXT_WARNINGS_AS_ERRORS}>,/WX,>
+  )
 else()
   target_compile_options(cortext PRIVATE -Wall -Wextra -Wpedantic $<IF:$<BOOL:${CORTEXT_WARNINGS_AS_ERRORS}>, -Werror, >)
 endif()

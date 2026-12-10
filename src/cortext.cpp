@@ -636,9 +636,9 @@ LoadObjectPayload (Store *store, ObjectStore *object_store,
             }
           else if (store)
             {
-              auto tx = store->Begin ();
-              payload = GetObject (nullptr, *tx, blob_id);
-              tx->Commit ();
+              auto db_tx = store->Begin ();
+              payload = GetObject (nullptr, *db_tx, blob_id);
+              db_tx->Commit ();
             }
         }
       else if (object_store)

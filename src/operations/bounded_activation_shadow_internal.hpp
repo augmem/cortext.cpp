@@ -938,7 +938,7 @@ BalancedAssignmentPass (State &state)
         state.root_accumulator[
             destination * kMaximumEmbeddingDimension + dimension]
             += static_cast<double> (state.leaves[leaf].centroid.values[dimension])
-               * weight;
+               * static_cast<double> (weight);
     }
   for (std::size_t root = 0; root < state.root_count; ++root)
     {
@@ -950,7 +950,7 @@ BalancedAssignmentPass (State &state)
         centroid.values[dimension] = static_cast<float> (
             state.root_accumulator[root * kMaximumEmbeddingDimension
                                    + dimension]
-            / state.root_accumulator_counts[root]);
+            / static_cast<double> (state.root_accumulator_counts[root]));
       Normalize (centroid);
       state.roots[root].count = state.root_accumulator_counts[root];
     }

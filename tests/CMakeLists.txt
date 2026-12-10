@@ -81,7 +81,18 @@ target_compile_definitions(cortext_tests PRIVATE
   CORTEXT_TEST_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
 )
 if(MSVC)
-  target_compile_options(cortext_tests PRIVATE /W4 $<IF:$<BOOL:${CORTEXT_WARNINGS_AS_ERRORS}>,/WX,>)
+  target_compile_definitions(cortext_tests PRIVATE
+    _CRT_SECURE_NO_WARNINGS
+    NOMINMAX
+  )
+  target_compile_options(cortext_tests PRIVATE
+    /utf-8
+    /bigobj
+    /external:W0
+    /W4
+    /wd4251
+    $<IF:$<BOOL:${CORTEXT_WARNINGS_AS_ERRORS}>,/WX,>
+  )
 else()
   target_compile_options(cortext_tests PRIVATE -Wall -Wextra -Wpedantic $<IF:$<BOOL:${CORTEXT_WARNINGS_AS_ERRORS}>,-Werror,>)
 endif()

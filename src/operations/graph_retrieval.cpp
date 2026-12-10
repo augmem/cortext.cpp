@@ -578,7 +578,8 @@ CollapseRankedFamilies (
                           historical_surface_search_cache_internal::Entry>)
           return historical_surface_search_cache_internal::FamilyFeatures (
               entry);
-        return BuildFamilyEmbeddingFeatures (entry.embedding);
+        else
+          return BuildFamilyEmbeddingFeatures (entry.embedding);
       } ();
       AddSeedCachePhaseTime (profile, &SeedCacheProfile::family_build_ms,
                              build_started);

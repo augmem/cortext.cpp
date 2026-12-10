@@ -2511,11 +2511,11 @@ LoadWorkingMemory (Store &store, ProcessorContext &ctx,
                   = static_cast<uint64_t> (ExtractInt64 (sig_row, "timestamp", 0));
               rec.modality = "";
               rec.mime = "";
-              auto mod_it = sig_row.find ("modality");
-              if (mod_it != sig_row.end () && mod_it->second.has_value ()
-                  && mod_it->second.type () == typeid (std::string))
+              auto sig_mod_it = sig_row.find ("modality");
+              if (sig_mod_it != sig_row.end () && sig_mod_it->second.has_value ()
+                  && sig_mod_it->second.type () == typeid (std::string))
                 {
-                  rec.modality = std::any_cast<std::string> (mod_it->second);
+                  rec.modality = std::any_cast<std::string> (sig_mod_it->second);
                 }
               auto mime_it = sig_row.find ("mime");
               if (mime_it != sig_row.end () && mime_it->second.has_value ()
