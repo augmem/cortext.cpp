@@ -857,6 +857,14 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
     ${CMAKE_CURRENT_SOURCE_DIR}/src/operations/zca_whitening_internal.cpp
     PROPERTIES COMPILE_OPTIONS "-Wno-maybe-uninitialized"
   )
+elseif(MSVC)
+  # MSVC's back-end optimizer emits C4701 (potentially uninitialized local
+  # variable 'internal_id_replaced') inside third-party hnswlib's hnswalg.h
+  # template instantiation, bypassing front-end /external:W0.
+  set_source_files_properties(
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/operations/sparse_retrieval_route_internal.cpp
+    PROPERTIES COMPILE_OPTIONS "/wd4701"
+  )
 endif()
 
 # Use C++20 features
