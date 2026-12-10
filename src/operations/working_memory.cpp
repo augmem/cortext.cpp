@@ -301,9 +301,11 @@ WorkingMemory::Execute (OperationContext &context, Transaction &tx) const
       auto &slot = p_ctx.wm_slots[static_cast<size_t> (best_idx)];
       const int old_n = slot.n_signals;
       const double add_strength = core::WMStrengthBase (cfg.stability) * benefit;
-      const double alpha = std::max (constants::kTiny, slot.strength);
-      const double beta = std::max (constants::kTiny, add_strength);
-      Eigen::VectorXf new_vec = alpha * slot.embedding + beta * e_rep;
+      const double chunk_alpha = std::max (constants::kTiny, slot.strength);
+      const double chunk_beta = std::max (constants::kTiny, add_strength);
+      Eigen::VectorXf new_vec
+          = static_cast<float> (chunk_alpha) * slot.embedding
+            + static_cast<float> (chunk_beta) * e_rep;
       const double norm = new_vec.norm ();
       if (norm > constants::kNormEpsilon)
         {
