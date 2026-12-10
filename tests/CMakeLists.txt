@@ -85,6 +85,12 @@ if(MSVC)
 else()
   target_compile_options(cortext_tests PRIVATE -Wall -Wextra -Wpedantic $<IF:$<BOOL:${CORTEXT_WARNINGS_AS_ERRORS}>,-Werror,>)
 endif()
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  # GCC 13/14 at -O3 emits false-positive -Wmaybe-uninitialized inside Eigen 3.4.0
+  # headers and -Wnonnull inside libstdc++ stl_algobase.h (__builtin_memset) when
+  # test translation units compile under -Werror.
+  target_compile_options(cortext_tests PRIVATE -Wno-maybe-uninitialized -Wno-nonnull)
+endif()
 
 include(Catch)
 
